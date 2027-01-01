@@ -604,7 +604,7 @@ class AgentSlotsTests(unittest.TestCase):
 
         self.assertTrue(res["ok"])
         env = mock_run.call_args.kwargs["env"]
-        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "0")
+        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "1")
         self.assertNotIn("EXL3_ROCM_FUSED_SHGATE", env)
 
     def test_get_status_reconciles_vram_from_health_free_vram(self) -> None:

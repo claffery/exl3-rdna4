@@ -1,5 +1,46 @@
+diff --git a/exllamav3/exllamav3_ext/avx2_target.h b/exllamav3/exllamav3_ext/avx2_target.h
+index 6b30610..30a75da 100644
+--- a/exllamav3/exllamav3_ext/avx2_target.h
++++ b/exllamav3/exllamav3_ext/avx2_target.h
+@@ -8,10 +8,14 @@ bool is_avx_supported();
+ bool is_avx2_supported();
+ bool is_f16c_supported();
+ 
+-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))  // EXL3_AARCH64_STUB
++#if (defined(__linux__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))  // EXL3_AARCH64_STUB
+     #define AVX2_TARGET __attribute__((target("avx2")))
+     #define AVX2_F16C_TARGET __attribute__((target("avx2,f16c")))
+-    #define AVX2_TARGET_OPTIONAL __attribute__((target_clones("avx2","default")))
++    #if defined(__linux__)
++        #define AVX2_TARGET_OPTIONAL __attribute__((target_clones("avx2","default")))
++    #else
++        #define AVX2_TARGET_OPTIONAL
++    #endif
+     #define AVX_TARGET __attribute__((target("avx")))
+     #define AVX_F16C_TARGET __attribute__((target("avx,f16c")))
+ #else
+diff --git a/exllamav3/exllamav3_ext/avx512_target.h b/exllamav3/exllamav3_ext/avx512_target.h
+index 887cb52..5617bea 100644
+--- a/exllamav3/exllamav3_ext/avx512_target.h
++++ b/exllamav3/exllamav3_ext/avx512_target.h
+@@ -6,9 +6,13 @@
+ 
+ bool is_avx512_supported();
+ 
+-#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))  // EXL3_AARCH64_STUB
++#if (defined(__linux__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))  // EXL3_AARCH64_STUB
+     #define AVX512_TARGET __attribute__((target("avx512f,avx512bw")))
+-    #define AVX512_TARGET_OPTIONAL __attribute__((target_clones("avx512f,avx512bw","default")))
++    #if defined(__linux__)
++        #define AVX512_TARGET_OPTIONAL __attribute__((target_clones("avx512f,avx512bw","default")))
++    #else
++        #define AVX512_TARGET_OPTIONAL
++    #endif
+ #else
+     #define AVX512_TARGET
+     #define AVX512_TARGET_OPTIONAL
 diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe.cu b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
-index 783abe7b..36cfc348 100644
+index 783abe7..36cfc34 100644
 --- a/exllamav3/exllamav3_ext/quant/exl3_moe.cu
 +++ b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
 @@ -15,6 +15,7 @@ namespace cg = cooperative_groups;
@@ -20,7 +61,7 @@ index 783abe7b..36cfc348 100644
          {
              bps = MAX(bps, moe_blocks_per_sm(exl3_moe_kernel_instances_pipe_half[2 * 1 + 1], device, moe_pipe_smem(256)));
 diff --git a/exllamav3/exllamav3_ext/rocm/compat.h b/exllamav3/exllamav3_ext/rocm/compat.h
-index e7c3279e..763ff28a 100644
+index e7c3279..763ff28 100644
 --- a/exllamav3/exllamav3_ext/rocm/compat.h
 +++ b/exllamav3/exllamav3_ext/rocm/compat.h
 @@ -34,8 +34,23 @@
@@ -50,7 +91,7 @@ index e7c3279e..763ff28a 100644
      #if !defined(__forceinline__)
          #define __forceinline__ inline
 diff --git a/exllamav3/util/cuda_flags.py b/exllamav3/util/cuda_flags.py
-index 23760135..28759b00 100644
+index 2376013..28759b0 100644
 --- a/exllamav3/util/cuda_flags.py
 +++ b/exllamav3/util/cuda_flags.py
 @@ -6,6 +6,7 @@ library only.
@@ -166,7 +207,7 @@ index 23760135..28759b00 100644
  
  def cuda_cflags(cuda_home: str | None = None, debug: bool = False, hip: bool = False) -> list[str]:
 diff --git a/setup.py b/setup.py
-index 4ecefd76..b59843bd 100644
+index 4ecefd7..b59843b 100644
 --- a/setup.py
 +++ b/setup.py
 @@ -32,18 +32,26 @@ extra_cuda_cflags = cuda_flags.cuda_cflags(

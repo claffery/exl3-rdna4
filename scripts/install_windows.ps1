@@ -166,9 +166,7 @@ $CommonDeps = @(
     "pyyaml",
     "marisa_trie",
     "pydantic",
-    "llguidance>=1.7.0",
-    "fastapi>=0.115",
-    "uvicorn>=0.28.1"
+    "llguidance>=1.7.0"
 )
 
 if ($Gpu -eq "4070ti") {
@@ -344,8 +342,10 @@ Write-Host "  1. Activate the environment:"
 Write-Host "       $ResolvedVenv\Scripts\Activate.ps1"
 Write-Host "  2. Recommended profile for this GPU:"
 Write-Host "       $RecommendedProfile"
-Write-Host "  3. Easiest way to start/stop/inspect the built-in OpenAI server (defaults to CLI-only):"
-Write-Host "       exl3-ctl start --model-dir C:\models\YourModel --profile auto --swarm-size 4 --ctx 32768 --port 5000"
+Write-Host "  3. Easiest way to start/stop/inspect the built-in zero-extra-dep OpenAI server (exl3-rdna4-server, CLI-only by default):"
+Write-Host "       exl3-ctl start --model-dir C:\models\YourModel --profile auto --swarm-size 4 --ctx 32768 --port 8081"
+Write-Host "       (Supports Qwen4 tool calling, reasoning, --vision-pinned, JSON schema grammar, streaming_load,"
+Write-Host "        MoEExpertResidencyManager, gdn_restore, and AdaptiveSpeculativeController using Python stdlib.)"
 Write-Host "       exl3-ctl status / exl3-ctl stop / exl3-ctl logs"
 Write-Host "       Optional local control panel: exl3-ctl gui (opens at http://127.0.0.1:5050)"
 if (-not $NoTabbyApi) {

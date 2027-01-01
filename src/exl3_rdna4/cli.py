@@ -19,10 +19,32 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from .adaptive_spec import PROFILES, read_gpu_memory_mib
+from .adaptive_spec import EngineProfile, PROFILES, read_gpu_memory_mib
 
 STATE_FILENAME = "server.json"
 LOG_FILENAME = "server.log"
+DEFAULT_PORT = 8081
+LOW_VRAM_THRESHOLD_MIB = 13500.0
+
+
+def select_profile(
+    profile_name: str = "auto",
+    vram_total_mib: float | None = None,
+) -> EngineProfile:
+    """Resolve a named EngineProfile or auto-select based on GPU VRAM."""
+    if profile_name != "auto":
+        if profile_name not in PROFILES:
+            raise KeyError(
+                f"Unknown profile {profile_name!r}; expected one of {sorted(PROFILES)}"
+            )
+        return PROFILES[profile_name]
+
+    total = vram_total_mib
+    if total is None:
+        total = read_gpu_memory_mib().get("vram_total_mib")
+    if total is not None and total <= LOW_VRAM_THRESHOLD_MIB:
+        return PROFILES["rtx4070ti-12g"]
+    return PROFILES["balanced"]
 
 
 def get_state_dir() -> Path:
@@ -193,6 +215,34 @@ def _probe_health(host: str, port: int, timeout: float = 1.5) -> dict[str, Any] 
         return None
 
 
+def _build_serve_env(
+    profile: str = "auto",
+    *,
+    swarm_size: int | None = None,
+    moe_policy: str | None = None,
+    backend: str = "auto",
+) -> dict[str, str]:
+    """Build subprocess environment variables from the resolved EngineProfile."""
+    prof = select_profile(profile)
+    eff_max_batch = max(
+        1,
+        min(8, int(swarm_size) if swarm_size is not None else int(prof.max_batch)),
+    )
+    eff_moe_policy = (
+        moe_policy
+        if moe_policy is not None and str(moe_policy).strip() != ""
+        else prof.moe_offload_policy
+    )
+    env_map = prof.env_overrides(backend=backend)
+    offload_enabled = eff_moe_policy not in ("", "none", "resident", "off")
+    env_map["EXL3_MOE_OFFLOAD"] = "1" if offload_enabled else "0"
+    if backend != "cuda" and (eff_max_batch >= 4 or prof.draft_max_rows > 8):
+        env_map["EXL3_ROCM_DECODE_MAX_BSZ"] = "16"
+    env = os.environ.copy()
+    env.update(env_map)
+    return env
+
+
 def build_serve_command(
     model_dir: str | Path,
     *,
@@ -203,38 +253,82 @@ def build_serve_command(
     moe_policy: str | None = None,
     moe_budget_gib: float | None = None,
     host: str = "127.0.0.1",
-    port: int = 5000,
+    port: int = DEFAULT_PORT,
     backend: str = "auto",
     model_name: str | None = None,
 ) -> list[str]:
-    """Build the subprocess argv list for `python -m exl3_rdna4.serve`."""
+    """Build the subprocess argv list for `python -m exl3_rdna4.server`."""
+    del host, backend
+    prof = select_profile(profile)
+    eff_ctx = int(ctx) if ctx is not None else int(prof.ctx)
+    eff_kv = int(kv_bits) if kv_bits is not None else int(prof.kv_bits)
+    eff_max_batch = max(
+        1,
+        min(8, int(swarm_size) if swarm_size is not None else int(prof.max_batch)),
+    )
+    eff_draft_max_rows = (
+        16
+        if (eff_max_batch >= 4 or int(prof.draft_max_rows) > 8)
+        else int(prof.draft_max_rows)
+    )
+    eff_moe_policy = (
+        moe_policy
+        if moe_policy is not None and str(moe_policy).strip() != ""
+        else prof.moe_offload_policy
+    )
+    eff_moe_budget = (
+        float(moe_budget_gib)
+        if moe_budget_gib is not None
+        else float(prof.moe_offload_budget_gib)
+    )
+
     cmd = [
         sys.executable,
         "-m",
-        "exl3_rdna4.serve",
+        "exl3_rdna4.server",
         "--model-dir",
         str(model_dir),
-        "--profile",
-        str(profile),
-        "--host",
-        str(host),
         "--port",
         str(int(port)),
-        "--backend",
-        str(backend),
+        "--ctx",
+        str(eff_ctx),
+        "--kv",
+        str(eff_kv),
+        "--mtp",
+        str(prof.mtp_depth),
+        "--sparse-head",
+        str(prof.sparse_head),
+        "--draft-max-rows",
+        str(eff_draft_max_rows),
+        "--max-batch",
+        str(eff_max_batch),
+        "--chunk",
+        str(prof.chunk_size),
+        "--shared-chunk",
+        str(prof.shared_chunk_size),
+        "--prefill-cooldown",
+        str(prof.prefill_cooldown),
+        "--cpu-cache-mib",
+        str(prof.cpu_cache_mib),
+        "--state-mib",
+        str(prof.state_cache_mib),
+        "--checkpoint-interval",
+        str(prof.checkpoint_interval),
+        "--moe-offload-policy",
+        eff_moe_policy,
+        "--moe-offload-budget-gib",
+        str(eff_moe_budget),
+        "--moe-offload-per-layer-reserved",
+        str(prof.moe_offload_per_layer_reserved),
+        "--spec-disable-at-batch",
+        str(prof.spec_disable_at_batch),
     ]
-    if swarm_size is not None:
-        cmd.extend(["--swarm-size", str(int(swarm_size))])
-    if ctx is not None:
-        cmd.extend(["--ctx", str(int(ctx))])
-    if kv_bits is not None:
-        cmd.extend(["--kv-bits", str(int(kv_bits))])
-    if moe_policy is not None and str(moe_policy).strip() != "":
-        cmd.extend(["--moe-policy", str(moe_policy)])
-    if moe_budget_gib is not None:
-        cmd.extend(["--moe-budget-gib", str(float(moe_budget_gib))])
+    if prof.gdn_single_fence:
+        cmd.append("--gdn-single-fence")
+    if prof.moe_offload_pool_slots is not None:
+        cmd.extend(["--moe-offload-pool-slots", str(prof.moe_offload_pool_slots)])
     if model_name is not None and str(model_name).strip() != "":
-        cmd.extend(["--model-name", str(model_name)])
+        cmd.extend(["--model-alias", str(model_name)])
     return cmd
 
 
@@ -243,7 +337,7 @@ def get_status() -> dict[str, Any]:
     saved = _load_state()
     pid = saved.get("pid")
     host = str(saved.get("host") or "127.0.0.1")
-    port = int(saved.get("port") or 5000)
+    port = int(saved.get("port") or DEFAULT_PORT)
     running = bool(pid) and is_pid_running(int(pid))
     health = _probe_health(host, port, timeout=1.5) if running else None
     healthy = health is not None and health.get("status") == "ok"
@@ -278,12 +372,12 @@ def get_status() -> dict[str, Any]:
         ),
         "model_dir": saved.get("model_dir"),
         "profile": (health or {}).get("profile") or saved.get("profile"),
-        "swarm_size": (health or {}).get("swarm_size") if health else saved.get("swarm_size"),
-        "ctx": (health or {}).get("ctx") if health else saved.get("ctx"),
-        "kv_bits": (health or {}).get("kv_bits") if health else saved.get("kv_bits"),
-        "moe_offload": (health or {}).get("moe_offload") if health else None,
-        "moe_policy": (health or {}).get("moe_policy") if health else saved.get("moe_policy"),
-        "moe_budget_gib": (health or {}).get("moe_budget_gib") if health else saved.get("moe_budget_gib"),
+        "swarm_size": (health or {}).get("swarm_size", saved.get("swarm_size")),
+        "ctx": (health or {}).get("ctx", saved.get("ctx")),
+        "kv_bits": (health or {}).get("kv_bits", saved.get("kv_bits")),
+        "moe_offload": (health or {}).get("moe_offload"),
+        "moe_policy": (health or {}).get("moe_policy", saved.get("moe_policy")),
+        "moe_budget_gib": (health or {}).get("moe_budget_gib", saved.get("moe_budget_gib")),
         "backend": saved.get("backend"),
         "uptime_s": uptime_s,
         "started_at": started_at,
@@ -304,14 +398,14 @@ def start_server(
     moe_policy: str | None = None,
     moe_budget_gib: float | None = None,
     host: str = "127.0.0.1",
-    port: int = 5000,
+    port: int = DEFAULT_PORT,
     backend: str = "auto",
     model_name: str | None = None,
     foreground: bool = False,
     wait: bool = True,
     wait_timeout: float = 120.0,
 ) -> dict[str, Any]:
-    """Launch `exl3_rdna4.serve` detached (or foreground) and optionally wait for `/health`."""
+    """Launch `exl3_rdna4.server` detached (or foreground) and optionally wait for `/health`."""
     current = get_status()
     if current["running"]:
         return {
@@ -339,9 +433,15 @@ def start_server(
         backend=backend,
         model_name=model_name,
     )
+    env = _build_serve_env(
+        profile=profile,
+        swarm_size=swarm_size,
+        moe_policy=moe_policy,
+        backend=backend,
+    )
 
     if foreground:
-        completed = subprocess.run(cmd, check=False)
+        completed = subprocess.run(cmd, env=env, check=False)
         return {
             "ok": completed.returncode == 0,
             "returncode": completed.returncode,
@@ -356,6 +456,7 @@ def start_server(
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stderr": subprocess.STDOUT,
+        "env": env,
     }
     if os.name == "nt":
         create_new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -503,7 +604,7 @@ def _fmt_uptime(seconds: float | None) -> str:
 def format_status_summary(info: dict[str, Any]) -> str:
     """Format a concise multi-line terminal summary of server status."""
     state = info.get("state") or ("RUNNING" if info.get("running") else "STOPPED")
-    url = info.get("url") or f"http://{info.get('host', '127.0.0.1')}:{info.get('port', 5000)}/v1"
+    url = info.get("url") or f"http://{info.get('host', '127.0.0.1')}:{info.get('port', DEFAULT_PORT)}/v1"
     pid = info.get("pid")
     uptime = _fmt_uptime(info.get("uptime_s"))
     model = info.get("model") or "-"
@@ -575,7 +676,7 @@ def _add_server_options(parser: argparse.ArgumentParser, *, model_required: bool
     parser.add_argument("--moe-policy", default=None, help="Override MoE offload policy")
     parser.add_argument("--moe-budget-gib", type=float, default=None, help="Override MoE VRAM budget (GiB)")
     parser.add_argument("--host", default=None, help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=None, help="Listen port (default: 5000)")
+    parser.add_argument("--port", type=int, default=None, help=f"Listen port (default: {DEFAULT_PORT})")
     parser.add_argument("--backend", choices=("auto", "rocm", "cuda"), default=None, help="Backend mode")
     parser.add_argument("--model-name", default=None, help="Display model ID for /v1/models")
 
@@ -684,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
             moe_policy=args.moe_policy,
             moe_budget_gib=args.moe_budget_gib,
             host=args.host or "127.0.0.1",
-            port=args.port if args.port is not None else 5000,
+            port=args.port if args.port is not None else DEFAULT_PORT,
             backend=args.backend or "auto",
             model_name=args.model_name,
             foreground=args.foreground,
@@ -724,7 +825,7 @@ def main(argv: list[str] | None = None) -> int:
             "moe_policy": args.moe_policy if args.moe_policy is not None else saved.get("moe_policy"),
             "moe_budget_gib": args.moe_budget_gib if args.moe_budget_gib is not None else saved.get("moe_budget_gib"),
             "host": args.host if args.host is not None else (saved.get("host") or "127.0.0.1"),
-            "port": args.port if args.port is not None else int(saved.get("port") or 5000),
+            "port": args.port if args.port is not None else int(saved.get("port") or DEFAULT_PORT),
             "backend": args.backend if args.backend is not None else (saved.get("backend") or "auto"),
             "model_name": args.model_name if args.model_name is not None else saved.get("model_name"),
         }

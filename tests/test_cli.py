@@ -1,4 +1,4 @@
-"""CPU unit tests for exl3_rdna4.cli, exl3_rdna4.gui, and serve.py swarm-size hooks."""
+"""CPU unit tests for exl3_rdna4.cli and exl3_rdna4.gui."""
 from __future__ import annotations
 
 import io
@@ -14,16 +14,38 @@ from urllib.request import Request, urlopen
 
 from exl3_rdna4 import cli, gui
 from exl3_rdna4.adaptive_spec import PROFILES
-from exl3_rdna4.serve import EngineRuntime, parse_args
 
 
-class CliStateAndHelpersTests(unittest.TestCase):
+class CliProfileAndCommandTests(unittest.TestCase):
+    def test_select_profile_named_and_unknown(self):
+        self.assertIs(cli.select_profile("swarm6"), PROFILES["swarm6"])
+        self.assertIs(cli.select_profile("rtx4070ti-12g"), PROFILES["rtx4070ti-12g"])
+        with self.assertRaises(KeyError):
+            cli.select_profile("does-not-exist")
+
+    def test_select_profile_auto_by_vram(self):
+        self.assertIs(
+            cli.select_profile("auto", vram_total_mib=12288.0),
+            PROFILES["rtx4070ti-12g"],
+        )
+        self.assertIs(
+            cli.select_profile("auto", vram_total_mib=13500.0),
+            PROFILES["rtx4070ti-12g"],
+        )
+        self.assertIs(
+            cli.select_profile("auto", vram_total_mib=16304.0),
+            PROFILES["balanced"],
+        )
+        with patch("exl3_rdna4.cli.read_gpu_memory_mib", return_value={}):
+            self.assertIs(cli.select_profile("auto"), PROFILES["balanced"])
+
     def test_get_state_dir_respects_env_var(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
                 self.assertEqual(cli.get_state_dir(), Path(tmp))
 
-    def test_build_serve_command_forwards_swarm_size_and_overrides(self):
+    def test_build_serve_command_targets_server_with_profile_expansion(self):
+        prof = PROFILES["swarm6"]
         cmd = cli.build_serve_command(
             "/models/qwen",
             profile="swarm6",
@@ -33,21 +55,59 @@ class CliStateAndHelpersTests(unittest.TestCase):
             moe_policy="hybrid_pin_lru",
             moe_budget_gib=6.75,
             host="127.0.0.1",
-            port=5123,
+            port=8090,
             backend="rocm",
             model_name="qwen-test",
         )
-        self.assertIn("exl3_rdna4.serve", cmd)
+        self.assertIn("exl3_rdna4.server", cmd)
+        self.assertNotIn("exl3_rdna4.serve", cmd)
+        self.assertNotIn("--profile", cmd)
+        self.assertNotIn("--swarm-size", cmd)
+        self.assertNotIn("--kv-bits", cmd)
+        self.assertNotIn("--host", cmd)
+        self.assertNotIn("--backend", cmd)
         self.assertEqual(cmd[cmd.index("--model-dir") + 1], "/models/qwen")
-        self.assertEqual(cmd[cmd.index("--profile") + 1], "swarm6")
-        self.assertEqual(cmd[cmd.index("--swarm-size") + 1], "6")
+        self.assertEqual(cmd[cmd.index("--port") + 1], "8090")
         self.assertEqual(cmd[cmd.index("--ctx") + 1], "65536")
-        self.assertEqual(cmd[cmd.index("--kv-bits") + 1], "2")
-        self.assertEqual(cmd[cmd.index("--moe-policy") + 1], "hybrid_pin_lru")
-        self.assertEqual(cmd[cmd.index("--moe-budget-gib") + 1], "6.75")
-        self.assertEqual(cmd[cmd.index("--port") + 1], "5123")
-        self.assertEqual(cmd[cmd.index("--model-name") + 1], "qwen-test")
+        self.assertEqual(cmd[cmd.index("--kv") + 1], "2")
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], str(prof.mtp_depth))
+        self.assertEqual(cmd[cmd.index("--sparse-head") + 1], str(prof.sparse_head))
+        self.assertEqual(cmd[cmd.index("--draft-max-rows") + 1], "16")
+        self.assertEqual(cmd[cmd.index("--max-batch") + 1], "6")
+        self.assertEqual(cmd[cmd.index("--chunk") + 1], str(prof.chunk_size))
+        self.assertEqual(cmd[cmd.index("--shared-chunk") + 1], str(prof.shared_chunk_size))
+        self.assertEqual(cmd[cmd.index("--prefill-cooldown") + 1], str(prof.prefill_cooldown))
+        self.assertEqual(cmd[cmd.index("--cpu-cache-mib") + 1], str(prof.cpu_cache_mib))
+        self.assertEqual(cmd[cmd.index("--state-mib") + 1], str(prof.state_cache_mib))
+        self.assertEqual(cmd[cmd.index("--checkpoint-interval") + 1], str(prof.checkpoint_interval))
+        self.assertEqual(cmd[cmd.index("--moe-offload-policy") + 1], "hybrid_pin_lru")
+        self.assertEqual(cmd[cmd.index("--moe-offload-budget-gib") + 1], "6.75")
+        self.assertEqual(
+            cmd[cmd.index("--moe-offload-per-layer-reserved") + 1],
+            str(prof.moe_offload_per_layer_reserved),
+        )
+        self.assertEqual(
+            cmd[cmd.index("--spec-disable-at-batch") + 1],
+            str(prof.spec_disable_at_batch),
+        )
+        self.assertIn("--gdn-single-fence", cmd)
+        self.assertEqual(
+            cmd[cmd.index("--moe-offload-pool-slots") + 1],
+            str(prof.moe_offload_pool_slots),
+        )
+        self.assertEqual(cmd[cmd.index("--model-alias") + 1], "qwen-test")
 
+    def test_build_serve_command_clamps_max_batch_and_omits_optional_pool_slots(self):
+        cmd_hi = cli.build_serve_command("/models/qwen", profile="balanced", swarm_size=32)
+        self.assertEqual(cmd_hi[cmd_hi.index("--max-batch") + 1], "8")
+        self.assertEqual(cmd_hi[cmd_hi.index("--port") + 1], "8081")
+        self.assertNotIn("--moe-offload-pool-slots", cmd_hi)
+
+        cmd_lo = cli.build_serve_command("/models/qwen", profile="balanced", swarm_size=0)
+        self.assertEqual(cmd_lo[cmd_lo.index("--max-batch") + 1], "1")
+
+
+class CliLifecycleTests(unittest.TestCase):
     def test_profiles_list_and_cli_json(self):
         items = cli.list_profiles_data()
         names = {item["name"] for item in items}
@@ -68,11 +128,11 @@ class CliStateAndHelpersTests(unittest.TestCase):
                     info = cli.get_status()
                 self.assertFalse(info["running"])
                 self.assertEqual(info["state"], "STOPPED")
-                self.assertEqual(info["url"], "http://127.0.0.1:5000/v1")
+                self.assertEqual(info["url"], "http://127.0.0.1:8081/v1")
 
                 summary = cli.format_status_summary(info)
                 self.assertIn("STOPPED", summary)
-                self.assertIn("http://127.0.0.1:5000/v1", summary)
+                self.assertIn("http://127.0.0.1:8081/v1", summary)
 
                 buf = io.StringIO()
                 with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
@@ -82,90 +142,73 @@ class CliStateAndHelpersTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 parsed = json.loads(buf.getvalue())
                 self.assertEqual(parsed["state"], "STOPPED")
+                self.assertEqual(parsed["port"], 8081)
 
     def test_status_mocked_running_with_health(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = {
                 "pid": 4242,
                 "host": "127.0.0.1",
-                "port": 5001,
+                "port": 8081,
                 "model_dir": "/models/qwen",
                 "profile": "balanced",
                 "swarm_size": 4,
             }
             Path(tmp, "server.json").write_text(json.dumps(state), encoding="utf-8")
-            health = {
-                "status": "ok",
-                "model": "qwen-live",
-                "profile": "balanced",
-                "swarm_size": 4,
-                "ctx": 49152,
-                "kv_bits": 4,
-                "moe_offload": True,
-                "moe_policy": "hybrid_pin_lru",
-                "moe_budget_gib": 6.5,
-                "uptime_s": 123.4,
-                "vram": {"vram_used_mib": 10240.0, "vram_total_mib": 16304.0},
-            }
+            health = {"status": "ok"}
+            vram = {"vram_used_mib": 10240.0, "vram_total_mib": 16304.0}
             with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
                 with patch("exl3_rdna4.cli.is_pid_running", return_value=True):
                     with patch("exl3_rdna4.cli._probe_health", return_value=health):
-                        info = cli.get_status()
+                        with patch("exl3_rdna4.cli.read_gpu_memory_mib", return_value=vram):
+                            info = cli.get_status()
 
             self.assertTrue(info["running"])
             self.assertTrue(info["healthy"])
             self.assertEqual(info["state"], "RUNNING")
-            self.assertEqual(info["model"], "qwen-live")
+            self.assertEqual(info["model"], "qwen")
             self.assertEqual(info["swarm_size"], 4)
-            self.assertEqual(info["uptime_s"], 123.4)
             summary = cli.format_status_summary(info)
             self.assertIn("RUNNING", summary)
             self.assertIn("10240 / 16304 MiB", summary)
-            self.assertIn("hybrid_pin_lru", summary)
 
     def test_start_and_stop_mocked_subprocess(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_proc = MagicMock()
             fake_proc.pid = 9876
             fake_proc.poll.return_value = None
-            health = {
-                "status": "ok",
-                "model": "my-model",
-                "profile": "swarm6",
-                "swarm_size": 6,
-                "ctx": 458752,
-                "kv_bits": 2,
-                "moe_offload": True,
-                "moe_policy": "hybrid_pin_lru",
-                "moe_budget_gib": 6.75,
-                "uptime_s": 1.2,
-                "vram": {},
-            }
+            health = {"status": "ok"}
 
             with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
                 with patch("exl3_rdna4.cli.subprocess.Popen", return_value=fake_proc) as mock_popen:
                     with patch("exl3_rdna4.cli.is_pid_running", return_value=True):
                         with patch("exl3_rdna4.cli._probe_health", return_value=health):
-                            res = cli.start_server(
-                                "/models/my-model",
-                                profile="swarm6",
-                                swarm_size=6,
-                                port=5055,
-                                wait=True,
-                                wait_timeout=2.0,
-                            )
+                            with patch("exl3_rdna4.cli.read_gpu_memory_mib", return_value={}):
+                                res = cli.start_server(
+                                    "/models/my-model",
+                                    profile="swarm6",
+                                    swarm_size=6,
+                                    port=8085,
+                                    backend="rocm",
+                                    wait=True,
+                                    wait_timeout=2.0,
+                                )
 
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["ready"])
                 self.assertEqual(res["pid"], 9876)
                 launched_cmd = mock_popen.call_args.args[0]
-                self.assertIn("--swarm-size", launched_cmd)
-                self.assertEqual(launched_cmd[launched_cmd.index("--swarm-size") + 1], "6")
+                self.assertIn("exl3_rdna4.server", launched_cmd)
+                self.assertEqual(launched_cmd[launched_cmd.index("--max-batch") + 1], "6")
+                launched_env = mock_popen.call_args.kwargs["env"]
+                self.assertEqual(launched_env["EXL3_MOE_OFFLOAD"], "1")
+                self.assertEqual(launched_env["EXL3_ROCM_DECODE_MAX_BSZ"], "16")
                 self.assertTrue(Path(tmp, "server.json").is_file())
 
                 with patch("exl3_rdna4.cli.is_pid_running", side_effect=[True, False]):
                     with patch("exl3_rdna4.cli.terminate_pid", return_value=True) as mock_term:
-                        stop_res = cli.stop_server(force=False)
+                        with patch("exl3_rdna4.cli.read_gpu_memory_mib", return_value={}):
+                            stop_res = cli.stop_server(force=False)
                 self.assertTrue(stop_res["ok"])
                 self.assertTrue(stop_res["stopped"])
                 mock_term.assert_called_once_with(9876, force=False)
@@ -174,7 +217,7 @@ class CliStateAndHelpersTests(unittest.TestCase):
     def test_start_refuses_when_already_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "server.json").write_text(
-                json.dumps({"pid": 1111, "host": "127.0.0.1", "port": 5000}),
+                json.dumps({"pid": 1111, "host": "127.0.0.1", "port": 8081}),
                 encoding="utf-8",
             )
             with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
@@ -185,16 +228,10 @@ class CliStateAndHelpersTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("already running", res["error"])
 
-    def test_serve_parse_args_and_runtime_swarm_size(self):
-        args = parse_args(["--model-dir", "/models/qwen", "--swarm-size", "6"])
-        self.assertEqual(args.swarm_size, 6)
-        args_alias = parse_args(["--model-dir", "/models/qwen", "--max-batch", "4"])
-        self.assertEqual(args_alias.swarm_size, 4)
-
-        rt = EngineRuntime("/models/qwen", PROFILES["long"], swarm_size=4)
-        self.assertEqual(rt.max_batch, 4)
-        self.assertEqual(rt.draft_max_rows, 16)
-        self.assertIsInstance(rt.started_at, float)
+    def test_start_env_disables_moe_offload_when_policy_none(self):
+        env = cli._build_serve_env(profile="swarm6", swarm_size=4, moe_policy="none", backend="cuda")
+        self.assertEqual(env["EXL3_MOE_OFFLOAD"], "0")
+        self.assertNotIn("EXL3_ROCM_DECODE_MAX_BSZ", env)
 
 
 class GuiServerTests(unittest.TestCase):
@@ -212,11 +249,13 @@ class GuiServerTests(unittest.TestCase):
                             self.assertEqual(resp.status, 200)
                             body = resp.read().decode("utf-8")
                             self.assertIn("exl3-rdna4 Server Control", body)
+                            self.assertIn('value="8081"', body)
 
                         with urlopen(f"{base}/api/status", timeout=3) as resp:
                             self.assertEqual(resp.status, 200)
                             status = json.loads(resp.read().decode("utf-8"))
                             self.assertEqual(status["state"], "STOPPED")
+                            self.assertEqual(status["port"], 8081)
 
                         with urlopen(f"{base}/api/profiles", timeout=3) as resp:
                             self.assertEqual(resp.status, 200)

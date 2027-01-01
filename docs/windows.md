@@ -35,7 +35,8 @@ The installer will automatically:
 2. Auto-detect your GPU via `Win32_VideoController` (`RX 9070` / `Radeon RX 90` → `9070xt`, `RTX 4070` / `NVIDIA` → `4070ti`).
 3. Create `.venv` and upgrade `pip`, `wheel`, `setuptools`, and `ninja`.
 4. Install the matching PyTorch build **and all ExLlamaV3 `v1.7.1` Python runtime dependencies** automatically:
-   - `tokenizers>=0.21.1`, `numpy>=2.1.0`, `rich`, `typing_extensions`, `safetensors>=0.3.2`, `ninja`, `pillow`, `pyyaml`, `marisa_trie`, `pydantic`, `llguidance>=1.7.0`, `fastapi>=0.115`, `uvicorn>=0.28.1`
+   - `tokenizers>=0.21.1`, `numpy>=2.1.0`, `rich`, `typing_extensions`, `safetensors>=0.3.2`, `ninja`, `pillow`, `pyyaml`, `marisa_trie`, `pydantic`, `llguidance>=1.7.0`
+   - Note: the built-in `exl3-rdna4-server` uses Python stdlib HTTP (`http.server.ThreadingHTTPServer`) and needs no FastAPI/Uvicorn dependency.
    - On **RTX 4070 Ti (`cu128`)**: also installs `triton-windows`.
    - On **RX 9070 XT (`rocm10.0.0`)**: installs from AMD's `whl-next` index (`torch[device-gfx1201]==2.13.0+rocm10.0.0`, `rocm[libraries,devel,device-gfx1201]==10.0.0`), runs `python -m rocm_sdk init`, and intentionally **skips** CUDA-only PyPI `triton-windows` to avoid conflicts with ROCm.
 5. Download and install the matching prebuilt patched `exllamav3` wheel from the release tag (`--no-deps`, so it never overwrites your PyTorch/Triton stack). If no matching wheel is published or you pass `-BuildFromSource`, it falls back to building from source.
@@ -62,25 +63,26 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -BuildFromS
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -SkipVerify
 ```
 
-## Choosing Your OpenAI Server (`exl3_rdna4.serve` vs. TabbyAPI)
+## Choosing Your OpenAI Server (`exl3-rdna4-server` vs. TabbyAPI)
 
 The Windows installer equips you with **both** OpenAI-compatible servers out of the box (pass `-NoTabbyApi` to install only the built-in server):
 
-| Feature | Option A: `python -m exl3_rdna4.serve` | Option B: TabbyAPI (`third_party\tabbyAPI`) |
+| Feature | Option A: `exl3-rdna4-server` (`exl3_rdna4.server`) | Option B: TabbyAPI (`third_party\tabbyAPI`) |
 |---|---|---|
-| **Installed by default?** | Yes (including with `-NoTabbyApi`) | Yes (skip with `-NoTabbyApi`) |
-| **Patched C++/HIP/CUDA kernels** | Yes (`0001..0008`, `0010`) | Yes (`0001..0008`, `0010`) |
+| **Installed by default?** | Yes (including with `-NoTabbyApi`, zero extra deps) | Yes (skip with `-NoTabbyApi`) |
+| **Default port** | `8081` | `5000` |
+| **Patched C++/HIP/CUDA kernels** | Yes (`0001..0013`) | Yes (`0001..0013`) |
 | **`MoEExpertResidencyManager`** | Yes (native) | No (uses upstream `model.load()`) |
 | **Async `gdn_restore`** | Yes (native) | No |
 | **`AdaptiveSpeculativeController`** | Yes (native) | No |
-| **Vision / LoRA / grammar** | Minimal OpenAI API | Full TabbyAPI feature set |
-| **Best for** | 12 GiB RTX 4070 Ti 35B MoE offloading; 16 GiB RX 9070 XT 320K–512K / 448K `swarm6` | Resident models that fit completely in VRAM |
+| **Tool calling / reasoning / vision / grammar** | Full Qwen4 tool calling, reasoning, `--vision-pinned`, JSON schema grammar, `streaming_load` | Full TabbyAPI feature set (incl. LoRA) |
+| **Best for** | Production OpenAI/Open WebUI server, 12 GiB RTX 4070 Ti 35B MoE offloading, 16 GiB RX 9070 XT 320K–512K / 448K `swarm6` | Resident models needing TabbyAPI-specific workflows (e.g., LoRA) |
 
-### Option A — Built-in `exl3_rdna4.serve` (Recommended for Offload & `swarm6`)
+### Option A — Built-in `exl3-rdna4-server` (Recommended)
 
-`exl3_rdna4.serve` natively attaches `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes OpenAI `/v1/chat/completions`, `/v1/models`, and `/health`.
+`exl3-rdna4-server` (`python -m exl3_rdna4.server`, zero extra dependencies) is a full production-grade, OpenAI/Open WebUI-compatible continuous-batching server using Python stdlib HTTP. It supports Qwen4 tool calling, reasoning, `--vision-pinned`, JSON schema grammar, and `streaming_load`, and natively integrates `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/slots`, `/props`, `/metrics`, and `/v1/exl3/telemetry`.
 
-The easiest way to run the server is via the `exl3-ctl` workflow CLI, which wraps `python -m exl3_rdna4.serve` with process management, logging, and profile awareness. It defaults to CLI-only mode (no GUI unless you explicitly opt in with `--gui`):
+The easiest way to run the server is via the `exl3-ctl` workflow CLI, which wraps `python -m exl3_rdna4.server` with process management, logging, and profile awareness. It defaults to CLI-only mode (no GUI unless you explicitly opt in with `--gui`):
 
 ```powershell
 # Start the server with a named profile
@@ -116,10 +118,12 @@ exl3-ctl gui --profile swarm6
 | `--moe-budget-gib GIB` | MoE residency budget in GiB |
 | `--json` | Emit machine-readable JSON status output for scripting |
 
-You can also invoke the underlying module directly:
+You can also invoke the server directly:
 
 ```powershell
-python -m exl3_rdna4.serve --model-dir C:\models\YourModel --profile auto --port 5000
+exl3-rdna4-server --model-dir C:\models\YourModel --port 8081 --ctx 32768 --kv 4 --max-batch 4
+# or:
+python -m exl3_rdna4.server --model-dir C:\models\YourModel --port 8081
 ```
 
 ### Option B — TabbyAPI (Vision / LoRA / Grammar for Resident Models)

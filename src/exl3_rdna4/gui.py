@@ -114,7 +114,7 @@ _INDEX_HTML = """<!doctype html>
     <div class="form-grid">
       <label style="grid-column: span 2">Model Directory<input id="f-model" placeholder="/path/to/exl3-model"></label>
       <label>Profile<select id="f-profile"><option value="auto">auto</option></select></label>
-      <label>Server Port<input id="f-port" type="number" value="5000" min="1" max="65535"></label>
+      <label>Server Port<input id="f-port" type="number" value="8081" min="1" max="65535"></label>
       <label>Swarm Size<input id="f-swarm" type="number" placeholder="profile default" min="1"></label>
       <label>Context Tokens<input id="f-ctx" type="number" placeholder="profile default" min="1024"></label>
       <label>KV Bits<select id="f-kv"><option value="">default</option><option value="2">Q2</option><option value="3">Q3</option><option value="4">Q4</option><option value="8">Q8</option><option value="16">FP16</option></select></label>
@@ -147,7 +147,7 @@ function payloadFromForm() {
   return {
     model_dir: $("f-model").value.trim(),
     profile: $("f-profile").value || "auto",
-    port: num($("f-port").value) || 5000,
+    port: num($("f-port").value) || 8081,
     swarm_size: num($("f-swarm").value),
     ctx: num($("f-ctx").value),
     kv_bits: num($("f-kv").value),
@@ -378,7 +378,7 @@ class GuiHandler(BaseHTTPRequestHandler):
                 host = _opt_str(body.get("host"), "host") or "127.0.0.1"
                 port = _opt_int(body.get("port"), "port")
                 if port is None:
-                    port = 5000
+                    port = 8081
                 if not (1 <= port <= 65535):
                     raise ValueError("port must be between 1 and 65535")
                 swarm_size = _opt_int(body.get("swarm_size"), "swarm_size")

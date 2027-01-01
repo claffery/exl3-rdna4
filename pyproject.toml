@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exl3-rdna4"
+version = "0.1.0"
+description = "RDNA 4 (gfx1201) ROCm/HIP kernel patches and inference engine extensions for ExLlamaV3"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.10.11"
+authors = [{ name = "exl3-rdna4 contributors" }]
+keywords = ["exllamav3", "rdna4", "gfx1201", "rocm", "hip", "moe", "llm", "inference"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=2.1.0",
+]
+
+[project.optional-dependencies]
+# Core runtime dependencies are installed alongside ROCm PyTorch and patched ExLlamaV3 v1.7.1.
+# See docs/installation.md for exact ROCm 10.0 / gfx1201 wheel setup.
+runtime = [
+    "torch>=2.6.0",
+    "safetensors>=0.3.2",
+    "tokenizers>=0.21.1",
+    "ninja",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/claffery/exl3-rdna4"
+Repository = "https://github.com/claffery/exl3-rdna4"
+Issues = "https://github.com/claffery/exl3-rdna4/issues"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

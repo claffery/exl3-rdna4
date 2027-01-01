@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Compiled C++/HIP/ROCm extensions
+*.so
+*.o
+*.a
+*.hipfb
+*.hsaco
+
+# Local checkouts, runtimes, models, and generated caches
+.local/
+third_party/exllamav3/
+models/
+caches/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+
+# Benchmark outputs & temporary traces
+results/*.jsonl
+results/*.json
+!benchmarks/results/rx9070xt_verified.json
+*.log
+*.tmp
+*.bak
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor cruft
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Coverage & vendored trees
+.coverage
+htmlcov/
+third_party/
+
+# Model artifacts
+*.ckpt
+*.onnx
+*.ggml
+*.tar.gz
+*.zip

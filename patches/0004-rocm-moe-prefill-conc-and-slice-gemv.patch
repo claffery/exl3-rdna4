@@ -1,0 +1,215 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+index df07f4c..164b7e3 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+@@ -700,9 +700,9 @@ int exl3_mgemm_gr
+ 
+ #if defined(USE_ROCM)
+     // RDNA: the plain-launch multi-matrix GEMVs (rocm/quant/exl3_mgemv_rdna.cu, exl3_gemv_multirow_rdna.cu)
+-    // take m = 1..8 ahead of the cooperative kernel. Sliced mode is per-source strided, which they do not
+-    // handle, so it stays on the cooperative kernel
+-    if (size_m >= 1 && size_m <= exl3_gemv_max_m() && force_shape_idx <= 0 && force_num_sms <= 0 && !had_src_list
++    // take m = 1..exl3_gemv_max_m() ahead of the cooperative kernel, including sliced mode (had_src_list +
++    // n_stride_list) when EXL3_ROCM_SLICE_GEMV != 0.
++    if (size_m >= 1 && size_m <= exl3_gemv_max_m() && force_shape_idx <= 0 && force_num_sms <= 0
+         && (!half_k || exl3_rocm_half_gemv_enabled()))
+     {
+         if (exl3_mgemv_multirow_try_launch
+@@ -712,6 +712,7 @@ int exl3_mgemm_gr
+             size_m, size_k, size_n, half_k ? EXL3_HALF_BITS(K) : K, cb, c_fp32,
+             bszm_in, bszm_out, min_index, max_index, num_tokens,
+             size_n_list_ptr, c_list_ptr,
++            n_stride_list_ptr, had_src_list_ptr, num_had_src,
+             device, stream, graph
+         ))
+         {
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe.cu b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
+index e180fc1..783abe7 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe.cu
+@@ -210,10 +210,22 @@ static int moe_blocks_per_sm(fp_exl3_moe_kernel kernel, int device, int smem)
+ int exl3_moe_max_concurrency(int device)
+ {
+     int num_sms = DevCtx::instance().get_num_sms(device);
+-    // Buffer count for the widest case: the pipelined kernel at its verified blocks per WGP (representative
+-    // instance K = 2, N = 256, mul1; every pipe instance has the same register budget and LDS request). The
+-    // launch re-checks the instance it runs
+-    int bps = moe_pipe_enabled() ? moe_blocks_per_sm(exl3_moe_kernel_instances_pipe[4 * 2 + 2 * 1 + 1], device, moe_pipe_smem(256)) : 1;
++    // Buffer count for the widest co-resident pipelined kernel on this device. launch_rocm() re-checks
++    // moe_blocks_per_sm() on the actual launched kernel and clamps l_num_groups, so probing half-rate
++    // H2 (2.5 bpw) alongside integer K2 lets 2-block/WGP H2 kernels reach full concurrency without
++    // oversubscribing 1-block/WGP integer kernels. EXL3_ROCM_MOE_CONC_PROBE=0 restores K2-only probing.
++    int bps = 1;
++    if (moe_pipe_enabled())
++    {
++        bps = moe_blocks_per_sm(exl3_moe_kernel_instances_pipe[4 * 2 + 2 * 1 + 1], device, moe_pipe_smem(256));
++        const char* probe_env = getenv("EXL3_ROCM_MOE_CONC_PROBE");
++        if (!(probe_env && probe_env[0] == '0') && moe_half_pipe_enabled())
++        {
++            bps = MAX(bps, moe_blocks_per_sm(exl3_moe_kernel_instances_pipe_half[2 * 1 + 1], device, moe_pipe_smem(256)));
++            if (rocm_has_wmma_i8(device) && moe_pipe_i8_enabled(device))
++                bps = MAX(bps, moe_blocks_per_sm(exl3_moe_kernel_instances_pipe_half_i8[2 * 1 + 1], device, moe_pipe_i8_smem(256)));
++        }
++    }
+     return MIN(num_sms * bps / moe_group_width(), MOE_MAX_GROUPS);
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index cb84f98..3332341 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -410,7 +410,9 @@ void exl3_gemv_mr_had_in_multi
+     const int bszm_in,
+     const int bszm,
+     const int min_index,
+-    const int max_index
++    const int max_index,
++    const int* __restrict__ had_src_list,
++    const int num_had_src
+ )
+ {
+     if (blockIdx.x == 0 && threadIdx.x == 0)
+@@ -422,19 +424,29 @@ void exl3_gemv_mr_had_in_multi
+     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+     const int lane = threadIdx.x % 32;
+     const int k_segs = size_k / 128;
+-    if (warp_id >= bszm * size_m * k_segs) return;
++    const int n_slabs = had_src_list ? num_had_src : bszm;
++    if (warp_id >= n_slabs * size_m * k_segs) return;
+     const int j   = warp_id / (size_m * k_segs);
+     const int row = (warp_id / k_segs) % size_m;
+     const int seg = warp_id % k_segs;
+ 
+-    int orig_pos;
+-    int mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
+-    if (mat_index < 0) return;
++    int mat_index = j;
++    int in_j = j;
++    if (had_src_list)
++    {
++        in_j = (bszm_in == 1) ? 0 : had_src_list[bszm + j];
++    }
++    else
++    {
++        int orig_pos;
++        mat_index = exl3_mgemv_mat_index(indices, j, bszm, min_index, max_index, &orig_pos);
++        if (mat_index < 0) return;
++        in_j = (bszm_in == 1) ? 0 : j;
++    }
+ 
+     const half* suh = (const half*) suh_list[mat_index];
+-    // A slab j (or the broadcast input), row `row`; A_had slabs follow packed slot numbering
+-    const half* A_src = (bszm_in == 1 ? A : A + (int64_t) j * size_m * size_k)
+-                        + (int64_t) row * size_k + seg * 128;
++    // A slab in_j (or the broadcast input), row `row`; A_had slabs follow packed slot or source numbering
++    const half* A_src = A + ((int64_t) in_j * size_m + row) * size_k + seg * 128;
+     half* dst = A_had + ((int64_t) j * size_m + row) * size_k + seg * 128;
+     exl3_gemv_had_in_128(A_src, dst, suh + seg * 128, lane);
+ }
+@@ -634,7 +646,9 @@ void exl3_gemv_mr_dot_multi
+     const int core,
+     const int tpb,
+     const int num_tokens,                 // weighted form: reduction groups (0: unweighted)
+-    const int weighted
++    const int weighted,
++    const int* __restrict__ n_stride_list,
++    const int* __restrict__ had_src_list
+ )
+ {
+     const int warp_id = threadIdx.x / 32;
+@@ -672,7 +686,9 @@ void exl3_gemv_mr_dot_multi
+     const int strip = blockIdx.z;
+     const int r_off = strip * 8;
+     const int rows_valid = (size_m - r_off) < 8 ? (size_m - r_off) : 8;
+-    const int ldc = c_list ? n_j : size_n;
++    const int b_stride_tiles = n_stride_list ? (n_stride_list[mat_index] / 16) : n_tiles_j;
++    const int ldc = n_stride_list ? n_stride_list[mat_index] : (c_list ? n_j : size_n);
++    const int had_j = had_src_list ? had_src_list[mat_index] : j;
+     const int64_t row_off = (c_list ? 0 : (int64_t) j * size_m * size_n) + (int64_t) r_off * ldc;
+     const int n_segs = size_n / 128;
+     if (M == 1 && weighted)   // launch-uniform; size_m == 1, no lists (entry point)
+@@ -692,8 +708,8 @@ void exl3_gemv_mr_dot_multi
+     }
+     exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M>
+     (
+-        A_had + ((int64_t) j * size_m + r_off) * size_k, size_k,
+-        (const uint16_t*) B_list[mat_index], size_k, n_tiles_j, tile_n,
++        A_had + ((int64_t) had_j * size_m + r_off) * size_k, size_k,
++        (const uint16_t*) B_list[mat_index], size_k, b_stride_tiles, tile_n,
+         Cb, row_off, ldc, rows_valid, (const half*) svh_list[mat_index],
+         pb->seg_counters + (strip * bszm + j) * n_segs, warp_id, lane, core, tpb
+     );
+@@ -849,6 +865,9 @@ bool exl3_mgemv_multirow_try_launch
+     int num_tokens,
+     const int* size_n_list,
+     void** c_list,
++    const int* n_stride_list,
++    const int* had_src_list,
++    int num_had_src,
+     int device,
+     cudaStream_t stream,
+     Graph* graph
+@@ -857,6 +876,12 @@ bool exl3_mgemv_multirow_try_launch
+     if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
+     if (size_k % 128 || size_n % 128) return false;
++    if (had_src_list)
++    {
++        const char* se = std::getenv("EXL3_ROCM_SLICE_GEMV");
++        if (se && atoi(se) == 0) return false;
++        if (!size_n_list || !c_list || !n_stride_list || num_had_src < 1 || indices_ptr || weights_ptr) return false;
++    }
+     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header
+     const bool weighted = weights_ptr != nullptr;
+     if (weighted && (size_m != 1 || !exl3_gemv_mr_weighted_enabled())) return false;
+@@ -882,13 +907,15 @@ bool exl3_mgemv_multirow_try_launch
+ 
+     // 1. Rotation + patch sites
+     {
+-        int blocks = CEIL_DIVIDE(bszm * size_m * (size_k / 128) * 32, 256);
++        int n_slabs = had_src_list ? num_had_src : bszm;
++        int blocks = CEIL_DIVIDE(n_slabs * size_m * (size_k / 128) * 32, 256);
+         hipLaunchKernelGGL
+         (
+             exl3_gemv_mr_had_in_multi,
+             dim3(blocks), dim3(256), 0, stream,
+             A_ptr, C_ptr, indices_ptr, weights_ptr, pb, suh_ptr_ptr, A_had_ptr,
+-            size_k, size_m, bszm_in, bszm, min_index, max_index
++            size_k, size_m, bszm_in, bszm, min_index, max_index,
++            had_src_list, num_had_src
+         );
+         if (graph)
+         {
+@@ -917,7 +944,7 @@ bool exl3_mgemv_multirow_try_launch
+         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+         LAUNCH_MR(exl3_gemv_mr_dot_multi, pb, B_ptr_ptr, svh_ptr_ptr, A_had_ptr,
+                   size_k, size_n, size_m, bszm, min_index, max_index, size_n_list, c_list, core, tpb,
+-                  num_tokens, weighted ? 1 : 0)
++                  num_tokens, weighted ? 1 : 0, n_stride_list, had_src_list)
+     }
+     return true;
+ }
+@@ -1678,7 +1705,8 @@ void exl3_rocm_moe_decode_fused_sh
+         LAUNCH_MR(exl3_gemv_mr_dot_multi,
+             pb, (const uintptr_t*) sh_gu_trellis.data_ptr(), (const uintptr_t*) sh_gu_svh.data_ptr(),
+             (const half*) sh_yh.data_ptr(), Hi, sh_I, bsz, 2, -1, -1,
+-            (const int*) nullptr, (void* const*) nullptr, core, tpb, 1, 0)
++            (const int*) nullptr, (void* const*) nullptr, core, tpb, 1, 0,
++            (const int*) nullptr, (const int*) nullptr)
+     }
+ 
+     // 4. Fused routed + shared SiLU*mul + down input rotation
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+index 9268e6c..f521bac 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+@@ -78,6 +78,9 @@ bool exl3_mgemv_multirow_try_launch
+     int num_tokens,
+     const int* size_n_list,
+     void** c_list,
++    const int* n_stride_list,
++    const int* had_src_list,
++    int num_had_src,
+     int device,
+     cudaStream_t stream,
+     Graph* graph

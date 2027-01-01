@@ -1,0 +1,432 @@
+diff --git a/exllamav3/cache/qsa.py b/exllamav3/cache/qsa.py
+index d9737c7..1c8b4e0 100644
+--- a/exllamav3/cache/qsa.py
++++ b/exllamav3/cache/qsa.py
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++import os
+ from typing_extensions import override
+ import numpy as np
+ import torch
+@@ -7,6 +8,16 @@ from .fp16 import CacheLayer_fp16
+ from .quant import CacheLayer_quant
+ from ..constants import PAGE_SIZE
+ 
++# Compact QSA raw_k ring: completed pages never read raw_k again (see get_archive_tensors).
++# Using an intra-page ring of 32 tokens (>= (compress_ratio - 1) + MAX_QLEN(16)) cuts raw_k
++# allocation by 8x with zero C++ ABI changes or page aliasing.
++# EXL3_QSA_COMPACT_RAW_K=0 restores the full (num_pages, PAGE_SIZE, D) allocation.
++_QSA_RAW_RING = 32
++
++
++def _qsa_compact_raw_k_enabled() -> bool:
++    return os.environ.get("EXL3_QSA_COMPACT_RAW_K", "0") == "1"
++
+ 
+ class QSAPlanes:
+     """
+@@ -25,7 +36,14 @@ class QSAPlanes:
+         self.compress_ratio = idx.compress_ratio
+         assert PAGE_SIZE % self.compress_ratio == 0
+         num_pages = max_num_tokens // PAGE_SIZE
+-        self.raw_k_shape = (num_pages, PAGE_SIZE, self.index_head_dim)
++        compact = (
++            _qsa_compact_raw_k_enabled()
++            and PAGE_SIZE % _QSA_RAW_RING == 0
++            and _QSA_RAW_RING % self.compress_ratio == 0
++            and _QSA_RAW_RING >= self.compress_ratio + 16
++        )
++        self.raw_k_stride = _QSA_RAW_RING if compact else PAGE_SIZE
++        self.raw_k_shape = (num_pages, self.raw_k_stride, self.index_head_dim)
+         self.pooled_shape = (num_pages, PAGE_SIZE // self.compress_ratio, self.index_head_dim)
+         self.raw_k = None
+         self.pooled = None
+@@ -44,8 +62,18 @@ class QSAPlanes:
+ 
+     @override
+     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
++        rs = self.raw_k_stride
++        if rs != source.raw_k_stride:
++            raise ValueError("QSA page copies require matching raw key layouts")
++        # This API has no source cursor. A truncated copy can target an older tail
++        # whose raw slots have been overwritten. The recurrent generator reuses
++        # only full pages; reject arbitrary partial copies that need raw keys.
++        if rs != PAGE_SIZE and num_tokens % self.compress_ratio:
++            raise ValueError("Compact QSA cannot copy a truncated raw-key block; "
++                             "set EXL3_QSA_COMPACT_RAW_K=0 for unaligned page copies")
+         super().copy_page(source, from_page, to_page, num_tokens)
+-        self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
++        if rs == PAGE_SIZE:
++            self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
+         nb = (num_tokens + self.compress_ratio - 1) // self.compress_ratio
+         self.pooled[to_page, :nb].copy_(source.pooled[from_page, :nb], non_blocking = True)
+ 
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index 736f7a5..5aa4e07 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -403,6 +403,14 @@ class Generator:
+         # take the ids before every forward's input from the caller
+         self.prev_ids = self.model.caps.get("prev_ids", 0)
+         self.draft_recurrent = bool(draft_model is not None and draft_model.caps.get("recurrent_states"))
++        self.compact_qsa = any(
++            getattr(layer, "raw_k_stride", PAGE_SIZE) != PAGE_SIZE
++            for c in (cache, draft_cache) if c is not None
++            for layer in c.layers.values()
++        )
++        if self.compact_qsa and (not self.target_recurrent or self.max_draft_tokens > 15):
++            raise ValueError("Compact QSA requires recurrent target replay and at most 15 speculative tokens. "
++                             "Set EXL3_QSA_COMPACT_RAW_K=0 to use the full raw key cache.")
+         if self.target_recurrent:
+             if self.max_draft_tokens > cache.max_history:
+                 raise ValueError(
+diff --git a/exllamav3/generator/job.py b/exllamav3/generator/job.py
+index 05986f2..22caab7 100644
+--- a/exllamav3/generator/job.py
++++ b/exllamav3/generator/job.py
+@@ -1087,7 +1087,9 @@ class Job:
+                 # During draft verification the state runs ahead of the accepted K/V position, so rewind to the
+                 # target position rather than by the checkpoint offset; every side of the pair must be able to
+                 # roll back in place, else the pair is restored from a stash
+-                if self.recurrent_state.can_rewind_to(target):
++                # Compact QSA only retains the recent raw indexer keys. Arbitrary banned-string
++                # rewinds must replay from a page boundary, even if recurrent state can rewind in place.
++                if not self.generator.compact_qsa and self.recurrent_state.can_rewind_to(target):
+                     self.recurrent_state.rewind_to(target)
+                     # A checkpoint stashed past the target was of the tokens that are going
+                     if (self.last_recurrent_checkpoint_pos or 0) > target:
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index 97f7f67..1bde55e 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -584,6 +584,7 @@ class BCAttn:
+         from .qsa_triton import (
+             _qsa_stage_kernel,
+             _qsa_pool_update_kernel,
++            _qsa_raw_update_kernel,
+             _qsa_sparse_split_kernel,
+         )
+         from .triton_paged import _paged_attn_decode_combine_kernel, combine_subtiles
+@@ -612,21 +613,30 @@ class BCAttn:
+             | {n: "constexpr" for n in ("eps", "H_i", "D")},
+             dict(eps = float(idx.q_layernorm.rms_norm_eps), H_i = Hi, D = Di), 2, 1, pointer_range_32 = ROCM)
+ 
+-        k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
+-            {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
+-             "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
+-            | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
+-            dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
++        raw_stride = self.qsa_layer.raw_k.shape[1]
++        if raw_stride == PAGE_SIZE:
++            k_raw_append = _compile_kernel(dev, _mla_plane_update_kernel,
++                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
++                 "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
++                | {n: "constexpr" for n in ("page_size", "D", "DST_D", "DST_OFF")},
++                dict(page_size = PAGE_SIZE, D = Di, DST_D = 0, DST_OFF = 0), 2, 2, pointer_range_32 = pr32)
++        else:
++            k_raw_append = _compile_kernel(dev, _qsa_raw_update_kernel,
++                {"rows_new": "*fp16:16", "plane_cache": "*fp16:16", "block_table": "*i32:16",
++                 "cache_seqlens": "*i32", "num_pages_per_seq": "i32", "append_len": "i32"}
++                | {n: "constexpr" for n in ("page_size", "D", "raw_stride")},
++                dict(page_size = PAGE_SIZE, D = Di, raw_stride = raw_stride), 2, 2, pointer_range_32 = pr32)
+ 
+         k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
+             {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
+              "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
+              "num_pages_per_row": "i32", "append_len": "i32"}
+             | {n: "constexpr" for n in (
+-                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
++                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS", "raw_stride")},
+             dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
+                  attn_factor = float(rope.attn_factor),
+-                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
++                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1,
++                 raw_stride = raw_stride), 2, 1,
+             pointer_range_32 = pr32)
+ 
+         wts = scores = pool_idx = indices = dsa_arr = None
+diff --git a/exllamav3/modules/attention_fn/qsa_triton.py b/exllamav3/modules/attention_fn/qsa_triton.py
+index 96c51f6..76d4c0c 100644
+--- a/exllamav3/modules/attention_fn/qsa_triton.py
++++ b/exllamav3/modules/attention_fn/qsa_triton.py
+@@ -72,9 +72,99 @@ def _qsa_stage_kernel(
+         tl.store(k_out + row * D + offs, x)
+ 
+ 
++@triton.jit(do_not_specialize = ["num_pages_per_seq", "append_len"])
++def _qsa_raw_update_kernel(
++    rows_new,            # (bsz, append_len, D) fp16
++    plane_cache,         # (pages, raw_stride, D) fp16
++    block_table,         # (bsz, num_pages_per_seq) i32
++    cache_seqlens,       # (bsz,) i32
++    num_pages_per_seq,
++    append_len,
++    page_size: tl.constexpr,
++    D: tl.constexpr,
++    raw_stride: tl.constexpr,
++):
++    """Append raw indexer keys into compact intra-page ring plane_cache[phys, page_off % raw_stride].
++    Runtime signature matches _mla_plane_update_kernel for drop-in BC_Attention compatibility."""
++    row = tl.program_id(0)
++    batch = row // append_len
++    pos = row - batch * append_len
++
++    abs_pos = tl.load(cache_seqlens + batch) + pos
++    page = abs_pos // page_size
++    page_off = abs_pos - page * page_size
++    phys = tl.load(block_table + batch * num_pages_per_seq + page)
++    tok = phys.to(tl.int64) * raw_stride + (page_off % raw_stride)
++
++    offs = tl.arange(0, D)
++    tl.store(plane_cache + tok * D + offs, tl.load(rows_new + row * D + offs))
++
++
++@triton.jit(do_not_specialize = ["num_pages_per_seq", "append_len"])
++def _qsa_raw_tail_update_kernel(
++    rows_new,            # (bsz, append_len, D) fp16
++    plane_cache,         # (pages, raw_stride, D) fp16
++    block_table,         # (bsz, num_pages_per_seq) i32
++    cache_seqlens,       # (bsz,) i32
++    num_pages_per_seq,
++    append_len,
++    page_size: tl.constexpr,
++    raw_stride: tl.constexpr,
++    P: tl.constexpr,
++    D: tl.constexpr,
++):
++    """Persist only the final incomplete (< P) tail tokens of a prefill chunk into raw_k."""
++    pid = tl.program_id(0)
++    batch = pid // P
++    j = pid - batch * P
++
++    pos0 = tl.load(cache_seqlens + batch)
++    t_end = pos0 + append_len
++    tail_n = t_end % P
++    if j >= tail_n:
++        return
++    abs_pos = t_end - tail_n + j
++    if abs_pos < pos0:
++        return
++
++    page = abs_pos // page_size
++    page_off = abs_pos - page * page_size
++    phys = tl.load(block_table + batch * num_pages_per_seq + page)
++    tok = phys.to(tl.int64) * raw_stride + (page_off % raw_stride)
++    src_row = batch * append_len + (abs_pos - pos0)
++
++    offs = tl.arange(0, D)
++    tl.store(plane_cache + tok * D + offs, tl.load(rows_new + src_row * D + offs))
++
++
++@triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
++def _qsa_prefill_pool_update_kernel(
++    kraw,                # (bsz, append_len, D) fp16 newly projected raw keys
++    raw_plane,           # flat (pages * raw_stride, D) fp16 prior incomplete tail keys
++    pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
++    k_norm_w,            # (D,) fp16
++    inv_freq,            # (ROPE_R // 2,) fp32
++    block_table,         # (bsz, num_pages_per_row) i32
++    cache_seqlens,       # (bsz,) i32, pre-append counts
++    num_pages_per_row,
++    append_len,
++    page_size: tl.constexpr,
++    raw_stride: tl.constexpr,
++    P: tl.constexpr,
++    D: tl.constexpr,
++    ROPE_R: tl.constexpr,
++    attn_factor: tl.constexpr,
++    eps: tl.constexpr,
++):
++    # Consume the old leading tail before the caller writes the new trailing tail.
++    _qsa_pool_core(raw_plane, pool_plane, k_norm_w, inv_freq, block_table, cache_seqlens,
++                   num_pages_per_row, append_len, page_size, P, D, ROPE_R, attn_factor,
++                   eps, raw_stride, kraw, True)
++
++
+ @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
+ def _qsa_pool_update_kernel(
+-    raw_plane,           # flat (pages * page_size, D) fp16 raw indexer keys
++    raw_plane,           # flat (pages * raw_stride, D) fp16 raw indexer keys
+     pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
+     k_norm_w,            # (D,) fp16
+     inv_freq,            # (ROPE_R // 2,) fp32
+@@ -89,6 +179,33 @@ def _qsa_pool_update_kernel(
+     attn_factor: tl.constexpr,
+     eps: tl.constexpr,
+     MAXPOOLS: tl.constexpr,      # grid height: append_len // P + 1
++    raw_stride: tl.constexpr = 0,
++):
++    _qsa_pool_core(raw_plane, pool_plane, k_norm_w, inv_freq, block_table, cache_seqlens,
++                   num_pages_per_row, append_len, page_size, P, D, ROPE_R, attn_factor,
++                   eps, raw_stride, raw_plane, False)
++
++
++@triton.jit
++def _qsa_pool_sum(rows, fresh, dim, valid, is_fresh, dim_ok, DIRECT: tl.constexpr):
++    # Keeping each load contiguous lets the backends retain the same reduction
++    # layout; selecting between addresses can erase alignment/contiguity hints.
++    mask = valid[:, None] & dim_ok[None, :]
++    if DIRECT:
++        old_values = tl.load(rows[:, None] + dim[None, :], mask & ~is_fresh[:, None], 0.0)
++        new_values = tl.load(fresh[:, None] + dim[None, :], mask & is_fresh[:, None], 0.0)
++        values = tl.where(is_fresh[:, None], new_values, old_values)
++    else:
++        values = tl.load(rows[:, None] + dim[None, :], mask, 0.0)
++    return tl.sum(values.to(tl.float32), axis = 0)
++
++
++@triton.jit
++def _qsa_pool_core(
++    raw_plane, pool_plane, k_norm_w, inv_freq, block_table, cache_seqlens,
++    num_pages_per_row, append_len, page_size: tl.constexpr, P: tl.constexpr, D: tl.constexpr,
++    ROPE_R: tl.constexpr, attn_factor: tl.constexpr, eps: tl.constexpr, raw_stride: tl.constexpr,
++    kraw, DIRECT: tl.constexpr,
+ ):
+     """(Re)build the pooled keys of the blocks touched by this append: fp32 mean of the
+     present raw keys, RMS norm (+1 constant bias), partial NEOX rope at the block start.
+@@ -114,20 +231,20 @@ def _qsa_pool_update_kernel(
+         ps_ok = offs_p >= ROPE_R
+     bt = block_table + b * num_pages_per_row
+     # Pools never straddle pages (page_size % P == 0): one scalar page lookup per pool
++    RS: tl.constexpr = raw_stride if raw_stride > 0 else page_size
+     phys0 = tl.load(bt + (pool * P) // page_size)
+-    row0 = phys0.to(tl.int64) * page_size + (pool * P) % page_size
++    row0 = phys0.to(tl.int64) * RS + ((pool * P) % page_size) % RS
+ 
+     if (P & (P - 1)) == 0:
+         offs_j = tl.arange(0, P)
+         valid_j = (pool * P + offs_j) < t_end
+-        rows = row0 + offs_j
+-        acc_lo = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_h[None, :],
+-                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
+-        acc_hi = tl.sum(tl.load(raw_plane + rows[:, None] * D + HALF + offs_h[None, :],
+-                                mask = valid_j[:, None], other = 0.0).to(tl.float32), axis = 0)
++        rows = raw_plane + (row0 + offs_j) * D
++        t = pool * P + offs_j
++        fresh = kraw + (b.to(tl.int64) * append_len + (t - pos0)) * D
++        acc_lo = _qsa_pool_sum(rows, fresh, offs_h, valid_j, t >= pos0, offs_h >= 0, DIRECT)
++        acc_hi = _qsa_pool_sum(rows, fresh, HALF + offs_h, valid_j, t >= pos0, offs_h >= 0, DIRECT)
+         if PASS > 0:
+-            acc_ps = tl.sum(tl.load(raw_plane + rows[:, None] * D + offs_p[None, :],
+-                                    mask = valid_j[:, None] & ps_ok[None, :], other = 0.0).to(tl.float32), axis = 0)
++            acc_ps = _qsa_pool_sum(rows, fresh, offs_p, valid_j, t >= pos0, ps_ok, DIRECT)
+         cnt = tl.sum(valid_j.to(tl.float32), axis = 0)
+     else:
+         acc_lo = tl.zeros((HALF,), tl.float32)
+@@ -138,6 +255,10 @@ def _qsa_pool_update_kernel(
+         for j in range(P):
+             if pool * P + j < t_end:
+                 row = raw_plane + (row0 + j) * D
++                if DIRECT:
++                    t = pool * P + j
++                    fresh = kraw + (b.to(tl.int64) * append_len + (t - pos0)) * D
++                    row = tl.where(t >= pos0, fresh, row)
+                 acc_lo += tl.load(row + offs_h).to(tl.float32)
+                 acc_hi += tl.load(row + HALF + offs_h).to(tl.float32)
+                 if PASS > 0:
+diff --git a/exllamav3/modules/qsa_indexer.py b/exllamav3/modules/qsa_indexer.py
+index 1f32d53..a728978 100644
+--- a/exllamav3/modules/qsa_indexer.py
++++ b/exllamav3/modules/qsa_indexer.py
+@@ -535,7 +535,13 @@ class QSAIndexer(Module):
+         no per-layer H2D copy of the positions, no index arithmetic in torch. The pool kernel
+         also writes the chunk's trailing incomplete pool (never selected; rebuilt once complete).
+         """
+-        from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
++        from .attention_fn.qsa_triton import (
++            _qsa_stage_kernel,
++            _qsa_pool_update_kernel,
++            _qsa_raw_update_kernel,
++            _qsa_raw_tail_update_kernel,
++            _qsa_prefill_pool_update_kernel,
++        )
+         from .attention_fn.mla_triton import _mla_plane_update_kernel
+         from ..util.tensor import g_tensor_cache, get_for_device
+         bsz, seqlen, _ = x.shape
+@@ -549,7 +555,8 @@ class QSAIndexer(Module):
+         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
+         bt = bt.contiguous()
+         npr = bt.shape[1]
+-        page_size = layer.raw_k.shape[1]
++        page_size = layer.pooled.shape[1] * cr
++        raw_stride = layer.raw_k.shape[1]
+ 
+         qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
+         q = self._workspace(R, R * H * dk, torch.half, "qsa_up_q", dev) \
+@@ -562,19 +569,44 @@ class QSAIndexer(Module):
+                 eps = float(self.q_layernorm.rms_norm_eps), H_i = H, D = dk,
+             )
+             rope.apply(q, None, 0, seqlens, None, True)
+-            _mla_plane_update_kernel[(R,)](
+-                kraw, layer.raw_k, bt, seqlens, npr, seqlen,
+-                page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
+-            )
+-            # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
+-            # value keeps one compile across chunk lengths
+-            _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
+-                layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
+-                rope.inv_freq, bt, seqlens, npr, seqlen,
+-                page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
+-                attn_factor = float(rope.attn_factor),
+-                eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+-            )
++            if raw_stride == page_size:
++                _mla_plane_update_kernel[(R,)](
++                    kraw, layer.raw_k, bt, seqlens, npr, seqlen,
++                    page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
++                )
++                # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
++                # value keeps one compile across chunk lengths
++                _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
++                    layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
++                    rope.inv_freq, bt, seqlens, npr, seqlen,
++                    page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
++                    attn_factor = float(rope.attn_factor),
++                    eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
++                )
++            elif seqlen <= raw_stride - cr:
++                _qsa_raw_update_kernel[(R,)](
++                    kraw, layer.raw_k, bt, seqlens, npr, seqlen,
++                    page_size = page_size, D = dk, raw_stride = raw_stride,
++                )
++                _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
++                    layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
++                    rope.inv_freq, bt, seqlens, npr, seqlen,
++                    page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
++                    attn_factor = float(rope.attn_factor),
++                    eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1, raw_stride = raw_stride,
++                )
++            else:
++                _qsa_prefill_pool_update_kernel[(bsz, seqlen // cr + 1)](
++                    kraw.view(-1, dk), layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk),
++                    self._norm_w_half("k", dev), rope.inv_freq, bt, seqlens, npr, seqlen,
++                    page_size = page_size, raw_stride = raw_stride, P = cr, D = dk,
++                    ROPE_R = 2 * rope.inv_freq.numel(), attn_factor = float(rope.attn_factor),
++                    eps = float(self.k_layernorm.rms_norm_eps),
++                )
++                _qsa_raw_tail_update_kernel[(bsz * cr,)](
++                    kraw.view(-1, dk), layer.raw_k.view(-1, dk), bt, seqlens, npr, seqlen,
++                    page_size = page_size, raw_stride = raw_stride, P = cr, D = dk,
++                )
+         return q
+ 
+     def update_planes_ref(
+@@ -600,6 +632,8 @@ class QSAIndexer(Module):
+         pos_ids = pos0.unsqueeze(1) + torch.arange(seqlen, device = dev)           # (bsz, seq)
+         q, raw_k = self.project_ref(x, cos_all[pos_ids].half(), sin_all[pos_ids].half(), params)
+ 
++        if layer.raw_k.shape[1] != layer.pooled.shape[1] * cr:
++            raise NotImplementedError("The QSA reference path requires EXL3_QSA_COMPACT_RAW_K=0")
+         page_sz = layer.raw_k.shape[1]
+         blocks_per_page = layer.pooled.shape[1]
+         bt = block_table.long()
+@@ -670,8 +704,8 @@ class QSAIndexer(Module):
+         cr = self.compress_ratio
+         dk = self.head_dim
+         dev = q_idx.device
+-        page_sz = layer.raw_k.shape[1]
+         bpp = layer.pooled.shape[1]
++        page_sz = bpp * cr
+         pooled_flat = layer.pooled.view(-1, dk)
+         bt = block_table.long()
+         pos0 = cache_seqlens_cpu.long().to(dev)

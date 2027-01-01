@@ -1,0 +1,617 @@
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index 04cf4d9..ac072fe 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -447,6 +447,20 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+     down_ptrs_suh_cpu       = down_ptrs_suh.cpu();
+     down_ptrs_svh_cpu       = down_ptrs_svh.cpu();
+ 
++    auto capture_meta = [&](int proj, const std::shared_ptr<BC_LinearEXL3>& lin)
++    {
++        if (!lin) return;
++        const at::Tensor* ts[3] = { &lin->trellis, &lin->suh, &lin->svh };
++        for (int k = 0; k < 3; ++k)
++        {
++            expert_shapes[proj][k].assign(ts[k]->sizes().begin(), ts[k]->sizes().end());
++            expert_opts[proj][k] = ts[k]->options();
++        }
++    };
++    if (!gates.empty()) capture_meta(0, gates[0]);
++    if (!ups.empty())   capture_meta(1, ups[0]);
++    if (!downs.empty()) capture_meta(2, downs[0]);
++
+     max_experts_per_token = interm_g.size(0);
+     max_tokens_per_expert = max_experts_per_token;
+ 
+@@ -587,6 +601,23 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+     use_mgemm = gate_K == up_K;
+ }
+ 
++at::Tensor BC_BlockSparseMLP::expert_view(int proj, int kind, int expert_idx) const
++{
++    const auto& vec = (proj == 0) ? gates : (proj == 1 ? ups : downs);
++    if (expert_idx >= 0 && expert_idx < (int) vec.size() && vec[expert_idx])
++    {
++        const auto& lin = vec[expert_idx];
++        return (kind == 0) ? lin->trellis : (kind == 1 ? lin->suh : lin->svh);
++    }
++    const at::Tensor& tbl =
++        (proj == 0) ? (kind == 0 ? gate_ptrs_trellis_cpu : (kind == 1 ? gate_ptrs_suh_cpu : gate_ptrs_svh_cpu)) :
++        (proj == 1) ? (kind == 0 ? up_ptrs_trellis_cpu   : (kind == 1 ? up_ptrs_suh_cpu   : up_ptrs_svh_cpu)) :
++                      (kind == 0 ? down_ptrs_trellis_cpu : (kind == 1 ? down_ptrs_suh_cpu : down_ptrs_svh_cpu));
++    int64_t ptr = tbl.data_ptr<int64_t>()[expert_idx];
++    TORCH_CHECK(ptr != 0, "BC_BlockSparseMLP::expert_view: null pointer for expert ", expert_idx);
++    return at::from_blob((void*) ptr, expert_shapes[proj][kind], expert_opts[proj][kind]);
++}
++
+ void BC_BlockSparseMLP::run_single_expert_gr
+ (
+     const at::Tensor& y,
+@@ -607,11 +638,11 @@ void BC_BlockSparseMLP::run_single_expert_gr
+             exl3_gemm_gr
+             (
+                 y,
+-                gates[expert_idx]->trellis,
++                expert_view(0, 0, expert_idx),
+                 gi,
+-                gates[expert_idx]->suh,
++                expert_view(0, 1, expert_idx),
+                 yh,
+-                gates[expert_idx]->svh,
++                expert_view(0, 2, expert_idx),
+                 -1,
+                 gate_mcg,
+                 gate_mul1,
+@@ -622,11 +653,11 @@ void BC_BlockSparseMLP::run_single_expert_gr
+         exl3_gemm_gr
+         (
+             y,
+-            ups[expert_idx]->trellis,
++            expert_view(1, 0, expert_idx),
+             ui,
+-            ups[expert_idx]->suh,
++            expert_view(1, 1, expert_idx),
+             yh,
+-            ups[expert_idx]->svh,
++            expert_view(1, 2, expert_idx),
+             -1,
+             up_mcg,
+             up_mul1,
+@@ -654,11 +685,11 @@ void BC_BlockSparseMLP::run_single_expert_gr
+     exl3_gemm_gr
+     (
+         ai,
+-        downs[expert_idx]->trellis,
++        expert_view(2, 0, expert_idx),
+         oi,
+-        downs[expert_idx]->suh,
++        expert_view(2, 1, expert_idx),
+         gi_scratch,
+-        downs[expert_idx]->svh,
++        expert_view(2, 2, expert_idx),
+         -1,
+         down_mcg,
+         down_mul1,
+@@ -700,19 +731,19 @@ void BC_BlockSparseMLP::run_single_expert
+         if (gated)
+         {
+             args.push_back(PPTR(GP_gemm_A,             (void*) y.data_ptr()));
+-            args.push_back(PPTR(GP_gemm_B_trellis,     (void*) gates[expert_idx]->trellis.data_ptr()));
+-            args.push_back(PPTR(GP_gemm_B_suh,         (void*) gates[expert_idx]->suh.data_ptr()));
+-            args.push_back(PPTR(GP_gemm_B_svh,         (void*) gates[expert_idx]->svh.data_ptr()));
++            args.push_back(PPTR(GP_gemm_B_trellis,     (void*) expert_view(0, 0, expert_idx).data_ptr()));
++            args.push_back(PPTR(GP_gemm_B_suh,         (void*) expert_view(0, 1, expert_idx).data_ptr()));
++            args.push_back(PPTR(GP_gemm_B_svh,         (void*) expert_view(0, 2, expert_idx).data_ptr()));
+             args.push_back(PPTR(GP_end,                nullptr));
+         }
+         args.push_back(PPTR(GP_gemm_A,             (void*) y.data_ptr()));
+-        args.push_back(PPTR(GP_gemm_B_trellis,     (void*) ups[expert_idx]->trellis.data_ptr()));
+-        args.push_back(PPTR(GP_gemm_B_suh,         (void*) ups[expert_idx]->suh.data_ptr()));
+-        args.push_back(PPTR(GP_gemm_B_svh,         (void*) ups[expert_idx]->svh.data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_trellis,     (void*) expert_view(1, 0, expert_idx).data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_suh,         (void*) expert_view(1, 1, expert_idx).data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_svh,         (void*) expert_view(1, 2, expert_idx).data_ptr()));
+         args.push_back(PPTR(GP_end,                nullptr));
+-        args.push_back(PPTR(GP_gemm_B_trellis,     (void*) downs[expert_idx]->trellis.data_ptr()));
+-        args.push_back(PPTR(GP_gemm_B_suh,         (void*) downs[expert_idx]->suh.data_ptr()));
+-        args.push_back(PPTR(GP_gemm_B_svh,         (void*) downs[expert_idx]->svh.data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_trellis,     (void*) expert_view(2, 0, expert_idx).data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_suh,         (void*) expert_view(2, 1, expert_idx).data_ptr()));
++        args.push_back(PPTR(GP_gemm_B_svh,         (void*) expert_view(2, 2, expert_idx).data_ptr()));
+ 
+         graph_single[graphidx].launch(args, stream);
+     }
+@@ -771,6 +802,16 @@ void BC_BlockSparseMLP::run_single_expert_dq
+     int64_t I = interm_a.size(1);
+     int64_t Ho = out.size(1);
+ 
++    at::Tensor g_tr = gated ? expert_view(0, 0, expert_idx) : at::Tensor();
++    at::Tensor g_su = gated ? expert_view(0, 1, expert_idx) : at::Tensor();
++    at::Tensor g_sv = gated ? expert_view(0, 2, expert_idx) : at::Tensor();
++    at::Tensor u_tr = expert_view(1, 0, expert_idx);
++    at::Tensor u_su = expert_view(1, 1, expert_idx);
++    at::Tensor u_sv = expert_view(1, 2, expert_idx);
++    at::Tensor d_tr = expert_view(2, 0, expert_idx);
++    at::Tensor d_su = expert_view(2, 1, expert_idx);
++    at::Tensor d_sv = expert_view(2, 2, expert_idx);
++
+     at::Tensor interm1 = interm.slice(0, 0, bsz);
+     at::Tensor interm2 = interm.slice(0, bsz, bsz * 2);
+ 
+@@ -799,14 +840,14 @@ void BC_BlockSparseMLP::run_single_expert_dq
+ 
+         if (gated)
+         {
+-            had_r_128_quant_int8(y_c, xq, rs, gates[expert_idx]->suh, 1.0f);
+-            float ws_g = reconstruct_int8_slice(wq_up, gates[expert_idx]->trellis, gate_K, false, true, 0);
+-            igemm_had_dequant(xq, wq_up, interm1, rs, gates[expert_idx]->svh, ws_g);
++            had_r_128_quant_int8(y_c, xq, rs, g_su, 1.0f);
++            float ws_g = reconstruct_int8_slice(wq_up, g_tr, gate_K, false, true, 0);
++            igemm_had_dequant(xq, wq_up, interm1, rs, g_sv, ws_g);
+         }
+ 
+-        had_r_128_quant_int8(y_c, xq, rs, ups[expert_idx]->suh, 1.0f);
+-        float ws_u = reconstruct_int8_slice(wq_up, ups[expert_idx]->trellis, up_K, false, true, 0);
+-        igemm_had_dequant(xq, wq_up, interm2, rs, ups[expert_idx]->svh, ws_u);
++        had_r_128_quant_int8(y_c, xq, rs, u_su, 1.0f);
++        float ws_u = reconstruct_int8_slice(wq_up, u_tr, up_K, false, true, 0);
++        igemm_had_dequant(xq, wq_up, interm2, rs, u_sv, ws_u);
+ 
+         // Down input buffer in yh (disjoint from interm1/interm2/interm_a); allocate only if I > ~4*Hi
+         at::Tensor xq_d, rs_d;
+@@ -825,7 +866,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
+         if (fused_act >= 0 && interm1.is_contiguous() && interm2.is_contiguous())
+         {
+             act_mul_had_r_128_quant_int8(
+-                interm1, interm2, xq_d, rs_d, downs[expert_idx]->suh, fused_act, act_limit, 1.0f);
++                interm1, interm2, xq_d, rs_d, d_su, fused_act, act_limit, 1.0f);
+         }
+         else
+         {
+@@ -843,12 +884,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
+                 relu2_mul(interm1, interm2, interm_a, act_limit);
+ 
+             at::Tensor ia_c = interm_a.is_contiguous() ? interm_a : interm_a.contiguous();
+-            had_r_128_quant_int8(ia_c, xq_d, rs_d, downs[expert_idx]->suh, 1.0f);
++            had_r_128_quant_int8(ia_c, xq_d, rs_d, d_su, 1.0f);
+         }
+ 
+         at::Tensor wq_down = dq_temp_down.view(at::kChar).reshape({-1}).narrow(0, 0, Ho * I).view({Ho, I});
+-        float ws_d = reconstruct_int8_slice(wq_down, downs[expert_idx]->trellis, down_K, false, true, 0);
+-        igemm_had_dequant(xq_d, wq_down, out, rs_d, downs[expert_idx]->svh, ws_d);
++        float ws_d = reconstruct_int8_slice(wq_down, d_tr, down_K, false, true, 0);
++        igemm_had_dequant(xq_d, wq_down, out, rs_d, d_sv, ws_d);
+         return;
+     }
+ 
+@@ -857,23 +898,23 @@ void BC_BlockSparseMLP::run_single_expert_dq
+ 
+     if (gated)
+     {
+-        had_r_128_dual(y, yh1, gates[expert_idx]->suh, c10::nullopt,
+-                       y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
++        had_r_128_dual(y, yh1, g_su, c10::nullopt,
++                       y, yh2, u_su, c10::nullopt, 1.0);
+ 
+-        reconstruct(dq_temp_up, gates[expert_idx]->trellis, gate_K, gate_mcg, gate_mul1);
++        reconstruct(dq_temp_up, g_tr, gate_K, gate_mcg, gate_mul1);
+         hgemm_recon(yh1, dq_temp_up, interm1);
+-        reconstruct(dq_temp_up, ups[expert_idx]->trellis, up_K, up_mcg, up_mul1);
++        reconstruct(dq_temp_up, u_tr, up_K, up_mcg, up_mul1);
+         hgemm_recon(yh2, dq_temp_up, interm2);
+ 
+-        had_r_128_dual(interm1, interm1, c10::nullopt, gates[expert_idx]->svh,
+-                       interm2, interm2, c10::nullopt, ups[expert_idx]->svh, 1.0);
++        had_r_128_dual(interm1, interm1, c10::nullopt, g_sv,
++                       interm2, interm2, c10::nullopt, u_sv, 1.0);
+     }
+     else
+     {
+-        had_r_128(y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
+-        reconstruct(dq_temp_up, ups[expert_idx]->trellis, up_K, up_mcg, up_mul1);
++        had_r_128(y, yh2, u_su, c10::nullopt, 1.0);
++        reconstruct(dq_temp_up, u_tr, up_K, up_mcg, up_mul1);
+         hgemm_recon(yh2, dq_temp_up, interm2);
+-        had_r_128(interm2, interm2, c10::nullopt, ups[expert_idx]->svh, 1.0);
++        had_r_128(interm2, interm2, c10::nullopt, u_sv, 1.0);
+     }
+ 
+     if (!gated)
+@@ -889,8 +930,81 @@ void BC_BlockSparseMLP::run_single_expert_dq
+     else if (act_relu2)
+         relu2_mul(interm1, interm2, interm_a, act_limit);
+ 
+-    had_r_128(interm_a, interm_a, downs[expert_idx]->suh, c10::nullopt, 1.0);
+-    reconstruct(dq_temp_down, downs[expert_idx]->trellis, down_K, down_mcg, down_mul1);
++    had_r_128(interm_a, interm_a, d_su, c10::nullopt, 1.0);
++    reconstruct(dq_temp_down, d_tr, down_K, down_mcg, down_mul1);
+     hgemm_recon(interm_a, dq_temp_down, out);
+-    had_r_128(out, out, c10::nullopt, downs[expert_idx]->svh, 1.0);
++    had_r_128(out, out, c10::nullopt, d_sv, 1.0);
++}
++
++void BC_BlockSparseMLP::release_expert_refs(const std::vector<int>& expert_ids)
++{
++    for (int e : expert_ids)
++    {
++        if (e < 0) continue;
++        if (e < (int) gates.size()) gates[e].reset();
++        if (e < (int) ups.size()) ups[e].reset();
++        if (e < (int) downs.size()) downs[e].reset();
++    }
++}
++
++void BC_BlockSparseMLP::patch_expert_ptrs(const at::Tensor& expert_ids, const at::Tensor& ptrs9)
++{
++    // Update CPU mirrors in-place so expert_view() works for offloaded experts on DQ / single-expert paths
++    at::Tensor ids_h = expert_ids.is_cuda() ? expert_ids.cpu().contiguous() : expert_ids.contiguous();
++    at::Tensor ptrs_h = ptrs9.is_cuda() ? ptrs9.cpu().contiguous() : ptrs9.contiguous();
++    const int64_t N = ids_h.size(0);
++    const int64_t E = up_ptrs_trellis_cpu.size(0);
++    const int64_t* id_p = ids_h.data_ptr<int64_t>();
++    const int64_t* p9 = ptrs_h.data_ptr<int64_t>();
++    int64_t* gt_h = gate_ptrs_trellis_cpu.data_ptr<int64_t>();
++    int64_t* gs_h = gate_ptrs_suh_cpu.data_ptr<int64_t>();
++    int64_t* gv_h = gate_ptrs_svh_cpu.data_ptr<int64_t>();
++    int64_t* ut_h = up_ptrs_trellis_cpu.data_ptr<int64_t>();
++    int64_t* us_h = up_ptrs_suh_cpu.data_ptr<int64_t>();
++    int64_t* uv_h = up_ptrs_svh_cpu.data_ptr<int64_t>();
++    int64_t* dt_h = down_ptrs_trellis_cpu.data_ptr<int64_t>();
++    int64_t* ds_h = down_ptrs_suh_cpu.data_ptr<int64_t>();
++    int64_t* dv_h = down_ptrs_svh_cpu.data_ptr<int64_t>();
++    for (int64_t i = 0; i < N; ++i)
++    {
++        int64_t e = id_p[i];
++        if (e < 0 || e >= E) continue;
++        const int64_t* row = p9 + i * 9;
++        if (gated) { gt_h[e] = row[0]; gs_h[e] = row[1]; gv_h[e] = row[2]; }
++        ut_h[e] = row[3]; us_h[e] = row[4]; uv_h[e] = row[5];
++        dt_h[e] = row[6]; ds_h[e] = row[7]; dv_h[e] = row[8];
++    }
++
++    c10::optional<at::Tensor> r_t, r_s, r_v;
++#if defined(USE_ROCM)
++    if (rdna_moe && rdna_gu_trellis.defined())
++    {
++        r_t = rdna_gu_trellis;
++        r_s = rdna_gu_suh;
++        r_v = rdna_gu_svh;
++    }
++#endif
++    c10::optional<at::Tensor> g_t, g_s, g_v;
++    if (gu_trellis_ptr.defined() && gu_trellis_ptr.numel() > 0)
++    {
++        g_t = gu_trellis_ptr;
++        g_s = gu_suh_ptr;
++        g_v = gu_svh_ptr;
++    }
++    moe_patch_expert_ptrs(
++        expert_ids,
++        ptrs9,
++        gate_ptrs_trellis,
++        gate_ptrs_suh,
++        gate_ptrs_svh,
++        up_ptrs_trellis,
++        up_ptrs_suh,
++        up_ptrs_svh,
++        down_ptrs_trellis,
++        down_ptrs_suh,
++        down_ptrs_svh,
++        r_t, r_s, r_v,
++        g_t, g_s, g_v,
++        gated
++    );
+ }
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+index f026287..2e9a54c 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+@@ -70,6 +70,11 @@ struct BC_BlockSparseMLP
+     std::vector<std::shared_ptr<BC_LinearEXL3>> gates;
+     std::vector<std::shared_ptr<BC_LinearEXL3>> ups;
+     std::vector<std::shared_ptr<BC_LinearEXL3>> downs;
++    // Canonical per-projection shapes/dtypes for zero-copy views when an expert is
++    // dynamically resident in the offload VRAM slot pool (gates[e]/ups[e]/downs[e] == nullptr).
++    std::vector<int64_t> expert_shapes[3][3];
++    at::TensorOptions expert_opts[3][3];
++    at::Tensor expert_view(int proj, int kind, int expert_idx) const;
+     at::Tensor gu_trellis_ptr;
+     at::Tensor gu_suh_ptr;
+     at::Tensor gu_svh_ptr;
+@@ -239,4 +244,7 @@ struct BC_BlockSparseMLP
+         at::Tensor& interm_a,
+         at::Tensor& out
+     );
++
++    void release_expert_refs(const std::vector<int>& expert_ids);
++    void patch_expert_ptrs(const at::Tensor& expert_ids, const at::Tensor& ptrs9);
+ };
+\ No newline at end of file
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+index 65465db..f5527f1 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+@@ -126,4 +126,6 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
+ )
+ .def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed)
+ .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)
+-.def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq);
++.def("run_single_expert_dq", &BC_BlockSparseMLP::run_single_expert_dq)
++.def("release_expert_refs", &BC_BlockSparseMLP::release_expert_refs, py::arg("expert_ids"))
++.def("patch_expert_ptrs", &BC_BlockSparseMLP::patch_expert_ptrs, py::arg("expert_ids"), py::arg("ptrs9"));
+diff --git a/exllamav3/exllamav3_ext/routing.cu b/exllamav3/exllamav3_ext/routing.cu
+index 0e2acd8..6654ca1 100644
+--- a/exllamav3/exllamav3_ext/routing.cu
++++ b/exllamav3/exllamav3_ext/routing.cu
+@@ -2037,3 +2037,131 @@ void routing_std_logits
+ 
+     cuda_check(cudaPeekAtLastError());
+ }
++
++__global__ void moe_patch_expert_ptrs_kernel
++(
++    const int64_t* __restrict__ expert_ids,
++    const int64_t* __restrict__ ptrs9,
++    int64_t* __restrict__ gate_t, int64_t* __restrict__ gate_s, int64_t* __restrict__ gate_v,
++    int64_t* __restrict__ up_t,   int64_t* __restrict__ up_s,   int64_t* __restrict__ up_v,
++    int64_t* __restrict__ down_t, int64_t* __restrict__ down_s, int64_t* __restrict__ down_v,
++    int64_t* __restrict__ rdna_t, int64_t* __restrict__ rdna_s, int64_t* __restrict__ rdna_v,
++    int64_t* __restrict__ gu_t,   int64_t* __restrict__ gu_s,   int64_t* __restrict__ gu_v,
++    const int N,
++    const int E,
++    const bool gated
++)
++{
++    int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= N) return;
++    int64_t e = expert_ids[i];
++    if (e < 0 || e >= E) return;
++    const int64_t* p = ptrs9 + (int64_t) i * 9;
++    if (gated)
++    {
++        gate_t[e] = p[0];
++        gate_s[e] = p[1];
++        gate_v[e] = p[2];
++    }
++    up_t[e] = p[3];
++    up_s[e] = p[4];
++    up_v[e] = p[5];
++    down_t[e] = p[6];
++    down_s[e] = p[7];
++    down_v[e] = p[8];
++    if (rdna_t)
++    {
++        if (gated)
++        {
++            rdna_t[e] = p[0];
++            rdna_s[e] = p[1];
++            rdna_v[e] = p[2];
++        }
++        rdna_t[E + e] = p[3];
++        rdna_s[E + e] = p[4];
++        rdna_v[E + e] = p[5];
++    }
++    if (gu_t)
++    {
++        gu_t[e * 2 + 0] = gated ? p[0] : p[3];
++        gu_t[e * 2 + 1] = p[3];
++        gu_s[e * 2 + 0] = gated ? p[1] : p[4];
++        gu_s[e * 2 + 1] = p[4];
++        gu_v[e * 2 + 0] = gated ? p[2] : p[5];
++        gu_v[e * 2 + 1] = p[5];
++    }
++}
++
++void moe_patch_expert_ptrs
++(
++    const at::Tensor& expert_ids,
++    const at::Tensor& ptrs9,
++    at::Tensor gate_ptrs_trellis,
++    at::Tensor gate_ptrs_suh,
++    at::Tensor gate_ptrs_svh,
++    at::Tensor up_ptrs_trellis,
++    at::Tensor up_ptrs_suh,
++    at::Tensor up_ptrs_svh,
++    at::Tensor down_ptrs_trellis,
++    at::Tensor down_ptrs_suh,
++    at::Tensor down_ptrs_svh,
++    const c10::optional<at::Tensor>& rdna_gu_trellis,
++    const c10::optional<at::Tensor>& rdna_gu_suh,
++    const c10::optional<at::Tensor>& rdna_gu_svh,
++    const c10::optional<at::Tensor>& gu_trellis_ptr,
++    const c10::optional<at::Tensor>& gu_suh_ptr,
++    const c10::optional<at::Tensor>& gu_svh_ptr,
++    bool gated
++)
++{
++    TORCH_CHECK(expert_ids.dim() == 1 && expert_ids.scalar_type() == at::kLong,
++                "moe_patch_expert_ptrs: expert_ids must be 1D int64");
++    TORCH_CHECK(ptrs9.dim() == 2 && ptrs9.size(1) == 9 && ptrs9.scalar_type() == at::kLong,
++                "moe_patch_expert_ptrs: ptrs9 must be [N, 9] int64");
++    TORCH_CHECK(expert_ids.size(0) == ptrs9.size(0),
++                "moe_patch_expert_ptrs: length mismatch between expert_ids and ptrs9");
++    int N = (int) expert_ids.size(0);
++    if (N == 0) return;
++
++    const auto dev = up_ptrs_trellis.device();
++    c10::cuda::CUDAGuard device_guard(dev);
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    at::Tensor ids_d = expert_ids.device() == dev
++        ? expert_ids.contiguous()
++        : expert_ids.contiguous().to(dev, /*non_blocking=*/true);
++    at::Tensor ptrs_d = ptrs9.device() == dev
++        ? ptrs9.contiguous()
++        : ptrs9.contiguous().to(dev, /*non_blocking=*/true);
++
++    const int E = (int) up_ptrs_trellis.size(0);
++    const bool has_rdna = rdna_gu_trellis.has_value() && rdna_gu_trellis->defined() && rdna_gu_trellis->numel() == 2 * E;
++    const bool has_gu = gu_trellis_ptr.has_value() && gu_trellis_ptr->defined() && gu_trellis_ptr->numel() == 2 * E;
++
++    const int threads = 64;
++    const int blocks = (N + threads - 1) / threads;
++    moe_patch_expert_ptrs_kernel<<<blocks, threads, 0, stream>>>
++    (
++        (const int64_t*) ids_d.data_ptr(),
++        (const int64_t*) ptrs_d.data_ptr(),
++        (int64_t*) gate_ptrs_trellis.data_ptr(),
++        (int64_t*) gate_ptrs_suh.data_ptr(),
++        (int64_t*) gate_ptrs_svh.data_ptr(),
++        (int64_t*) up_ptrs_trellis.data_ptr(),
++        (int64_t*) up_ptrs_suh.data_ptr(),
++        (int64_t*) up_ptrs_svh.data_ptr(),
++        (int64_t*) down_ptrs_trellis.data_ptr(),
++        (int64_t*) down_ptrs_suh.data_ptr(),
++        (int64_t*) down_ptrs_svh.data_ptr(),
++        has_rdna ? (int64_t*) rdna_gu_trellis->data_ptr() : nullptr,
++        has_rdna ? (int64_t*) rdna_gu_suh->data_ptr() : nullptr,
++        has_rdna ? (int64_t*) rdna_gu_svh->data_ptr() : nullptr,
++        has_gu ? (int64_t*) gu_trellis_ptr->data_ptr() : nullptr,
++        has_gu ? (int64_t*) gu_suh_ptr->data_ptr() : nullptr,
++        has_gu ? (int64_t*) gu_svh_ptr->data_ptr() : nullptr,
++        N,
++        E,
++        gated
++    );
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/routing.cuh b/exllamav3/exllamav3_ext/routing.cuh
+index ebbfe72..55cce9b 100644
+--- a/exllamav3/exllamav3_ext/routing.cuh
++++ b/exllamav3/exllamav3_ext/routing.cuh
+@@ -129,3 +129,25 @@ void routing_std_logits
+     const bool use_topk,
+     const c10::optional<at::Tensor>& bias = c10::nullopt
+ );
++
++void moe_patch_expert_ptrs
++(
++    const at::Tensor& expert_ids,
++    const at::Tensor& ptrs9,
++    at::Tensor gate_ptrs_trellis,
++    at::Tensor gate_ptrs_suh,
++    at::Tensor gate_ptrs_svh,
++    at::Tensor up_ptrs_trellis,
++    at::Tensor up_ptrs_suh,
++    at::Tensor up_ptrs_svh,
++    at::Tensor down_ptrs_trellis,
++    at::Tensor down_ptrs_suh,
++    at::Tensor down_ptrs_svh,
++    const c10::optional<at::Tensor>& rdna_gu_trellis,
++    const c10::optional<at::Tensor>& rdna_gu_suh,
++    const c10::optional<at::Tensor>& rdna_gu_svh,
++    const c10::optional<at::Tensor>& gu_trellis_ptr,
++    const c10::optional<at::Tensor>& gu_suh_ptr,
++    const c10::optional<at::Tensor>& gu_svh_ptr,
++    bool gated
++);
+diff --git a/exllamav3/loader/safetensors.py b/exllamav3/loader/safetensors.py
+index 1fd86ce..11d0b82 100644
+--- a/exllamav3/loader/safetensors.py
++++ b/exllamav3/loader/safetensors.py
+@@ -768,6 +768,11 @@ class SafetensorsCollection:
+         once to build its own layouts and then drops; slab-backed, their bytes would stay
+         allocated for the life of the block."""
+ 
++        # When opt-in adaptive MoE expert offloading is enabled, keep routed expert weights
++        # outside shared 128 MiB arena slabs so offloaded experts actually release GPU VRAM.
++        if arena and ".experts." in key and os.environ.get("EXL3_MOE_OFFLOAD", "0").strip().lower() not in ("", "0", "false", "no", "off"):
++            arena = False
++
+         # Misses first (optional probes for absent tensors are a large share of all calls during
+         # a bulk load, so the miss path stays minimal)
+         if key not in self.tensor_file_map:
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 7dbec44..fee1ab9 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -504,6 +504,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         self.mtile_ok = False
+         self.fused_rows = TEMP_ROWS_FUSED
+         self.batch_recon = None
++        self._residency_mgr = None
+         self._cpu_init_state()
+ 
+     def _swiglu_softcap_mul(self, g: torch.Tensor, u: torch.Tensor, a: torch.Tensor, limit: float):
+@@ -926,8 +927,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 return None
+             from .moe_batch_recon import BatchReconLayer
+             mg, mu, md = self.multi_gate, self.multi_up, self.multi_down
+-            scales = {p: ([l.inner.suh for l in m.linears], [l.inner.svh for l in m.linears])
+-                      for p, m in (("g", mg), ("u", mu), ("d", md)) if m is not None}
++            if self._residency_mgr is not None:
++                scales = {p: (m.ptrs_suh, m.ptrs_svh)
++                          for p, m in (("g", mg), ("u", mu), ("d", md)) if m is not None}
++            else:
++                scales = {p: ([l.inner.suh for l in m.linears], [l.inner.svh for l in m.linears])
++                          for p, m in (("g", mg), ("u", mu), ("d", md)) if m is not None}
+             self.batch_recon = BatchReconLayer(
+                 (mg.in_features, mg.out_features, mg.K) if mg is not None else None,
+                 (mu.in_features, mu.out_features, mu.K),
+@@ -1175,7 +1180,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             if self.bc_routable is None:
+                 self.bc_routable = self._bc_route_arm()
+             if (
+-                self.bc_routable and not self.cpu_offload and self.cpu_split_first is None and
++                self.bc_routable and self._residency_mgr is None and
++                not self.cpu_offload and self.cpu_split_first is None and
+                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
+                      params.get("tp_warmup") or "capture_sens" in params)
+             ):
+@@ -1284,6 +1290,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             if check:
+                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
+ 
++        # Optional adaptive MoE expert residency hook (EXL3_MOE_OFFLOAD, opt-in):
++        # ensures all selected experts are GPU-resident and pointer tables patched before compute.
++        res_mgr = self._residency_mgr
++        if res_mgr is not None:
++            res_mgr.prepare_layer(self, selected_experts, bsz)
++
+         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
+         # share to the worker now so it computes concurrently with the GPU expert paths below
+         # (folded back in by cpu_split_combine); whole-layer offload replaces the routed sum
+@@ -1721,6 +1733,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
+             bc_sh_exp = self.bc_sh_exp
+ 
++        # Optional post-layer residency hook: schedules async prefetch of Layer L+1 cold experts
++        # on a dedicated copy stream so H2D overlaps with shared-expert + next-layer Attn/GDN.
++        if res_mgr is not None:
++            res_mgr.post_layer(self, selected_experts, bsz)
++
+         # Independent shared-expert work can cover the CPU job (split tail or whole layer)
+         # before collect enqueues its stream wait. Fused shared experts have already run
+         # inside the routed path. Keep prefill scheduling and the order of post norms / TP
+diff --git a/exllamav3/modules/moe_batch_recon.py b/exllamav3/modules/moe_batch_recon.py
+index 60022d9..6050b70 100644
+--- a/exllamav3/modules/moe_batch_recon.py
++++ b/exllamav3/modules/moe_batch_recon.py
+@@ -110,9 +110,11 @@ def _ragged_kernel(device, dims) -> bool:
+ 
+ 
+ def _addr_table_np(t) -> np.ndarray:
+-    """[E] int64 host array of per-expert row addresses: rows of a stacked [E, dim] tensor
+-    or the data pointers of a list of per-expert vectors"""
++    """[E] int64 host array of per-expert row addresses: rows of a stacked [E, dim] tensor,
++    a 1D [E] int64 address table, or the data pointers of a list of per-expert vectors"""
+     if torch.is_tensor(t):
++        if t.dim() == 1 and t.dtype == torch.long:
++            return t.detach().cpu().numpy().astype(np.int64, copy = True)
+         assert t.dim() == 2 and t.is_contiguous()
+         step = t.shape[1] * t.element_size()
+         return np.arange(t.shape[0], dtype = np.int64) * step + t.data_ptr()
+@@ -120,9 +122,11 @@ def _addr_table_np(t) -> np.ndarray:
+ 
+ 
+ def _addr_table(t, device):
+-    """[E] int64 device tensor of per-expert row addresses: rows of a stacked [E, dim] tensor
+-    or the data pointers of a list of per-expert vectors"""
++    """[E] int64 device tensor of per-expert row addresses: rows of a stacked [E, dim] tensor,
++    a 1D [E] int64 address table, or the data pointers of a list of per-expert vectors"""
+     if torch.is_tensor(t):
++        if t.dim() == 1 and t.dtype == torch.long:
++            return t.to(device)
+         assert t.dim() == 2 and t.is_contiguous()
+         step = t.shape[1] * t.element_size()
+         return t.data_ptr() + torch.arange(t.shape[0], dtype = torch.long, device = device) * step

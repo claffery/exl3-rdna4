@@ -1,0 +1,1045 @@
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index 390419c..f9c7772 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -140,6 +140,184 @@ void BC_BlockSparseMLP::set_router
+     has_router = true;
+ }
+ 
++#if defined(USE_ROCM)
++namespace
++{
++struct RdnaFusedShContext
++{
++    int sh_K_gu = 0;
++    int sh_cb_gu = 0;
++    int sh_K_d = 0;
++    int sh_cb_d = 0;
++    at::Tensor out_d_sh_n;
++    at::Tensor sh_down_xh_n;
++    at::Tensor sh_guh_n;
++    at::Tensor sh_gu_n;
++};
++
++int rdna_sh_kcode(float K, bool mul1)
++{
++    const int k = (int) K;
++    if ((float) k == K && k >= 1 && k <= 8) return k;
++    if (mul1 && K - (float) k == 0.5f && k >= 1 && k <= 3 && exl3_rocm_half_gemv_enabled())
++        return EXL3_HALF_BITS(k);
++    return 0;
++}
++
++bool prepare_rdna_fused_sh(const BC_BlockSparseMLP* self, int bsz, int Hi, RdnaFusedShContext& ctx)
++{
++    if (!(self->shared_experts && self->out_d_sh && exl3_rocm_fused_shmlp_enabled() && bsz <= exl3_gemv_max_m()
++        && self->shared_experts->gu_ptrs_trellis && self->shared_experts->gu_ptrs_suh && self->shared_experts->gu_ptrs_svh
++        && self->shared_experts->down && self->shared_experts->act_silu && !self->shared_experts->act_gelu && !self->shared_experts->act_relu2
++        && !self->shared_experts->down->bias
++        && self->shared_experts->guh.scalar_type() == at::kHalf && self->shared_experts->gu.scalar_type() == at::kHalf
++        && self->shared_experts->down_xh.scalar_type() == at::kHalf && self->out_d_sh.value().scalar_type() == at::kFloat))
++    {
++        return false;
++    }
++
++    ctx.sh_K_gu = rdna_sh_kcode(self->shared_experts->gu_K, self->shared_experts->gu_mul1);
++    ctx.sh_cb_gu = self->shared_experts->gu_mul1 ? 2 : self->shared_experts->gu_mcg ? 1 : 0;
++    ctx.sh_K_d = rdna_sh_kcode(self->shared_experts->down->K, self->shared_experts->down->mul1);
++    ctx.sh_cb_d = self->shared_experts->down->mul1 ? 2 : self->shared_experts->down->mcg ? 1 : 0;
++    const int sh_Hi = (int) self->shared_experts->guh.size(-1);
++    const int sh_I = (int) self->shared_experts->gu.size(-1);
++    const int sh_Ho = (int) self->out_d_sh.value().size(-1);
++    ctx.out_d_sh_n = self->out_d_sh.value().slice(1, 0, bsz);
++    ctx.sh_down_xh_n = self->shared_experts->down_xh.slice(1, 0, bsz);
++    if (!(ctx.sh_K_gu && ctx.sh_K_d && sh_Hi == Hi && sh_I % 128 == 0 && sh_Ho % 128 == 0
++        && sh_Ho == (int) self->shared_experts->down->trellis.size(1) * 16
++        && ctx.out_d_sh_n.is_contiguous() && ctx.sh_down_xh_n.is_contiguous()))
++    {
++        return false;
++    }
++    ctx.sh_guh_n = BC_GatedMLP::slot_pair_view(self->shared_experts->guh, bsz);
++    ctx.sh_gu_n = BC_GatedMLP::slot_pair_view(self->shared_experts->gu, bsz);
++    return true;
++}
++
++void merge_rdna_routed_and_sh
++(
++    BC_BlockSparseMLP* self,
++    const at::Tensor& y,
++    const at::Tensor& out_d_sh_n,
++    int bsz,
++    int Ho,
++    int H,
++    bool use_fused_merge
++)
++{
++    if (use_fused_merge)
++    {
++        const int64_t sh_stride = out_d_sh_n.numel() / bsz;
++        c10::optional<at::Tensor> w_opt;
++        if (self->shared_gate) w_opt = self->shared_gate->weight;
++        exl3_rocm_shared_gate_merge(y, w_opt, self->out_d2, Ho, out_d_sh_n, sh_stride, self->out_bszn, H);
++    }
++    else
++    {
++        at::Tensor routed = self->out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
++        at::Tensor dst = self->out_bszn.slice(0, 0, bsz);
++        at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
++        dst.copy_(routed);
++        if (self->shared_gate)
++        {
++            at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), self->shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
++            dst.addcmul_(g, sh);
++        }
++        else
++            dst.add_(sh);
++    }
++}
++
++bool run_bszN_rdna_split_overlap
++(
++    BC_BlockSparseMLP* self,
++    const at::Tensor& y,
++    const at::Tensor& selected_experts,
++    const at::Tensor& routing_weights
++)
++{
++    const int bsz = (int) y.size(0);
++    static const int split_min_bsz = []() {
++        const char* env = std::getenv("EXL3_MOE_SPLIT_MIN_BSZ");
++        if (env && *env)
++        {
++            int v = std::atoi(env);
++            if (v >= 1 && v <= MAX_BSZN) return v;
++        }
++        return 2;
++    }();
++    if (bsz < split_min_bsz || bsz > MAX_BSZN) return false;
++    const int top_k = (int) selected_experts.size(-1);
++    const int S = bsz * top_k;
++    if (S <= 0 || S > 256) return false;
++    const int Hi = (int) self->yh2.size(-1);
++    const int I = (int) self->interm_a2.size(-1);
++    const int Ho = (int) self->out_d2.size(-1);
++    if (y.size(-1) != Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
++    if (selected_experts.scalar_type() != at::kLong || routing_weights.scalar_type() != at::kHalf) return false;
++    if (selected_experts.numel() != S || routing_weights.numel() != S) return false;
++    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, self->rdna_K_gu, self->rdna_cb, self->rdna_K_d, self->rdna_cb)) return false;
++    if (self->yh2.numel() < (int64_t) 2 * S * Hi || self->interm_gu.numel() < (int64_t) 2 * S * I
++        || self->interm_a2.numel() < (int64_t) S * I || self->out_d2.numel() < (int64_t) S * Ho) return false;
++
++    RdnaFusedShContext sh_ctx;
++    if (!prepare_rdna_fused_sh(self, bsz, Hi, sh_ctx)) return false;
++
++    const int H = (int) self->out_bszn.size(-1);
++    const bool use_fused_merge = exl3_rocm_fused_shgate_enabled()
++        && self->out_bszn.scalar_type() == at::kFloat && self->out_bszn.is_contiguous()
++        && (!self->shared_gate || (self->shared_gate->weight.scalar_type() == at::kHalf
++                                   && self->shared_gate->weight.is_contiguous()
++                                   && self->shared_gate->weight.numel() == Hi));
++
++    c10::cuda::CUDAGuard device_guard(y.device());
++
++    // 1. Resolve residency + launch zero-copy miss fills asynchronously on zc_copy_stream_
++    self->residency_mgr->prepare_layer_gpu_split_begin(self->residency_layer_idx, selected_experts, bsz);
++
++    // 2. Overlap hit routed Gate|Up+Act AND full shared MLP on compute_stream
++    exl3_rocm_moe_decode_fused_sh_split_hit
++    (
++        y, selected_experts,
++        self->rdna_gu_trellis, self->rdna_gu_suh, self->rdna_gu_svh,
++        self->down_ptrs_suh,
++        self->yh2, self->interm_gu, self->interm_a2,
++        self->rdna_K_gu, self->rdna_cb, self->act_limit,
++        self->shared_experts->gu_ptrs_trellis.value(),
++        self->shared_experts->gu_ptrs_suh.value(),
++        self->shared_experts->gu_ptrs_svh.value(),
++        self->shared_experts->down->trellis,
++        self->shared_experts->down->suh,
++        self->shared_experts->down->svh,
++        sh_ctx.sh_guh_n, sh_ctx.sh_gu_n, sh_ctx.sh_down_xh_n, sh_ctx.out_d_sh_n,
++        sh_ctx.sh_K_gu, sh_ctx.sh_cb_gu, sh_ctx.sh_K_d, sh_ctx.sh_cb_d, self->shared_experts->act_limit,
++        self->residency_mgr->slot_is_miss_ptr()
++    );
++
++    // 3. GPU-to-GPU event wait for miss fill completion (zero CPU sync)
++    self->residency_mgr->prepare_layer_gpu_split_wait();
++
++    // 4. Run miss Gate|Up+Act (instant skip if 0 misses) + full unmasked bit-exact Down GEMV
++    exl3_rocm_moe_decode_fused_sh_split_miss_and_down
++    (
++        y, selected_experts, routing_weights,
++        self->rdna_gu_trellis, self->rdna_gu_suh, self->rdna_gu_svh,
++        self->down_ptrs_trellis, self->down_ptrs_suh, self->down_ptrs_svh,
++        self->yh2, self->interm_gu, self->interm_a2, self->out_d2,
++        self->rdna_K_gu, self->rdna_cb, self->rdna_K_d, self->rdna_cb, self->act_limit,
++        self->residency_mgr->slot_is_miss_ptr(),
++        self->residency_mgr->fill_count_ptr()
++    );
++
++    // 5. Merge routed + shared outputs into out_bszn
++    merge_rdna_routed_and_sh(self, y, sh_ctx.out_d_sh_n, bsz, Ho, H, use_fused_merge);
++    return true;
++}
++}
++#endif
++
+ void BC_BlockSparseMLP::run_bszN_routed
+ (
+     const at::Tensor& y,
+@@ -159,6 +337,16 @@ void BC_BlockSparseMLP::run_bszN_routed
+         routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
+                             router_gate_t, router_act, router_gate_i8, router_gate_sb);
+     }
++#if defined(USE_ROCM)
++    if (residency_mgr && residency_layer_idx >= 0
++        && BC_MoEResidencyManager::is_cpp_enabled()
++        && BC_MoEResidencyManager::is_split_overlap_enabled()
++        && rdna_moe
++        && run_bszN_rdna_split_overlap(this, y, selected_experts, routing_weights))
++    {
++        return;
++    }
++#endif
+     if (residency_mgr && residency_layer_idx >= 0 && BC_MoEResidencyManager::is_cpp_enabled())
+     {
+         residency_mgr->prepare_layer_gpu(residency_layer_idx, selected_experts, (int) y.size(0));
+@@ -197,76 +385,28 @@ bool BC_BlockSparseMLP::run_bszN_rdna
+                              && shared_gate->weight.numel() == Hi));
+ 
+     bool ran_fused_sh = false;
+-    if (shared_experts && out_d_sh && exl3_rocm_fused_shmlp_enabled() && bsz <= exl3_gemv_max_m()
+-        && shared_experts->gu_ptrs_trellis && shared_experts->gu_ptrs_suh && shared_experts->gu_ptrs_svh
+-        && shared_experts->down && shared_experts->act_silu && !shared_experts->act_gelu && !shared_experts->act_relu2
+-        && !shared_experts->down->bias
+-        && shared_experts->guh.scalar_type() == at::kHalf && shared_experts->gu.scalar_type() == at::kHalf
+-        && shared_experts->down_xh.scalar_type() == at::kHalf && out_d_sh.value().scalar_type() == at::kFloat)
++    RdnaFusedShContext sh_ctx;
++    if (prepare_rdna_fused_sh(this, bsz, Hi, sh_ctx))
+     {
+-        auto sh_kcode = [] (float K, bool mul1) -> int
+-        {
+-            const int k = (int) K;
+-            if ((float) k == K && k >= 1 && k <= 8) return k;
+-            if (mul1 && K - (float) k == 0.5f && k >= 1 && k <= 3 && exl3_rocm_half_gemv_enabled())
+-                return EXL3_HALF_BITS(k);
+-            return 0;
+-        };
+-        const int sh_K_gu = sh_kcode(shared_experts->gu_K, shared_experts->gu_mul1);
+-        const int sh_cb_gu = shared_experts->gu_mul1 ? 2 : shared_experts->gu_mcg ? 1 : 0;
+-        const int sh_K_d = sh_kcode(shared_experts->down->K, shared_experts->down->mul1);
+-        const int sh_cb_d = shared_experts->down->mul1 ? 2 : shared_experts->down->mcg ? 1 : 0;
+-        const int sh_Hi = (int) shared_experts->guh.size(-1);
+-        const int sh_I = (int) shared_experts->gu.size(-1);
+-        const int sh_Ho = (int) out_d_sh.value().size(-1);
+-        at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, bsz);
+-        at::Tensor sh_down_xh_n = shared_experts->down_xh.slice(1, 0, bsz);
+-        if (sh_K_gu && sh_K_d && sh_Hi == Hi && sh_I % 128 == 0 && sh_Ho % 128 == 0
+-            && sh_Ho == (int) shared_experts->down->trellis.size(1) * 16
+-            && out_d_sh_n.is_contiguous() && sh_down_xh_n.is_contiguous())
+-        {
+-            at::Tensor sh_guh_n = BC_GatedMLP::slot_pair_view(shared_experts->guh, bsz);
+-            at::Tensor sh_gu_n = BC_GatedMLP::slot_pair_view(shared_experts->gu, bsz);
+-            exl3_rocm_moe_decode_fused_sh
+-            (
+-                y, selected_experts, routing_weights,
+-                rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+-                down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+-                yh2, interm_gu, interm_a2, out_d2,
+-                rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit,
+-                shared_experts->gu_ptrs_trellis.value(),
+-                shared_experts->gu_ptrs_suh.value(),
+-                shared_experts->gu_ptrs_svh.value(),
+-                shared_experts->down->trellis,
+-                shared_experts->down->suh,
+-                shared_experts->down->svh,
+-                sh_guh_n, sh_gu_n, sh_down_xh_n, out_d_sh_n,
+-                sh_K_gu, sh_cb_gu, sh_K_d, sh_cb_d, shared_experts->act_limit
+-            );
+-            ran_fused_sh = true;
+-            if (use_fused_merge)
+-            {
+-                const int64_t sh_stride = out_d_sh_n.numel() / bsz;
+-                c10::optional<at::Tensor> w_opt;
+-                if (shared_gate) w_opt = shared_gate->weight;
+-                exl3_rocm_shared_gate_merge(y, w_opt, out_d2, Ho, out_d_sh_n, sh_stride, out_bszn, H);
+-            }
+-            else
+-            {
+-                at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
+-                at::Tensor dst = out_bszn.slice(0, 0, bsz);
+-                at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
+-                dst.copy_(routed);
+-                if (shared_gate)
+-                {
+-                    at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
+-                    dst.addcmul_(g, sh);
+-                }
+-                else
+-                    dst.add_(sh);
+-            }
+-            return true;
+-        }
++        exl3_rocm_moe_decode_fused_sh
++        (
++            y, selected_experts, routing_weights,
++            rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
++            down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
++            yh2, interm_gu, interm_a2, out_d2,
++            rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit,
++            shared_experts->gu_ptrs_trellis.value(),
++            shared_experts->gu_ptrs_suh.value(),
++            shared_experts->gu_ptrs_svh.value(),
++            shared_experts->down->trellis,
++            shared_experts->down->suh,
++            shared_experts->down->svh,
++            sh_ctx.sh_guh_n, sh_ctx.sh_gu_n, sh_ctx.sh_down_xh_n, sh_ctx.out_d_sh_n,
++            sh_ctx.sh_K_gu, sh_ctx.sh_cb_gu, sh_ctx.sh_K_d, sh_ctx.sh_cb_d, shared_experts->act_limit
++        );
++        ran_fused_sh = true;
++        merge_rdna_routed_and_sh(this, y, sh_ctx.out_d_sh_n, bsz, Ho, H, use_fused_merge);
++        return true;
+     }
+ 
+     exl3_rocm_moe_decode
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.cu b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+index 12a5000..6d7a333 100644
+--- a/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+@@ -44,7 +44,8 @@ __global__ void moe_gpu_residency_resolve_kernel
+     int32_t* __restrict__ d_fill_count,
+     uint64_t* __restrict__ d_stats,
+     const uint64_t* __restrict__ d_host_dev_ptrs,
+-    const LayerPtrTables* __restrict__ d_layer_ptrs
++    const LayerPtrTables* __restrict__ d_layer_ptrs,
++    uint8_t* __restrict__ d_slot_is_miss
+ )
+ {
+     const int tid = threadIdx.x;
+@@ -113,6 +114,15 @@ __global__ void moe_gpu_residency_resolve_kernel
+             }
+         }
+     }
++    if (d_slot_is_miss != nullptr)
++    {
++        for (int i = tid; i < n_sel && i < 256; i += 256)
++        {
++            int64_t e = sel[i];
++            int16_t st = (e >= 0 && e < E) ? d_expert_slot[L * E + e] : -2;
++            d_slot_is_miss[i] = (st == -1) ? (uint8_t)1 : (uint8_t)0;
++        }
++    }
+     __syncthreads();
+ 
+     const uint32_t miss_cnt = s_miss_cnt;
+@@ -414,6 +424,16 @@ bool BC_MoEResidencyManager::is_cpp_enabled()
+     return true;
+ }
+ 
++bool BC_MoEResidencyManager::is_split_overlap_enabled()
++{
++    const char* env = std::getenv("EXL3_MOE_SPLIT_OVERLAP");
++    if (!env || !*env) return true;
++    std::string val(env);
++    for (char& c : val) c = (char)std::tolower((unsigned char)c);
++    if (val == "0" || val == "false" || val == "no" || val == "off") return false;
++    return true;
++}
++
+ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     int num_layers,
+     int num_experts,
+@@ -591,6 +611,7 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     t_stats_            = at::zeros({16}, opts_i64);
+     t_host_dev_ptrs_    = host_ptrs_cpu.to(dev);
+     t_layer_ptrs_       = at::zeros({(int64_t)num_layers * (int64_t)sizeof(LayerPtrTables)}, opts_u8);
++    t_slot_is_miss_     = at::zeros({256}, opts_u8);
+ 
+     d_expert_slot_      = t_expert_slot_.data_ptr<int16_t>();
+     d_slot_layer_       = t_slot_layer_.data_ptr<int16_t>();
+@@ -608,14 +629,34 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     d_stats_            = reinterpret_cast<uint64_t*>(t_stats_.data_ptr<int64_t>());
+     d_host_dev_ptrs_    = reinterpret_cast<uint64_t*>(t_host_dev_ptrs_.data_ptr<int64_t>());
+     d_layer_ptrs_       = reinterpret_cast<LayerPtrTables*>(t_layer_ptrs_.data_ptr<uint8_t>());
++    d_slot_is_miss_     = t_slot_is_miss_.data_ptr<uint8_t>();
+ 
+     h_layer_ptrs_.resize((size_t)num_layers);
+     std::memset(h_layer_ptrs_.data(), 0, (size_t)num_layers * sizeof(LayerPtrTables));
+     layers_.resize((size_t)num_layers);
++
++    cuda_check(cudaStreamCreateWithFlags(&zc_copy_stream_, cudaStreamNonBlocking));
++    cuda_check(cudaEventCreateWithFlags(&ev_resolve_done_, cudaEventDisableTiming));
++    cuda_check(cudaEventCreateWithFlags(&ev_fill_done_, cudaEventDisableTiming));
+ }
+ 
+ BC_MoEResidencyManager::~BC_MoEResidencyManager()
+ {
++    if (ev_fill_done_ != nullptr)
++    {
++        if (cudaEventDestroy(ev_fill_done_) != cudaSuccess) (void)cudaGetLastError();
++        ev_fill_done_ = nullptr;
++    }
++    if (ev_resolve_done_ != nullptr)
++    {
++        if (cudaEventDestroy(ev_resolve_done_) != cudaSuccess) (void)cudaGetLastError();
++        ev_resolve_done_ = nullptr;
++    }
++    if (zc_copy_stream_ != nullptr)
++    {
++        if (cudaStreamDestroy(zc_copy_stream_) != cudaSuccess) (void)cudaGetLastError();
++        zc_copy_stream_ = nullptr;
++    }
+     if (did_register_host_ && registered_host_ptr_ != nullptr)
+     {
+ #if defined(USE_ROCM)
+@@ -714,7 +755,8 @@ void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor&
+         d_fill_count_,
+         d_stats_,
+         d_host_dev_ptrs_,
+-        d_layer_ptrs_
++        d_layer_ptrs_,
++        nullptr
+     );
+ 
+     const int fill_grid = is_prefill ? 128 : 64;
+@@ -728,6 +770,91 @@ void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor&
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++void BC_MoEResidencyManager::prepare_layer_gpu_split_begin(int layer_idx, const at::Tensor& sel, int bsz)
++{
++    TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "prepare_layer_gpu_split_begin: layer_idx out of range");
++    TORCH_CHECK(sel.is_cuda() && sel.scalar_type() == at::kLong, "prepare_layer_gpu_split_begin: sel must be CUDA int64 tensor");
++
++    at::Tensor sel_c = sel.is_contiguous() ? sel : sel.contiguous();
++    const int n_sel = (int)sel_c.numel();
++    TORCH_CHECK(n_sel <= 256, "prepare_layer_gpu_split_begin: n_sel exceeds 256");
++
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t compute_stream = at::cuda::getCurrentCUDAStream().stream();
++
++    if (n_sel == 0)
++    {
++        cuda_check(cudaMemsetAsync(d_fill_count_, 0, sizeof(int32_t), compute_stream));
++        cuda_check(cudaEventRecord(ev_fill_done_, compute_stream));
++        return;
++    }
++
++    const bool is_prefill = (bsz >= prefill_bsz_threshold_);
++    Offsets9 off{};
++    for (int i = 0; i < 9; ++i) off.v[i] = offsets9_[i];
++
++    moe_gpu_residency_resolve_kernel<<<1, 256, 0, compute_stream>>>
++    (
++        layer_idx,
++        sel_c.data_ptr<int64_t>(),
++        n_sel,
++        is_prefill,
++        prefill_isolate_,
++        num_experts_,
++        pool_slots_,
++        packed_bytes_,
++        off,
++        pool_base_,
++        d_expert_slot_,
++        d_slot_layer_,
++        d_slot_expert_,
++        d_slot_epoch_,
++        d_slot_is_prefill_,
++        d_layer_reserved_,
++        d_layer_slot_count_,
++        d_clock_,
++        d_free_top_,
++        d_free_stack_,
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        d_stats_,
++        d_host_dev_ptrs_,
++        d_layer_ptrs_,
++        d_slot_is_miss_
++    );
++    cuda_check(cudaPeekAtLastError());
++
++    cuda_check(cudaEventRecord(ev_resolve_done_, compute_stream));
++    cuda_check(cudaStreamWaitEvent(zc_copy_stream_, ev_resolve_done_, 0));
++
++    static const int split_fill_grid = []() {
++        const char* env = std::getenv("EXL3_MOE_ZC_BLOCKS");
++        if (env && *env)
++        {
++            int v = std::atoi(env);
++            if (v >= 1 && v <= 128) return v;
++        }
++        return 16;
++    }();
++    moe_gpu_zero_copy_fill_kernel<<<split_fill_grid, 256, 0, zc_copy_stream_>>>
++    (
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        packed_bytes_
++    );
++    cuda_check(cudaPeekAtLastError());
++    cuda_check(cudaEventRecord(ev_fill_done_, zc_copy_stream_));
++}
++
++void BC_MoEResidencyManager::prepare_layer_gpu_split_wait()
++{
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t compute_stream = at::cuda::getCurrentCUDAStream().stream();
++    cuda_check(cudaStreamWaitEvent(compute_stream, ev_fill_done_, 0));
++}
++
+ int64_t BC_MoEResidencyManager::sync_and_get_expert_ptr(int layer_idx, int expert_idx, int proj, int kind)
+ {
+     TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "sync_and_get_expert_ptr: layer_idx out of range");
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.h b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+index ced3874..aac0b67 100644
+--- a/exllamav3/exllamav3_ext/libtorch/moe_residency.h
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+@@ -64,6 +64,7 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+     at::Tensor t_stats_;            // [16] int64 (uint64_t*)
+     at::Tensor t_host_dev_ptrs_;    // [L * E] int64 (uint64_t*)
+     at::Tensor t_layer_ptrs_;       // [L * sizeof(LayerPtrTables)] uint8
++    at::Tensor t_slot_is_miss_;     // [256] uint8
+ 
+     // Cached raw device pointers
+     int16_t* d_expert_slot_ = nullptr;
+@@ -82,8 +83,13 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+     uint64_t* d_stats_ = nullptr;
+     uint64_t* d_host_dev_ptrs_ = nullptr;
+     LayerPtrTables* d_layer_ptrs_ = nullptr;
++    uint8_t* d_slot_is_miss_ = nullptr;
+     uint64_t pool_base_ = 0;
+ 
++    cudaStream_t zc_copy_stream_ = nullptr;
++    cudaEvent_t ev_resolve_done_ = nullptr;
++    cudaEvent_t ev_fill_done_ = nullptr;
++
+     std::vector<LayerPtrTables> h_layer_ptrs_;
+     std::vector<std::weak_ptr<BC_BlockSparseMLP>> layers_;
+ 
+@@ -109,10 +115,15 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+ 
+     void register_layer(int layer_idx, std::shared_ptr<BC_BlockSparseMLP> bc);
+     void prepare_layer_gpu(int layer_idx, const at::Tensor& sel, int bsz);
++    void prepare_layer_gpu_split_begin(int layer_idx, const at::Tensor& sel, int bsz);
++    void prepare_layer_gpu_split_wait();
++    const uint8_t* slot_is_miss_ptr() const { return d_slot_is_miss_; }
++    const int32_t* fill_count_ptr() const { return d_fill_count_; }
+     int64_t sync_and_get_expert_ptr(int layer_idx, int expert_idx, int proj, int kind);
+     py::dict stats_dict();
+     void reset_stats();
+     void detach();
+ 
+     static bool is_cpp_enabled();
++    static bool is_split_overlap_enabled();
+ };
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 3332341..93eea56 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -1035,16 +1035,21 @@ void exl3_moe_dec_had_gu
+     const int size_k,
+     const int S,
+     const int top_k,
+-    const int E
++    const int E,
++    const uint8_t* __restrict__ slot_mask,
++    const uint8_t want_val,
++    const int32_t* __restrict__ skip_if_zero
+ )
+ {
++    if (skip_if_zero && *skip_if_zero == 0) return;
+     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+     const int lane = threadIdx.x % 32;
+     const int k_segs = size_k / 128;
+     if (warp_id >= 2 * S * k_segs) return;
+     const int j = warp_id / k_segs;
+-    const int seg = warp_id % k_segs;
+     const int js = j < S ? j : j - S;
++    if (slot_mask && slot_mask[js] != want_val) return;
++    const int seg = warp_id % k_segs;
+     const int mat = (int) sel[js] + (j < S ? 0 : E);
+     const int token = js / top_k;
+     const half* suh = (const half*) suh_gu[mat];
+@@ -1062,14 +1067,19 @@ void exl3_moe_dec_had_act
+     half* __restrict__ a_had,              // (S, size_k)
+     const int size_k,
+     const int S,
+-    const float act_limit
++    const float act_limit,
++    const uint8_t* __restrict__ slot_mask,
++    const uint8_t want_val,
++    const int32_t* __restrict__ skip_if_zero
+ )
+ {
++    if (skip_if_zero && *skip_if_zero == 0) return;
+     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+     const int lane = threadIdx.x % 32;
+     const int k_segs = size_k / 128;
+     if (warp_id >= S * k_segs) return;
+     const int j = warp_id / k_segs;
++    if (slot_mask && slot_mask[j] != want_val) return;
+     const int seg = warp_id % k_segs;
+     const int64_t off = (int64_t) j * size_k + seg * 128;
+     half4 g = ((const half4*) (gu + off))[lane];
+@@ -1118,16 +1128,21 @@ void exl3_moe_dec_dot
+     const int E,
+     const int num_tokens,
+     const int core,
+-    const int tpb
++    const int tpb,
++    const uint8_t* __restrict__ slot_mask,
++    const uint8_t want_val,
++    const int32_t* __restrict__ skip_if_zero
+ )
+ {
++    if (skip_if_zero && *skip_if_zero == 0) return;
+     const int warp_id = threadIdx.x / 32;
+     const int lane = threadIdx.x % 32;
+     const int j = blockIdx.y;
++    const int js = j < S ? j : j - S;
++    if (!weights && slot_mask && slot_mask[js] != want_val) return;
+     const int tile_n = blockIdx.x * tpb;
+     const int n_tiles = size_n / 16;
+     const int n_segs = size_n / 128;
+-    const int js = j < S ? j : j - S;
+     const int mat = (int) sel[js] + (j < S ? 0 : E);
+     const int64_t row_off = (int64_t) j * size_n;
+ 
+@@ -1157,7 +1172,8 @@ static void exl3_moe_dec_launch_dot
+ (
+     Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
+     const half* weights, const half* A_had, void* C, int size_k, int size_n, int S, int E,
+-    int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream
++    int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream,
++    const uint8_t* slot_mask = nullptr, uint8_t want_val = 0, const int32_t* skip_if_zero = nullptr
+ )
+ {
+     const int n_tiles = size_n / 16;
+@@ -1171,9 +1187,9 @@ static void exl3_moe_dec_launch_dot
+ 
+     #define MOE_DEC_L3(bits_val, codebook, warps_val) \
+         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
+-            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb); \
++            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, slot_mask, want_val, skip_if_zero); \
+         else hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, false, codebook, warps_val>), grid, block, smem, stream, \
+-            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb);
++            pb, B_list, svh_list, sel, weights, A_had, C, size_k, size_n, S, E, num_tokens, core, tpb, slot_mask, want_val, skip_if_zero);
+     #define MOE_DEC_L2(bits_val, codebook) \
+         switch (warps) { \
+             case 4:  MOE_DEC_L3(bits_val, codebook, 4)  break; \
+@@ -1296,7 +1312,8 @@ void exl3_rocm_moe_decode
+         int blocks = CEIL_DIVIDE(2 * S * (Hi / 128) * 32, 256);
+         hipLaunchKernelGGL(exl3_moe_dec_had_gu, dim3(blocks), dim3(256), 0, stream,
+             (const half*) y.data_ptr(), sel_p, (const uintptr_t*) gu_suh.data_ptr(),
+-            (half*) yh.data_ptr(), Hi, S, top_k, E);
++            (half*) yh.data_ptr(), Hi, S, top_k, E,
++            (const uint8_t*) nullptr, (uint8_t) 0, (const int32_t*) nullptr);
+     }
+     // 2. gate|up GEMV, 2S slots
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+@@ -1307,7 +1324,8 @@ void exl3_rocm_moe_decode
+         int blocks = CEIL_DIVIDE(S * (I / 128) * 32, 256);
+         hipLaunchKernelGGL(exl3_moe_dec_had_act, dim3(blocks), dim3(256), 0, stream,
+             (const half*) gu.data_ptr(), sel_p, (const uintptr_t*) d_suh.data_ptr(),
+-            (half*) a_had.data_ptr(), I, S, (float) act_limit);
++            (half*) a_had.data_ptr(), I, S, (float) act_limit,
++            (const uint8_t*) nullptr, (uint8_t) 0, (const int32_t*) nullptr);
+     }
+     // 4. down GEMV, weighted, grouped per token
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
+@@ -1494,7 +1512,9 @@ void exl3_moe_dec_had_gu_sh
+     const int S,
+     const int bsz,
+     const int top_k,
+-    const int E
++    const int E,
++    const uint8_t* __restrict__ slot_mask,
++    const uint8_t want_val
+ )
+ {
+     if (blockIdx.x == 0 && threadIdx.x == 0)
+@@ -1514,8 +1534,9 @@ void exl3_moe_dec_had_gu_sh
+     if (warp_id < routed_warps)
+     {
+         const int j = warp_id / k_segs;
+-        const int seg = warp_id % k_segs;
+         const int js = j < S ? j : j - S;
++        if (slot_mask && slot_mask[js] != want_val) return;
++        const int seg = warp_id % k_segs;
+         const int mat = (int) sel[js] + (j < S ? 0 : E);
+         const int token = js / top_k;
+         const half* suh = (const half*) suh_gu[mat];
+@@ -1550,7 +1571,9 @@ void exl3_moe_dec_had_act_sh
+     half* __restrict__ sh_a_had,           // (bsz, sh_size_k)
+     const int sh_size_k,
+     const int bsz,
+-    const float sh_act_limit
++    const float sh_act_limit,
++    const uint8_t* __restrict__ slot_mask,
++    const uint8_t want_val
+ )
+ {
+     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+@@ -1560,6 +1583,7 @@ void exl3_moe_dec_had_act_sh
+     if (warp_id < routed_warps)
+     {
+         const int j = warp_id / k_segs;
++        if (slot_mask && slot_mask[j] != want_val) return;
+         const int seg = warp_id % k_segs;
+         const int64_t off = (int64_t) j * size_k + seg * 128;
+         half4 g = ((const half4*) (gu + off))[lane];
+@@ -1615,6 +1639,62 @@ void exl3_moe_dec_had_act_sh
+     exl3_moe_had_in_128_v(a, sh_a_had + off, sh_suh_d + seg * 128, lane);
+ }
+ 
++static void exl3_moe_dec_launch_sh_gu
++(
++    Exl3GemvMrParams* pb,
++    const uintptr_t* sh_gu_trellis,
++    const uintptr_t* sh_gu_svh,
++    const half* sh_yh,
++    int Hi,
++    int sh_I,
++    int bsz,
++    int K,
++    int cb,
++    int device,
++    cudaStream_t stream
++)
++{
++    const int strips = bsz > 8 ? 2 : 1;
++    const int n_tiles = sh_I / 16;
++    const int warps = exl3_gemv_mr_warps(Hi, n_tiles, 2 * strips);
++    const int m_tile = exl3_gemv_mr_row_tile(bsz);
++    const int core = exl3_gemv_core_mode();
++    const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 2 * strips, warps);
++    dim3 grid(n_tiles / tpb, 2, strips);
++    dim3 block(warps * 32);
++    size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
++    const bool c_fp32 = false;
++    LAUNCH_MR(exl3_gemv_mr_dot_multi,
++        pb, sh_gu_trellis, sh_gu_svh, sh_yh, Hi, sh_I, bsz, 2, -1, -1,
++        (const int*) nullptr, (void* const*) nullptr, core, tpb, 1, 0,
++        (const int*) nullptr, (const int*) nullptr)
++}
++
++static void exl3_moe_dec_launch_sh_down
++(
++    Exl3GemvMrParams* pb,
++    int sh_I,
++    int sh_Ho,
++    int bsz,
++    int K,
++    int cb,
++    int device,
++    cudaStream_t stream
++)
++{
++    const int strips = bsz > 8 ? 2 : 1;
++    const int n_tiles = sh_Ho / 16;
++    const int warps = exl3_gemv_mr_warps(sh_I, n_tiles, strips);
++    const int m_tile = exl3_gemv_mr_row_tile(bsz);
++    const int core = exl3_gemv_core_mode();
++    const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, strips, warps);
++    dim3 grid(n_tiles / tpb, 1, strips);
++    dim3 block(warps * 32);
++    size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
++    const bool c_fp32 = true;
++    LAUNCH_MR(exl3_gemv_mr_dot_single, pb, sh_I, sh_Ho, bsz, core, tpb)
++}
++
+ void exl3_rocm_moe_decode_fused_sh
+ (
+     const at::Tensor& y,
+@@ -1680,7 +1760,7 @@ void exl3_rocm_moe_decode_fused_sh
+             (const uintptr_t*) sh_gu_suh.data_ptr(), (half*) sh_yh.data_ptr(),
+             pb, sh_gu.data_ptr(), (const uint16_t*) sh_d_trellis.data_ptr(), sh_out.data_ptr(),
+             (half*) sh_a_had.data_ptr(), (const half*) sh_d_svh.data_ptr(),
+-            Hi, S, bsz, top_k, E);
++            Hi, S, bsz, top_k, E, (const uint8_t*) nullptr, (uint8_t) 0);
+     }
+ 
+     // 2. Routed gate|up GEMV (2S slots)
+@@ -1689,25 +1769,8 @@ void exl3_rocm_moe_decode_fused_sh
+         (int) K_gu, (int) cb_gu, false, device, stream);
+ 
+     // 3. Shared gate|up GEMV (2 slots x bsz rows, direct multirow dot, no had_in / no graph)
+-    {
+-        const int strips = bsz > 8 ? 2 : 1;
+-        const int n_tiles = sh_I / 16;
+-        const int warps = exl3_gemv_mr_warps(Hi, n_tiles, 2 * strips);
+-        const int m_tile = exl3_gemv_mr_row_tile(bsz);
+-        const int core = exl3_gemv_core_mode();
+-        const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 2 * strips, warps);
+-        dim3 grid(n_tiles / tpb, 2, strips);
+-        dim3 block(warps * 32);
+-        size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+-        const int K = (int) sh_K_gu;
+-        const int cb = (int) sh_cb_gu;
+-        const bool c_fp32 = false;
+-        LAUNCH_MR(exl3_gemv_mr_dot_multi,
+-            pb, (const uintptr_t*) sh_gu_trellis.data_ptr(), (const uintptr_t*) sh_gu_svh.data_ptr(),
+-            (const half*) sh_yh.data_ptr(), Hi, sh_I, bsz, 2, -1, -1,
+-            (const int*) nullptr, (void* const*) nullptr, core, tpb, 1, 0,
+-            (const int*) nullptr, (const int*) nullptr)
+-    }
++    exl3_moe_dec_launch_sh_gu(pb, (const uintptr_t*) sh_gu_trellis.data_ptr(), (const uintptr_t*) sh_gu_svh.data_ptr(),
++        (const half*) sh_yh.data_ptr(), Hi, sh_I, bsz, (int) sh_K_gu, (int) sh_cb_gu, device, stream);
+ 
+     // 4. Fused routed + shared SiLU*mul + down input rotation
+     {
+@@ -1717,7 +1780,7 @@ void exl3_rocm_moe_decode_fused_sh
+             (const half*) gu.data_ptr(), sel_p, (const uintptr_t*) d_suh.data_ptr(), (half*) a_had.data_ptr(),
+             I, S, (float) act_limit,
+             (const half*) sh_gu.data_ptr(), (const half*) sh_d_suh.data_ptr(), (half*) sh_a_had.data_ptr(),
+-            sh_I, bsz, (float) sh_act_limit);
++            sh_I, bsz, (float) sh_act_limit, (const uint8_t*) nullptr, (uint8_t) 0);
+     }
+ 
+     // 5. Routed down GEMV (weighted, grouped per token)
+@@ -1726,21 +1789,163 @@ void exl3_rocm_moe_decode_fused_sh
+         S, top_k, (int) K_d, (int) cb_d, true, device, stream);
+ 
+     // 6. Shared down GEMV (1 slot x bsz rows, direct multirow dot, no had_in / no graph)
++    exl3_moe_dec_launch_sh_down(pb, sh_I, sh_Ho, bsz, (int) sh_K_d, (int) sh_cb_d, device, stream);
++    cuda_check(cudaPeekAtLastError());
++}
++
++void exl3_rocm_moe_decode_fused_sh_split_hit
++(
++    const at::Tensor& y,
++    const at::Tensor& sel,
++    const at::Tensor& gu_trellis,
++    const at::Tensor& gu_suh,
++    const at::Tensor& gu_svh,
++    const at::Tensor& d_suh,
++    at::Tensor& yh,
++    at::Tensor& gu,
++    at::Tensor& a_had,
++    int64_t K_gu,
++    int64_t cb_gu,
++    double act_limit,
++    const at::Tensor& sh_gu_trellis,
++    const at::Tensor& sh_gu_suh,
++    const at::Tensor& sh_gu_svh,
++    const at::Tensor& sh_d_trellis,
++    const at::Tensor& sh_d_suh,
++    const at::Tensor& sh_d_svh,
++    at::Tensor& sh_yh,
++    at::Tensor& sh_gu,
++    at::Tensor& sh_a_had,
++    at::Tensor& sh_out,
++    int64_t sh_K_gu,
++    int64_t sh_cb_gu,
++    int64_t sh_K_d,
++    int64_t sh_cb_d,
++    double sh_act_limit,
++    const uint8_t* d_slot_is_miss
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(y.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const int bsz = (int) y.size(0);
++    const int Hi = (int) y.size(-1);
++    const int top_k = (int) sel.size(-1);
++    const int S = bsz * top_k;
++    const int E = (int) d_suh.size(0);
++    const int I = (int) gu.size(-1);
++    const int sh_I = (int) sh_gu.size(-1);
++    const int sh_Ho = (int) sh_out.size(-1);
++
++    int device = y.get_device();
++    Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, true);
++    TORCH_CHECK(pb, "moe_decode_fused_sh_split_hit: parameter block allocation failed");
++
++    const int64_t* sel_p = (const int64_t*) sel.data_ptr();
++
++    // 1. Hit routed + full shared gate|up input rotation (also publishes pb pointers for shared dots)
+     {
+-        const int strips = bsz > 8 ? 2 : 1;
+-        const int n_tiles = sh_Ho / 16;
+-        const int warps = exl3_gemv_mr_warps(sh_I, n_tiles, strips);
+-        const int m_tile = exl3_gemv_mr_row_tile(bsz);
+-        const int core = exl3_gemv_core_mode();
+-        const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, strips, warps);
+-        dim3 grid(n_tiles / tpb, 1, strips);
+-        dim3 block(warps * 32);
+-        size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
+-        const int K = (int) sh_K_d;
+-        const int cb = (int) sh_cb_d;
+-        const bool c_fp32 = true;
+-        LAUNCH_MR(exl3_gemv_mr_dot_single, pb, sh_I, sh_Ho, bsz, core, tpb)
++        int total_warps = (2 * S + 2 * bsz) * (Hi / 128);
++        int blocks = CEIL_DIVIDE(total_warps * 32, 256);
++        hipLaunchKernelGGL(exl3_moe_dec_had_gu_sh, dim3(blocks), dim3(256), 0, stream,
++            (const half*) y.data_ptr(), sel_p, (const uintptr_t*) gu_suh.data_ptr(), (half*) yh.data_ptr(),
++            (const uintptr_t*) sh_gu_suh.data_ptr(), (half*) sh_yh.data_ptr(),
++            pb, sh_gu.data_ptr(), (const uint16_t*) sh_d_trellis.data_ptr(), sh_out.data_ptr(),
++            (half*) sh_a_had.data_ptr(), (const half*) sh_d_svh.data_ptr(),
++            Hi, S, bsz, top_k, E, d_slot_is_miss, (uint8_t) 0);
++    }
++
++    // 2. Hit routed gate|up GEMV
++    exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
++        sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), Hi, I, S, E, 1, 2 * S, top_k,
++        (int) K_gu, (int) cb_gu, false, device, stream, d_slot_is_miss, 0, nullptr);
++
++    // 3. Full shared gate|up GEMV
++    exl3_moe_dec_launch_sh_gu(pb, (const uintptr_t*) sh_gu_trellis.data_ptr(), (const uintptr_t*) sh_gu_svh.data_ptr(),
++        (const half*) sh_yh.data_ptr(), Hi, sh_I, bsz, (int) sh_K_gu, (int) sh_cb_gu, device, stream);
++
++    // 4. Hit routed + full shared SiLU*mul + down input rotation
++    {
++        int total_warps = S * (I / 128) + bsz * (sh_I / 128);
++        int blocks = CEIL_DIVIDE(total_warps * 32, 256);
++        hipLaunchKernelGGL(exl3_moe_dec_had_act_sh, dim3(blocks), dim3(256), 0, stream,
++            (const half*) gu.data_ptr(), sel_p, (const uintptr_t*) d_suh.data_ptr(), (half*) a_had.data_ptr(),
++            I, S, (float) act_limit,
++            (const half*) sh_gu.data_ptr(), (const half*) sh_d_suh.data_ptr(), (half*) sh_a_had.data_ptr(),
++            sh_I, bsz, (float) sh_act_limit, d_slot_is_miss, (uint8_t) 0);
++    }
++
++    // 5. Full shared down GEMV (runs before waiting on miss fill to extend compute-copy overlap)
++    exl3_moe_dec_launch_sh_down(pb, sh_I, sh_Ho, bsz, (int) sh_K_d, (int) sh_cb_d, device, stream);
++    cuda_check(cudaPeekAtLastError());
++}
++
++void exl3_rocm_moe_decode_fused_sh_split_miss_and_down
++(
++    const at::Tensor& y,
++    const at::Tensor& sel,
++    const at::Tensor& weights,
++    const at::Tensor& gu_trellis,
++    const at::Tensor& gu_suh,
++    const at::Tensor& gu_svh,
++    const at::Tensor& d_trellis,
++    const at::Tensor& d_suh,
++    const at::Tensor& d_svh,
++    at::Tensor& yh,
++    at::Tensor& gu,
++    at::Tensor& a_had,
++    at::Tensor& out,
++    int64_t K_gu,
++    int64_t cb_gu,
++    int64_t K_d,
++    int64_t cb_d,
++    double act_limit,
++    const uint8_t* d_slot_is_miss,
++    const int32_t* d_fill_count
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(y.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const int bsz = (int) y.size(0);
++    const int Hi = (int) y.size(-1);
++    const int top_k = (int) sel.size(-1);
++    const int S = bsz * top_k;
++    const int E = (int) d_trellis.size(0);
++    const int I = (int) gu.size(-1);
++    const int Ho = (int) out.size(-1);
++
++    int device = y.get_device();
++    Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, true);
++    TORCH_CHECK(pb, "moe_decode_fused_sh_split_miss_and_down: parameter block allocation failed");
++
++    const int64_t* sel_p = (const int64_t*) sel.data_ptr();
++
++    // 1. Miss routed gate|up input rotation (skips immediately if *d_fill_count == 0)
++    {
++        int blocks = CEIL_DIVIDE(2 * S * (Hi / 128) * 32, 256);
++        hipLaunchKernelGGL(exl3_moe_dec_had_gu, dim3(blocks), dim3(256), 0, stream,
++            (const half*) y.data_ptr(), sel_p, (const uintptr_t*) gu_suh.data_ptr(),
++            (half*) yh.data_ptr(), Hi, S, top_k, E, d_slot_is_miss, (uint8_t) 1, d_fill_count);
+     }
++
++    // 2. Miss routed gate|up GEMV (skips immediately if *d_fill_count == 0)
++    exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
++        sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), Hi, I, S, E, 1, 2 * S, top_k,
++        (int) K_gu, (int) cb_gu, false, device, stream, d_slot_is_miss, 1, d_fill_count);
++
++    // 3. Miss routed SiLU*mul + down input rotation (skips immediately if *d_fill_count == 0)
++    {
++        int blocks = CEIL_DIVIDE(S * (I / 128) * 32, 256);
++        hipLaunchKernelGGL(exl3_moe_dec_had_act, dim3(blocks), dim3(256), 0, stream,
++            (const half*) gu.data_ptr(), sel_p, (const uintptr_t*) d_suh.data_ptr(),
++            (half*) a_had.data_ptr(), I, S, (float) act_limit, d_slot_is_miss, (uint8_t) 1, d_fill_count);
++    }
++
++    // 4. Full unmasked routed down GEMV (weighted, grouped per token) across all S slots
++    exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
++        sel_p, (const half*) weights.data_ptr(), (const half*) a_had.data_ptr(), out.data_ptr(), I, Ho, S, E, bsz,
++        S, top_k, (int) K_d, (int) cb_d, true, device, stream);
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+index f521bac..e45ee3d 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+@@ -164,3 +164,60 @@ void exl3_rocm_moe_decode_fused_sh
+     int64_t sh_cb_d,
+     double sh_act_limit
+ );
++
++// Split hit/miss compute-copy overlap variants of exl3_rocm_moe_decode_fused_sh
++void exl3_rocm_moe_decode_fused_sh_split_hit
++(
++    const at::Tensor& y,
++    const at::Tensor& sel,
++    const at::Tensor& gu_trellis,
++    const at::Tensor& gu_suh,
++    const at::Tensor& gu_svh,
++    const at::Tensor& d_suh,
++    at::Tensor& yh,
++    at::Tensor& gu,
++    at::Tensor& a_had,
++    int64_t K_gu,
++    int64_t cb_gu,
++    double act_limit,
++    const at::Tensor& sh_gu_trellis,
++    const at::Tensor& sh_gu_suh,
++    const at::Tensor& sh_gu_svh,
++    const at::Tensor& sh_d_trellis,
++    const at::Tensor& sh_d_suh,
++    const at::Tensor& sh_d_svh,
++    at::Tensor& sh_yh,
++    at::Tensor& sh_gu,
++    at::Tensor& sh_a_had,
++    at::Tensor& sh_out,
++    int64_t sh_K_gu,
++    int64_t sh_cb_gu,
++    int64_t sh_K_d,
++    int64_t sh_cb_d,
++    double sh_act_limit,
++    const uint8_t* d_slot_is_miss
++);
++
++void exl3_rocm_moe_decode_fused_sh_split_miss_and_down
++(
++    const at::Tensor& y,
++    const at::Tensor& sel,
++    const at::Tensor& weights,
++    const at::Tensor& gu_trellis,
++    const at::Tensor& gu_suh,
++    const at::Tensor& gu_svh,
++    const at::Tensor& d_trellis,
++    const at::Tensor& d_suh,
++    const at::Tensor& d_svh,
++    at::Tensor& yh,
++    at::Tensor& gu,
++    at::Tensor& a_had,
++    at::Tensor& out,
++    int64_t K_gu,
++    int64_t cb_gu,
++    int64_t K_d,
++    int64_t cb_d,
++    double act_limit,
++    const uint8_t* d_slot_is_miss,
++    const int32_t* d_fill_count
++);

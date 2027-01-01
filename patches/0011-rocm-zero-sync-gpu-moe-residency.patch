@@ -1,0 +1,1097 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 49b6803..4a05af3 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -68,6 +68,7 @@
+ #include "libtorch/attn_residual.h"
+ #include "libtorch/mlp.h"
+ #include "libtorch/blocksparse_mlp.h"
++#include "libtorch/moe_residency.h"
+ #include "libtorch/dsv4_compressor.h"
+ #include "libtorch/dsv4_attn.h"
+ #include "dsv4_compress.cuh"
+@@ -392,6 +393,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     #include "libtorch/attn_residual_bc.h"
+     #include "libtorch/mlp_bc.h"
+     #include "libtorch/blocksparse_mlp_bc.h"
++    #include "libtorch/moe_residency_bc.h"
+     #include "libtorch/dsv4_compressor_bc.h"
+     #include "libtorch/dsv4_attn_bc.h"
+     #include "sam_bc.h"
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index ac072fe..390419c 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -2,6 +2,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include "blocksparse_mlp.h"
++#include "moe_residency.h"
+ #include <c10/cuda/CUDAGuard.h>
+ #include <ATen/cuda/CUDAContext.h>
+ #include <torch/extension.h>
+@@ -158,6 +159,10 @@ void BC_BlockSparseMLP::run_bszN_routed
+         routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
+                             router_gate_t, router_act, router_gate_i8, router_gate_sb);
+     }
++    if (residency_mgr && residency_layer_idx >= 0 && BC_MoEResidencyManager::is_cpp_enabled())
++    {
++        residency_mgr->prepare_layer_gpu(residency_layer_idx, selected_experts, (int) y.size(0));
++    }
+     run_bszN(y, selected_experts, routing_weights);
+ }
+ 
+@@ -609,6 +614,12 @@ at::Tensor BC_BlockSparseMLP::expert_view(int proj, int kind, int expert_idx) co
+         const auto& lin = vec[expert_idx];
+         return (kind == 0) ? lin->trellis : (kind == 1 ? lin->suh : lin->svh);
+     }
++    if (residency_mgr && residency_layer_idx >= 0 && BC_MoEResidencyManager::is_cpp_enabled())
++    {
++        int64_t ptr = residency_mgr->sync_and_get_expert_ptr(residency_layer_idx, expert_idx, proj, kind);
++        TORCH_CHECK(ptr != 0, "BC_BlockSparseMLP::expert_view: null pointer for expert ", expert_idx);
++        return at::from_blob((void*) ptr, expert_shapes[proj][kind], expert_opts[proj][kind]);
++    }
+     const at::Tensor& tbl =
+         (proj == 0) ? (kind == 0 ? gate_ptrs_trellis_cpu : (kind == 1 ? gate_ptrs_suh_cpu : gate_ptrs_svh_cpu)) :
+         (proj == 1) ? (kind == 0 ? up_ptrs_trellis_cpu   : (kind == 1 ? up_ptrs_suh_cpu   : up_ptrs_svh_cpu)) :
+@@ -1008,3 +1019,9 @@ void BC_BlockSparseMLP::patch_expert_ptrs(const at::Tensor& expert_ids, const at
+         gated
+     );
+ }
++
++void BC_BlockSparseMLP::set_residency_mgr(std::shared_ptr<BC_MoEResidencyManager> mgr, int layer_idx)
++{
++    residency_mgr = std::move(mgr);
++    residency_layer_idx = layer_idx;
++}
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+index 2e9a54c..3ca1e46 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
+@@ -14,6 +14,8 @@ namespace py = pybind11;
+ #define TEMP_ROWS_GRAPH 32  // must match TEMP_ROWS_GRAPH in BlockSparseMLP.py
+ // MAX_BSZN comes from mlp.h (included above); must match MAX_BSZN in BlockSparseMLP.py
+ 
++struct BC_MoEResidencyManager;
++
+ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
+     int bsz,
+     const py::object& cfg,
+@@ -247,4 +249,8 @@ struct BC_BlockSparseMLP
+ 
+     void release_expert_refs(const std::vector<int>& expert_ids);
+     void patch_expert_ptrs(const at::Tensor& expert_ids, const at::Tensor& ptrs9);
++
++    std::shared_ptr<BC_MoEResidencyManager> residency_mgr;
++    int residency_layer_idx = -1;
++    void set_residency_mgr(std::shared_ptr<BC_MoEResidencyManager> mgr, int layer_idx);
+ };
+\ No newline at end of file
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+index f5527f1..ea8efac 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp_bc.h
+@@ -1,4 +1,4 @@
+-py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSparseMLP").def
++auto py_bc_blocksparse_mlp = py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSparseMLP").def
+ (
+     py::init<
+         at::Tensor,
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.cu b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+new file mode 100644
+index 0000000..12a5000
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+@@ -0,0 +1,800 @@
++#include "moe_residency.h"
++
++#include <ATen/ATen.h>
++#include <c10/cuda/CUDAGuard.h>
++#include <ATen/cuda/CUDAContext.h>
++#include <cuda_runtime.h>
++#include "../util.h"
++#include "../util.cuh"
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <cstring>
++
++struct Offsets9
++{
++    int64_t v[9];
++};
++
++__global__ void moe_gpu_residency_resolve_kernel
++(
++    const int L,
++    const int64_t* __restrict__ sel,
++    const int n_sel,
++    const bool is_prefill,
++    const bool prefill_isolate,
++    const int E,
++    const int pool_slots,
++    const int64_t packed_bytes,
++    const Offsets9 offsets9,
++    const uint64_t pool_base,
++    int16_t* __restrict__ d_expert_slot,
++    int16_t* __restrict__ d_slot_layer,
++    int16_t* __restrict__ d_slot_expert,
++    uint32_t* __restrict__ d_slot_epoch,
++    uint8_t* __restrict__ d_slot_is_prefill,
++    const uint16_t* __restrict__ d_layer_reserved,
++    uint16_t* __restrict__ d_layer_slot_count,
++    uint32_t* __restrict__ d_clock,
++    int32_t* __restrict__ d_free_top,
++    const int16_t* __restrict__ d_free_stack,
++    uint64_t* __restrict__ d_fill_src,
++    uint64_t* __restrict__ d_fill_dst,
++    int32_t* __restrict__ d_fill_count,
++    uint64_t* __restrict__ d_stats,
++    const uint64_t* __restrict__ d_host_dev_ptrs,
++    const LayerPtrTables* __restrict__ d_layer_ptrs
++)
++{
++    const int tid = threadIdx.x;
++
++    __shared__ uint32_t seen_mask[16];    // up to 512 experts
++    __shared__ uint32_t prot_mask[128];   // up to 4096 pool slots
++    __shared__ uint16_t miss_list[512];   // up to 512 unique misses
++    __shared__ uint32_t s_miss_cnt;
++    __shared__ uint32_t s_pinned_hits;
++    __shared__ uint32_t s_pool_hits;
++    __shared__ uint32_t s_tick;
++    __shared__ uint32_t s_fill_cnt;
++    __shared__ int32_t  s_chosen_slot;
++    __shared__ int32_t  s_need_evict;
++    __shared__ int32_t  s_has_res;
++    __shared__ int32_t  s_self_at_cap;
++    __shared__ uint64_t s_red_key[256];
++
++    // Step 1: Zero bitmasks & counters, advance clock, build seen_mask
++    if (tid < 16) seen_mask[tid] = 0u;
++    if (tid < 128) prot_mask[tid] = 0u;
++    if (tid == 0)
++    {
++        s_miss_cnt = 0u;
++        s_pinned_hits = 0u;
++        s_pool_hits = 0u;
++        s_fill_cnt = 0u;
++        s_tick = ++d_clock[0];
++    }
++    __syncthreads();
++
++    for (int i = tid; i < n_sel; i += 256)
++    {
++        int64_t e = sel[i];
++        if (e >= 0 && e < E)
++        {
++            atomicOr(&seen_mask[(uint32_t)e >> 5], 1u << ((uint32_t)e & 31u));
++        }
++    }
++    __syncthreads();
++
++    // Step 2: Classify selected experts (pinned / pool hit / miss)
++    for (int e = tid; e < E; e += 256)
++    {
++        if ((seen_mask[(uint32_t)e >> 5] >> ((uint32_t)e & 31u)) & 1u)
++        {
++            int16_t st = d_expert_slot[L * E + e];
++            if (st == -2)
++            {
++                atomicAdd(&s_pinned_hits, 1u);
++            }
++            else if (st >= 0)
++            {
++                atomicOr(&prot_mask[(uint32_t)st >> 5], 1u << ((uint32_t)st & 31u));
++                d_slot_epoch[st] = s_tick;
++                if (!is_prefill)
++                {
++                    d_slot_is_prefill[st] = 0u;
++                }
++                atomicAdd(&s_pool_hits, 1u);
++            }
++            else
++            {
++                uint32_t idx = atomicAdd(&s_miss_cnt, 1u);
++                miss_list[idx] = (uint16_t)e;
++            }
++        }
++    }
++    __syncthreads();
++
++    const uint32_t miss_cnt = s_miss_cnt;
++
++    // Fast hit-only exit (~2 us)
++    if (miss_cnt == 0u)
++    {
++        if (tid == 0)
++        {
++            d_fill_count[0] = 0;
++            uint32_t total_hits = s_pinned_hits + s_pool_hits;
++            if (is_prefill)
++            {
++                d_stats[5] += 1ull;
++                d_stats[6] += (uint64_t)total_hits;
++                d_stats[7] += (uint64_t)s_pinned_hits;
++                d_stats[8] += (uint64_t)s_pool_hits;
++            }
++            else
++            {
++                d_stats[0] += 1ull;
++                d_stats[1] += (uint64_t)total_hits;
++                d_stats[2] += (uint64_t)s_pinned_hits;
++                d_stats[3] += (uint64_t)s_pool_hits;
++            }
++        }
++        return;
++    }
++
++    // Step 3: Allocate/evict slots and patch GPU pointer tables for each miss
++    for (uint32_t m = 0u; m < miss_cnt; ++m)
++    {
++        if (tid == 0)
++        {
++            if (d_free_top[0] > 0)
++            {
++                int32_t top = --d_free_top[0];
++                s_chosen_slot = (int32_t)d_free_stack[top];
++                s_need_evict = 0;
++            }
++            else
++            {
++                s_chosen_slot = -1;
++                s_need_evict = 1;
++                s_has_res = (d_layer_reserved[L] > 0) ? 1 : 0;
++                s_self_at_cap = (s_has_res && d_layer_slot_count[L] >= d_layer_reserved[L]) ? 1 : 0;
++            }
++        }
++        __syncthreads();
++
++        if (s_need_evict)
++        {
++            uint64_t local_best = 0xFFFFFFFFFFFFFFFFull;
++            const bool has_res = (s_has_res != 0);
++            const bool self_at_cap = (s_self_at_cap != 0);
++
++            for (int s = tid; s < pool_slots; s += 256)
++            {
++                if ((prot_mask[(uint32_t)s >> 5] >> ((uint32_t)s & 31u)) & 1u)
++                    continue;
++
++                int16_t v_l = d_slot_layer[s];
++                uint32_t tier = 1u;
++                if (prefill_isolate && d_slot_is_prefill[s])
++                {
++                    tier = 0u;
++                }
++                else if (prefill_isolate && is_prefill)
++                {
++                    tier = (v_l >= 0 && d_layer_slot_count[v_l] > d_layer_reserved[v_l]) ? 1u : 2u;
++                }
++                else if (has_res)
++                {
++                    bool over_res = (v_l >= 0) &&
++                        (d_layer_slot_count[v_l] > d_layer_reserved[v_l] || (self_at_cap && v_l == L));
++                    tier = over_res ? 1u : 2u;
++                }
++
++                uint64_t epoch = (uint64_t)d_slot_epoch[s];
++                uint64_t key = ((uint64_t)tier << 48) | ((epoch & 0xFFFFFFFFull) << 16) | (uint64_t)(uint32_t)s;
++                if (key < local_best) local_best = key;
++            }
++
++            s_red_key[tid] = local_best;
++            __syncthreads();
++
++            for (int stride = 128; stride > 0; stride >>= 1)
++            {
++                if (tid < stride)
++                {
++                    uint64_t other = s_red_key[tid + stride];
++                    if (other < s_red_key[tid]) s_red_key[tid] = other;
++                }
++                __syncthreads();
++            }
++        }
++
++        if (tid == 0)
++        {
++            int slot = s_chosen_slot;
++            if (s_need_evict)
++            {
++                uint64_t win = s_red_key[0];
++                if (win != 0xFFFFFFFFFFFFFFFFull)
++                {
++                    uint32_t best_tier = (uint32_t)(win >> 48);
++                    slot = (int)(win & 0xFFFFull);
++                    int16_t old_L = d_slot_layer[slot];
++                    int16_t old_e = d_slot_expert[slot];
++                    if (old_L >= 0 && old_e >= 0)
++                    {
++                        d_expert_slot[(int)old_L * E + (int)old_e] = -1;
++                        if (d_layer_slot_count[old_L] > 0)
++                            d_layer_slot_count[old_L] -= 1;
++                    }
++                    d_stats[10] += 1ull;
++                    if (is_prefill && best_tier == 0u)
++                        d_stats[12] += 1ull;
++                    else if (best_tier == 2u)
++                        d_stats[11] += 1ull;
++                }
++            }
++
++            if (slot >= 0)
++            {
++                uint16_t e = miss_list[m];
++                d_expert_slot[L * E + (int)e] = (int16_t)slot;
++                d_slot_layer[slot] = (int16_t)L;
++                d_slot_expert[slot] = (int16_t)e;
++                d_slot_epoch[slot] = s_tick;
++                d_slot_is_prefill[slot] = (is_prefill && prefill_isolate) ? (uint8_t)1 : (uint8_t)0;
++                d_layer_slot_count[L] += 1;
++                prot_mask[(uint32_t)slot >> 5] |= (1u << ((uint32_t)slot & 31u));
++
++                uint64_t dst_base = pool_base + (uint64_t)slot * (uint64_t)packed_bytes;
++                uint64_t src_base = d_host_dev_ptrs[L * E + (int)e];
++                uint32_t fidx = s_fill_cnt++;
++                d_fill_src[fidx] = src_base;
++                d_fill_dst[fidx] = dst_base;
++
++                const LayerPtrTables& tbl = d_layer_ptrs[L];
++                int64_t p0 = (int64_t)(dst_base + (uint64_t)offsets9.v[0]);
++                int64_t p1 = (int64_t)(dst_base + (uint64_t)offsets9.v[1]);
++                int64_t p2 = (int64_t)(dst_base + (uint64_t)offsets9.v[2]);
++                int64_t p3 = (int64_t)(dst_base + (uint64_t)offsets9.v[3]);
++                int64_t p4 = (int64_t)(dst_base + (uint64_t)offsets9.v[4]);
++                int64_t p5 = (int64_t)(dst_base + (uint64_t)offsets9.v[5]);
++                int64_t p6 = (int64_t)(dst_base + (uint64_t)offsets9.v[6]);
++                int64_t p7 = (int64_t)(dst_base + (uint64_t)offsets9.v[7]);
++                int64_t p8 = (int64_t)(dst_base + (uint64_t)offsets9.v[8]);
++
++                if (tbl.gated)
++                {
++                    tbl.gate_t[e] = p0;
++                    tbl.gate_s[e] = p1;
++                    tbl.gate_v[e] = p2;
++                }
++                tbl.up_t[e]   = p3;
++                tbl.up_s[e]   = p4;
++                tbl.up_v[e]   = p5;
++                tbl.down_t[e] = p6;
++                tbl.down_s[e] = p7;
++                tbl.down_v[e] = p8;
++                if (tbl.rdna_t)
++                {
++                    if (tbl.gated)
++                    {
++                        tbl.rdna_t[e] = p0;
++                        tbl.rdna_s[e] = p1;
++                        tbl.rdna_v[e] = p2;
++                    }
++                    tbl.rdna_t[E + e] = p3;
++                    tbl.rdna_s[E + e] = p4;
++                    tbl.rdna_v[E + e] = p5;
++                }
++                if (tbl.gu_t)
++                {
++                    tbl.gu_t[e * 2 + 0] = tbl.gated ? p0 : p3;
++                    tbl.gu_t[e * 2 + 1] = p3;
++                    tbl.gu_s[e * 2 + 0] = tbl.gated ? p1 : p4;
++                    tbl.gu_s[e * 2 + 1] = p4;
++                    tbl.gu_v[e * 2 + 0] = tbl.gated ? p2 : p5;
++                    tbl.gu_v[e * 2 + 1] = p5;
++                }
++                d_stats[14] += 1ull;
++                d_stats[15] += 1ull;
++            }
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0)
++    {
++        d_fill_count[0] = (int32_t)s_fill_cnt;
++        uint32_t total_hits = s_pinned_hits + s_pool_hits;
++        if (is_prefill)
++        {
++            d_stats[5] += 1ull;
++            d_stats[6] += (uint64_t)total_hits;
++            d_stats[7] += (uint64_t)s_pinned_hits;
++            d_stats[8] += (uint64_t)s_pool_hits;
++            d_stats[9] += (uint64_t)miss_cnt;
++        }
++        else
++        {
++            d_stats[0] += 1ull;
++            d_stats[1] += (uint64_t)total_hits;
++            d_stats[2] += (uint64_t)s_pinned_hits;
++            d_stats[3] += (uint64_t)s_pool_hits;
++            d_stats[4] += (uint64_t)miss_cnt;
++        }
++        d_stats[13] += 1ull;
++    }
++}
++
++__global__ void __launch_bounds__(256)
++moe_gpu_zero_copy_fill_kernel
++(
++    const uint64_t* __restrict__ d_fill_src,
++    const uint64_t* __restrict__ d_fill_dst,
++    const int32_t* __restrict__ d_fill_count,
++    const int64_t packed_bytes
++)
++{
++    const int M = d_fill_count[0];
++    if (M <= 0) return;
++
++    const int64_t n_vec = packed_bytes >> 4;
++    const int64_t total_vec = (int64_t)M * n_vec;
++    const int64_t g_start = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t g_stride = (int64_t)gridDim.x * blockDim.x;
++
++    // Stripe all blocks across all M experts so even M=1 saturates PCIe at 12.5+ GB/s!
++    if (M <= (int)gridDim.x)
++    {
++        // Partition blocks cleanly across jobs (zero division inside inner loop!)
++        const int blocks_per_job = (int)gridDim.x / M;
++        const int job = (int)blockIdx.x / blocks_per_job;
++        if (job < M)
++        {
++            const int local_blk = (int)blockIdx.x - job * blocks_per_job;
++            const int4* __restrict__ src = reinterpret_cast<const int4*>(d_fill_src[job]);
++            int4* __restrict__ dst = reinterpret_cast<int4*>(d_fill_dst[job]);
++            if (src && dst)
++            {
++                const int64_t start = (int64_t)local_blk * blockDim.x + threadIdx.x;
++                const int64_t stride = (int64_t)blocks_per_job * blockDim.x;
++                for (int64_t i = start; i < n_vec; i += stride)
++                {
++                    dst[i] = src[i];
++                }
++                const int64_t tail_start = n_vec << 4;
++                if (tail_start < packed_bytes && local_blk == 0)
++                {
++                    const uint8_t* __restrict__ src_b = reinterpret_cast<const uint8_t*>(src);
++                    uint8_t* __restrict__ dst_b = reinterpret_cast<uint8_t*>(dst);
++                    for (int64_t b = tail_start + threadIdx.x; b < packed_bytes; b += blockDim.x)
++                    {
++                        dst_b[b] = src_b[b];
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    // M > gridDim.x (heavy prefill): 1 block strides across multiple jobs
++    const int64_t tail_start = n_vec << 4;
++    for (int job = blockIdx.x; job < M; job += gridDim.x)
++    {
++        const int4* __restrict__ src = reinterpret_cast<const int4*>(d_fill_src[job]);
++        int4* __restrict__ dst = reinterpret_cast<int4*>(d_fill_dst[job]);
++        if (!src || !dst) continue;
++
++        for (int64_t i = threadIdx.x; i < n_vec; i += blockDim.x)
++        {
++            dst[i] = src[i];
++        }
++        if (tail_start < packed_bytes)
++        {
++            const uint8_t* __restrict__ src_b = reinterpret_cast<const uint8_t*>(src);
++            uint8_t* __restrict__ dst_b = reinterpret_cast<uint8_t*>(dst);
++            for (int64_t b = tail_start + threadIdx.x; b < packed_bytes; b += blockDim.x)
++            {
++                dst_b[b] = src_b[b];
++            }
++        }
++    }
++    (void)total_vec; (void)g_start; (void)g_stride;
++}
++
++bool BC_MoEResidencyManager::is_cpp_enabled()
++{
++    const char* env = std::getenv("EXL3_MOE_CPP_RESIDENCY");
++    if (!env || !*env) return true;
++    std::string val(env);
++    for (char& c : val) c = (char)std::tolower((unsigned char)c);
++    if (val == "0" || val == "false" || val == "no" || val == "off") return false;
++    return true;
++}
++
++BC_MoEResidencyManager::BC_MoEResidencyManager(
++    int num_layers,
++    int num_experts,
++    int pool_slots,
++    int64_t packed_bytes,
++    std::vector<int64_t> offsets9,
++    at::Tensor pool_tensor,
++    at::Tensor expert_slot_init,
++    at::Tensor layer_reserved,
++    at::Tensor host_slab,
++    c10::optional<at::Tensor> expert_host_idx,
++    int prefill_bsz_threshold,
++    bool prefill_isolate
++) :
++    num_layers_(num_layers),
++    num_experts_(num_experts),
++    pool_slots_(pool_slots),
++    packed_bytes_(packed_bytes),
++    prefill_bsz_threshold_(prefill_bsz_threshold),
++    prefill_isolate_(prefill_isolate),
++    pool_tensor_(std::move(pool_tensor)),
++    host_slab_(std::move(host_slab))
++{
++    TORCH_CHECK(num_layers > 0, "BC_MoEResidencyManager: num_layers must be > 0");
++    TORCH_CHECK(num_experts > 0 && num_experts <= 512, "BC_MoEResidencyManager: num_experts must be in 1..512");
++    TORCH_CHECK(pool_slots > 0 && pool_slots <= 4096, "BC_MoEResidencyManager: pool_slots must be in 1..4096");
++    TORCH_CHECK(packed_bytes > 0, "BC_MoEResidencyManager: packed_bytes must be > 0");
++    TORCH_CHECK(offsets9.size() == 9, "BC_MoEResidencyManager: offsets9 must have length 9");
++    for (int i = 0; i < 9; ++i)
++    {
++        TORCH_CHECK(offsets9[i] >= 0 && offsets9[i] < packed_bytes, "BC_MoEResidencyManager: invalid offsets9 entry");
++        offsets9_[i] = offsets9[i];
++    }
++
++    TORCH_CHECK(pool_tensor_.is_cuda() && pool_tensor_.scalar_type() == at::kByte && pool_tensor_.is_contiguous(),
++                "BC_MoEResidencyManager: pool_tensor must be contiguous GPU uint8");
++    TORCH_CHECK(pool_tensor_.dim() == 2 && pool_tensor_.size(0) == pool_slots && pool_tensor_.size(1) == packed_bytes,
++                "BC_MoEResidencyManager: pool_tensor shape mismatch");
++    TORCH_CHECK(expert_slot_init.dim() == 2 && expert_slot_init.size(0) == num_layers && expert_slot_init.size(1) == num_experts,
++                "BC_MoEResidencyManager: expert_slot_init shape mismatch");
++    TORCH_CHECK(layer_reserved.dim() == 1 && layer_reserved.size(0) == num_layers,
++                "BC_MoEResidencyManager: layer_reserved shape mismatch");
++    TORCH_CHECK(host_slab_.device().is_cpu() && host_slab_.scalar_type() == at::kByte && host_slab_.is_contiguous(),
++                "BC_MoEResidencyManager: host_slab must be contiguous CPU uint8");
++
++    const auto dev = pool_tensor_.device();
++    c10::cuda::CUDAGuard device_guard(dev);
++    pool_base_ = reinterpret_cast<uint64_t>(pool_tensor_.data_ptr());
++
++    if (host_slab_.numel() > 0)
++    {
++        TORCH_CHECK(host_slab_.dim() == 2 && host_slab_.size(1) == packed_bytes,
++                    "BC_MoEResidencyManager: host_slab shape mismatch");
++        void* dev_base = nullptr;
++#if defined(USE_ROCM)
++        hipError_t cr = hipHostGetDevicePointer(&dev_base, host_slab_.data_ptr(), 0);
++        if (cr != hipSuccess)
++        {
++            (void)hipGetLastError();
++            hipError_t reg_cr = hipHostRegister(
++                host_slab_.data_ptr(),
++                (size_t)host_slab_.nbytes(),
++                hipHostRegisterPortable | hipHostRegisterMapped
++            );
++            if (reg_cr == hipErrorHostMemoryAlreadyRegistered)
++            {
++                (void)hipGetLastError();
++                did_register_host_ = false;
++            }
++            else
++            {
++                TORCH_CHECK(reg_cr == hipSuccess, "hipHostRegister failed: ", hipGetErrorString(reg_cr));
++                did_register_host_ = true;
++                registered_host_ptr_ = host_slab_.data_ptr();
++            }
++            cr = hipHostGetDevicePointer(&dev_base, host_slab_.data_ptr(), 0);
++            TORCH_CHECK(cr == hipSuccess, "hipHostGetDevicePointer failed: ", hipGetErrorString(cr));
++        }
++#else
++        cudaError_t cr = cudaHostGetDevicePointer(&dev_base, host_slab_.data_ptr(), 0);
++        if (cr != cudaSuccess)
++        {
++            (void)cudaGetLastError();
++            cudaError_t reg_cr = cudaHostRegister(
++                host_slab_.data_ptr(),
++                (size_t)host_slab_.nbytes(),
++                cudaHostRegisterPortable | cudaHostRegisterMapped
++            );
++            if (reg_cr == cudaErrorHostMemoryAlreadyRegistered)
++            {
++                (void)cudaGetLastError();
++                did_register_host_ = false;
++            }
++            else
++            {
++                TORCH_CHECK(reg_cr == cudaSuccess, "cudaHostRegister failed: ", cudaGetErrorString(reg_cr));
++                did_register_host_ = true;
++                registered_host_ptr_ = host_slab_.data_ptr();
++            }
++            cr = cudaHostGetDevicePointer(&dev_base, host_slab_.data_ptr(), 0);
++            TORCH_CHECK(cr == cudaSuccess, "cudaHostGetDevicePointer failed: ", cudaGetErrorString(cr));
++        }
++#endif
++        host_dev_base_ = reinterpret_cast<uint64_t>(dev_base);
++    }
++
++    // Build host->device pointer lookup table [L * E]
++    at::Tensor slot_cpu = expert_slot_init.to(at::kCPU, at::kShort).contiguous();
++    const int16_t* slot_ptr = slot_cpu.data_ptr<int16_t>();
++    at::Tensor hidx_cpu;
++    const int32_t* hidx_ptr = nullptr;
++    if (expert_host_idx.has_value() && expert_host_idx->defined())
++    {
++        TORCH_CHECK(expert_host_idx->dim() == 2 && expert_host_idx->size(0) == num_layers && expert_host_idx->size(1) == num_experts,
++                    "BC_MoEResidencyManager: expert_host_idx shape mismatch");
++        hidx_cpu = expert_host_idx->to(at::kCPU, at::kInt).contiguous();
++        hidx_ptr = hidx_cpu.data_ptr<int32_t>();
++    }
++
++    const int64_t num_offloaded_rows = (host_slab_.dim() == 2) ? host_slab_.size(0) : 0;
++    at::Tensor host_ptrs_cpu = at::zeros({(int64_t)num_layers * num_experts}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
++    int64_t* host_ptrs = host_ptrs_cpu.data_ptr<int64_t>();
++    int64_t seq_row = 0;
++    for (int L = 0; L < num_layers; ++L)
++    {
++        for (int e = 0; e < num_experts; ++e)
++        {
++            const int idx = L * num_experts + e;
++            const int16_t st = slot_ptr[idx];
++            TORCH_CHECK(st == -2 || st == -1,
++                        "BC_MoEResidencyManager: expert_slot_init must be -2 (pinned) or -1 (offloaded)");
++            if (st == -1)
++            {
++                const int64_t row = hidx_ptr ? (int64_t)hidx_ptr[idx] : seq_row++;
++                TORCH_CHECK(row >= 0 && row < num_offloaded_rows,
++                            "BC_MoEResidencyManager: offloaded expert host row out of range");
++                TORCH_CHECK(host_dev_base_ != 0,
++                            "BC_MoEResidencyManager: host_dev_base is null for offloaded expert");
++                host_ptrs[idx] = (int64_t)(host_dev_base_ + (uint64_t)row * (uint64_t)packed_bytes);
++            }
++        }
++    }
++
++    // Build uint16 layer_reserved
++    at::Tensor lres_cpu = layer_reserved.to(at::kCPU, at::kInt).contiguous();
++    const int32_t* lres_ptr = lres_cpu.data_ptr<int32_t>();
++    at::Tensor lres_u16_cpu = at::empty({num_layers}, at::TensorOptions().dtype(at::kShort).device(at::kCPU));
++    uint16_t* lres_u16 = reinterpret_cast<uint16_t*>(lres_u16_cpu.data_ptr<int16_t>());
++    for (int L = 0; L < num_layers; ++L)
++    {
++        int32_t v = lres_ptr[L];
++        TORCH_CHECK(v >= 0 && v <= pool_slots, "BC_MoEResidencyManager: layer_reserved out of range");
++        lres_u16[L] = (uint16_t)v;
++    }
++
++    const auto opts_i16 = at::TensorOptions().dtype(at::kShort).device(dev);
++    const auto opts_i32 = at::TensorOptions().dtype(at::kInt).device(dev);
++    const auto opts_i64 = at::TensorOptions().dtype(at::kLong).device(dev);
++    const auto opts_u8  = at::TensorOptions().dtype(at::kByte).device(dev);
++
++    t_expert_slot_      = slot_cpu.reshape({-1}).to(dev);
++    t_slot_layer_       = at::full({pool_slots}, -1, opts_i16);
++    t_slot_expert_      = at::full({pool_slots}, -1, opts_i16);
++    t_slot_epoch_       = at::zeros({pool_slots}, opts_i32);
++    t_slot_is_prefill_  = at::zeros({pool_slots}, opts_u8);
++    t_layer_reserved_   = lres_u16_cpu.to(dev);
++    t_layer_slot_count_ = at::zeros({num_layers}, opts_i16);
++    t_clock_            = at::ones({1}, opts_i32);
++    t_free_top_         = at::full({1}, pool_slots, opts_i32);
++    t_free_stack_       = at::arange(pool_slots - 1, -1, -1, opts_i16);
++    const int fill_cap  = std::max(256, num_experts);
++    t_fill_src_         = at::zeros({fill_cap}, opts_i64);
++    t_fill_dst_         = at::zeros({fill_cap}, opts_i64);
++    t_fill_count_       = at::zeros({1}, opts_i32);
++    t_stats_            = at::zeros({16}, opts_i64);
++    t_host_dev_ptrs_    = host_ptrs_cpu.to(dev);
++    t_layer_ptrs_       = at::zeros({(int64_t)num_layers * (int64_t)sizeof(LayerPtrTables)}, opts_u8);
++
++    d_expert_slot_      = t_expert_slot_.data_ptr<int16_t>();
++    d_slot_layer_       = t_slot_layer_.data_ptr<int16_t>();
++    d_slot_expert_      = t_slot_expert_.data_ptr<int16_t>();
++    d_slot_epoch_       = reinterpret_cast<uint32_t*>(t_slot_epoch_.data_ptr<int32_t>());
++    d_slot_is_prefill_  = t_slot_is_prefill_.data_ptr<uint8_t>();
++    d_layer_reserved_   = reinterpret_cast<uint16_t*>(t_layer_reserved_.data_ptr<int16_t>());
++    d_layer_slot_count_ = reinterpret_cast<uint16_t*>(t_layer_slot_count_.data_ptr<int16_t>());
++    d_clock_            = reinterpret_cast<uint32_t*>(t_clock_.data_ptr<int32_t>());
++    d_free_top_         = t_free_top_.data_ptr<int32_t>();
++    d_free_stack_       = t_free_stack_.data_ptr<int16_t>();
++    d_fill_src_         = reinterpret_cast<uint64_t*>(t_fill_src_.data_ptr<int64_t>());
++    d_fill_dst_         = reinterpret_cast<uint64_t*>(t_fill_dst_.data_ptr<int64_t>());
++    d_fill_count_       = t_fill_count_.data_ptr<int32_t>();
++    d_stats_            = reinterpret_cast<uint64_t*>(t_stats_.data_ptr<int64_t>());
++    d_host_dev_ptrs_    = reinterpret_cast<uint64_t*>(t_host_dev_ptrs_.data_ptr<int64_t>());
++    d_layer_ptrs_       = reinterpret_cast<LayerPtrTables*>(t_layer_ptrs_.data_ptr<uint8_t>());
++
++    h_layer_ptrs_.resize((size_t)num_layers);
++    std::memset(h_layer_ptrs_.data(), 0, (size_t)num_layers * sizeof(LayerPtrTables));
++    layers_.resize((size_t)num_layers);
++}
++
++BC_MoEResidencyManager::~BC_MoEResidencyManager()
++{
++    if (did_register_host_ && registered_host_ptr_ != nullptr)
++    {
++#if defined(USE_ROCM)
++        hipError_t cr = hipHostUnregister(registered_host_ptr_);
++        if (cr != hipSuccess) (void)hipGetLastError();
++#else
++        cudaError_t cr = cudaHostUnregister(registered_host_ptr_);
++        if (cr != cudaSuccess) (void)cudaGetLastError();
++#endif
++        did_register_host_ = false;
++        registered_host_ptr_ = nullptr;
++    }
++}
++
++void BC_MoEResidencyManager::register_layer(int layer_idx, std::shared_ptr<BC_BlockSparseMLP> bc)
++{
++    TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "register_layer: layer_idx out of range");
++    TORCH_CHECK(bc != nullptr, "register_layer: bc cannot be null");
++    TORCH_CHECK((int)bc->up_ptrs_trellis.size(0) == num_experts_, "register_layer: expert count mismatch");
++
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++
++    LayerPtrTables tbl{};
++    tbl.gate_t = bc->gate_ptrs_trellis.data_ptr<int64_t>();
++    tbl.gate_s = bc->gate_ptrs_suh.data_ptr<int64_t>();
++    tbl.gate_v = bc->gate_ptrs_svh.data_ptr<int64_t>();
++    tbl.up_t   = bc->up_ptrs_trellis.data_ptr<int64_t>();
++    tbl.up_s   = bc->up_ptrs_suh.data_ptr<int64_t>();
++    tbl.up_v   = bc->up_ptrs_svh.data_ptr<int64_t>();
++    tbl.down_t = bc->down_ptrs_trellis.data_ptr<int64_t>();
++    tbl.down_s = bc->down_ptrs_suh.data_ptr<int64_t>();
++    tbl.down_v = bc->down_ptrs_svh.data_ptr<int64_t>();
++#if defined(USE_ROCM)
++    if (bc->rdna_moe && bc->rdna_gu_trellis.defined() && bc->rdna_gu_trellis.numel() == 2 * num_experts_)
++    {
++        tbl.rdna_t = bc->rdna_gu_trellis.data_ptr<int64_t>();
++        tbl.rdna_s = bc->rdna_gu_suh.data_ptr<int64_t>();
++        tbl.rdna_v = bc->rdna_gu_svh.data_ptr<int64_t>();
++    }
++#endif
++    if (bc->gu_trellis_ptr.defined() && bc->gu_trellis_ptr.numel() == 2 * num_experts_)
++    {
++        tbl.gu_t = bc->gu_trellis_ptr.data_ptr<int64_t>();
++        tbl.gu_s = bc->gu_suh_ptr.data_ptr<int64_t>();
++        tbl.gu_v = bc->gu_svh_ptr.data_ptr<int64_t>();
++    }
++    tbl.gated = bc->gated;
++
++    h_layer_ptrs_[layer_idx] = tbl;
++    layers_[layer_idx] = bc;
++
++    cuda_check(cudaMemcpy(d_layer_ptrs_ + layer_idx, &tbl, sizeof(LayerPtrTables), cudaMemcpyHostToDevice));
++    bc->set_residency_mgr(shared_from_this(), layer_idx);
++}
++
++void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor& sel, int bsz)
++{
++    TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "prepare_layer_gpu: layer_idx out of range");
++    TORCH_CHECK(sel.is_cuda() && sel.scalar_type() == at::kLong, "prepare_layer_gpu: sel must be CUDA int64 tensor");
++
++    at::Tensor sel_c = sel.is_contiguous() ? sel : sel.contiguous();
++    const int n_sel = (int)sel_c.numel();
++    if (n_sel == 0) return;
++
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const bool is_prefill = (bsz >= prefill_bsz_threshold_);
++    Offsets9 off{};
++    for (int i = 0; i < 9; ++i) off.v[i] = offsets9_[i];
++
++    moe_gpu_residency_resolve_kernel<<<1, 256, 0, stream>>>
++    (
++        layer_idx,
++        sel_c.data_ptr<int64_t>(),
++        n_sel,
++        is_prefill,
++        prefill_isolate_,
++        num_experts_,
++        pool_slots_,
++        packed_bytes_,
++        off,
++        pool_base_,
++        d_expert_slot_,
++        d_slot_layer_,
++        d_slot_expert_,
++        d_slot_epoch_,
++        d_slot_is_prefill_,
++        d_layer_reserved_,
++        d_layer_slot_count_,
++        d_clock_,
++        d_free_top_,
++        d_free_stack_,
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        d_stats_,
++        d_host_dev_ptrs_,
++        d_layer_ptrs_
++    );
++
++    const int fill_grid = is_prefill ? 128 : 64;
++    moe_gpu_zero_copy_fill_kernel<<<fill_grid, 256, 0, stream>>>
++    (
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        packed_bytes_
++    );
++    cuda_check(cudaPeekAtLastError());
++}
++
++int64_t BC_MoEResidencyManager::sync_and_get_expert_ptr(int layer_idx, int expert_idx, int proj, int kind)
++{
++    TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "sync_and_get_expert_ptr: layer_idx out of range");
++    TORCH_CHECK(expert_idx >= 0 && expert_idx < num_experts_, "sync_and_get_expert_ptr: expert_idx out of range");
++    TORCH_CHECK(proj >= 0 && proj < 3 && kind >= 0 && kind < 3, "sync_and_get_expert_ptr: invalid proj/kind");
++
++    const LayerPtrTables& tbl = h_layer_ptrs_[layer_idx];
++    const int64_t* dev_tbl =
++        (proj == 0) ? (kind == 0 ? tbl.gate_t : (kind == 1 ? tbl.gate_s : tbl.gate_v)) :
++        (proj == 1) ? (kind == 0 ? tbl.up_t   : (kind == 1 ? tbl.up_s   : tbl.up_v)) :
++                      (kind == 0 ? tbl.down_t : (kind == 1 ? tbl.down_s : tbl.down_v));
++    TORCH_CHECK(dev_tbl != nullptr, "sync_and_get_expert_ptr: table not registered for layer ", layer_idx);
++
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    int64_t ptr = 0;
++    cuda_check(cudaMemcpyAsync(&ptr, dev_tbl + expert_idx, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
++    cuda_check(cudaStreamSynchronize(stream));
++    return ptr;
++}
++
++py::dict BC_MoEResidencyManager::stats_dict()
++{
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    uint64_t h_stats[16] = {};
++    cuda_check(cudaMemcpyAsync(h_stats, d_stats_, 16 * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
++    cuda_check(cudaStreamSynchronize(stream));
++
++    py::dict d;
++    d["decode_dispatches"]          = h_stats[0];
++    d["decode_hits"]                = h_stats[1];
++    d["decode_pinned_hits"]         = h_stats[2];
++    d["decode_pool_hits"]           = h_stats[3];
++    d["decode_misses"]              = h_stats[4];
++    d["prefill_dispatches"]         = h_stats[5];
++    d["prefill_hits"]               = h_stats[6];
++    d["prefill_pinned_hits"]        = h_stats[7];
++    d["prefill_pool_hits"]          = h_stats[8];
++    d["prefill_misses"]             = h_stats[9];
++    d["evictions"]                  = h_stats[10];
++    d["reservation_borrows"]        = h_stats[11];
++    d["prefill_evictions_isolated"] = h_stats[12];
++    d["patch_calls"]                = h_stats[13];
++    d["patch_experts_total"]        = h_stats[14];
++    d["demand_miss_experts"]        = h_stats[15];
++    return d;
++}
++
++void BC_MoEResidencyManager::reset_stats()
++{
++    c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    cuda_check(cudaMemsetAsync(d_stats_, 0, 16 * sizeof(uint64_t), stream));
++    cuda_check(cudaPeekAtLastError());
++}
++
++void BC_MoEResidencyManager::detach()
++{
++    for (auto& wp : layers_)
++    {
++        if (auto sp = wp.lock())
++        {
++            sp->set_residency_mgr(nullptr, -1);
++        }
++    }
++    layers_.clear();
++}
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.h b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+new file mode 100644
+index 0000000..ced3874
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+@@ -0,0 +1,118 @@
++#pragma once
++
++#include <ATen/Tensor.h>
++#include <c10/util/Optional.h>
++#include <cstdint>
++#include <memory>
++#include <vector>
++#include <pybind11/pybind11.h>
++
++#include "blocksparse_mlp.h"
++
++namespace py = pybind11;
++
++struct LayerPtrTables
++{
++    int64_t* gate_t;
++    int64_t* gate_s;
++    int64_t* gate_v;
++    int64_t* up_t;
++    int64_t* up_s;
++    int64_t* up_v;
++    int64_t* down_t;
++    int64_t* down_s;
++    int64_t* down_v;
++    int64_t* rdna_t;
++    int64_t* rdna_s;
++    int64_t* rdna_v;
++    int64_t* gu_t;
++    int64_t* gu_s;
++    int64_t* gu_v;
++    bool gated;
++};
++
++struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEResidencyManager>
++{
++    int num_layers_;
++    int num_experts_;
++    int pool_slots_;
++    int64_t packed_bytes_;
++    int64_t offsets9_[9];
++    int prefill_bsz_threshold_;
++    bool prefill_isolate_;
++
++    at::Tensor pool_tensor_;
++    at::Tensor host_slab_;
++    void* registered_host_ptr_ = nullptr;
++    bool did_register_host_ = false;
++    uint64_t host_dev_base_ = 0;
++
++    // GPU-resident state tensors (< 100 KiB total)
++    at::Tensor t_expert_slot_;      // [L * E] int16
++    at::Tensor t_slot_layer_;       // [pool_slots] int16
++    at::Tensor t_slot_expert_;      // [pool_slots] int16
++    at::Tensor t_slot_epoch_;       // [pool_slots] int32 (uint32_t*)
++    at::Tensor t_slot_is_prefill_;  // [pool_slots] uint8
++    at::Tensor t_layer_reserved_;   // [L] int16 (uint16_t*)
++    at::Tensor t_layer_slot_count_; // [L] int16 (uint16_t*)
++    at::Tensor t_clock_;            // [1] int32 (uint32_t*)
++    at::Tensor t_free_top_;         // [1] int32
++    at::Tensor t_free_stack_;       // [pool_slots] int16
++    at::Tensor t_fill_src_;         // [max(256, E)] int64 (uint64_t*)
++    at::Tensor t_fill_dst_;         // [max(256, E)] int64 (uint64_t*)
++    at::Tensor t_fill_count_;       // [1] int32
++    at::Tensor t_stats_;            // [16] int64 (uint64_t*)
++    at::Tensor t_host_dev_ptrs_;    // [L * E] int64 (uint64_t*)
++    at::Tensor t_layer_ptrs_;       // [L * sizeof(LayerPtrTables)] uint8
++
++    // Cached raw device pointers
++    int16_t* d_expert_slot_ = nullptr;
++    int16_t* d_slot_layer_ = nullptr;
++    int16_t* d_slot_expert_ = nullptr;
++    uint32_t* d_slot_epoch_ = nullptr;
++    uint8_t* d_slot_is_prefill_ = nullptr;
++    uint16_t* d_layer_reserved_ = nullptr;
++    uint16_t* d_layer_slot_count_ = nullptr;
++    uint32_t* d_clock_ = nullptr;
++    int32_t* d_free_top_ = nullptr;
++    int16_t* d_free_stack_ = nullptr;
++    uint64_t* d_fill_src_ = nullptr;
++    uint64_t* d_fill_dst_ = nullptr;
++    int32_t* d_fill_count_ = nullptr;
++    uint64_t* d_stats_ = nullptr;
++    uint64_t* d_host_dev_ptrs_ = nullptr;
++    LayerPtrTables* d_layer_ptrs_ = nullptr;
++    uint64_t pool_base_ = 0;
++
++    std::vector<LayerPtrTables> h_layer_ptrs_;
++    std::vector<std::weak_ptr<BC_BlockSparseMLP>> layers_;
++
++    BC_MoEResidencyManager(
++        int num_layers,
++        int num_experts,
++        int pool_slots,
++        int64_t packed_bytes,
++        std::vector<int64_t> offsets9,
++        at::Tensor pool_tensor,
++        at::Tensor expert_slot_init,
++        at::Tensor layer_reserved,
++        at::Tensor host_slab,
++        c10::optional<at::Tensor> expert_host_idx = c10::nullopt,
++        int prefill_bsz_threshold = 17,
++        bool prefill_isolate = true
++    );
++
++    ~BC_MoEResidencyManager();
++
++    BC_MoEResidencyManager(const BC_MoEResidencyManager&) = delete;
++    BC_MoEResidencyManager& operator=(const BC_MoEResidencyManager&) = delete;
++
++    void register_layer(int layer_idx, std::shared_ptr<BC_BlockSparseMLP> bc);
++    void prepare_layer_gpu(int layer_idx, const at::Tensor& sel, int bsz);
++    int64_t sync_and_get_expert_ptr(int layer_idx, int expert_idx, int proj, int kind);
++    py::dict stats_dict();
++    void reset_stats();
++    void detach();
++
++    static bool is_cpp_enabled();
++};
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h b/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h
+new file mode 100644
+index 0000000..9ec3428
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h
+@@ -0,0 +1,48 @@
++py::class_<BC_MoEResidencyManager, std::shared_ptr<BC_MoEResidencyManager>>(m, "BC_MoEResidencyManager")
++.def
++(
++    py::init<
++        int,
++        int,
++        int,
++        int64_t,
++        std::vector<int64_t>,
++        at::Tensor,
++        at::Tensor,
++        at::Tensor,
++        at::Tensor,
++        c10::optional<at::Tensor>,
++        int,
++        bool
++    >(),
++    py::arg("num_layers"),
++    py::arg("num_experts"),
++    py::arg("pool_slots"),
++    py::arg("packed_bytes"),
++    py::arg("offsets9"),
++    py::arg("pool_tensor"),
++    py::arg("expert_slot_init"),
++    py::arg("layer_reserved"),
++    py::arg("host_slab"),
++    py::arg("expert_host_idx") = py::none(),
++    py::arg("prefill_bsz_threshold") = 17,
++    py::arg("prefill_isolate") = true
++)
++.def("register_layer", &BC_MoEResidencyManager::register_layer,
++    py::arg("layer_idx"),
++    py::arg("bc")
++)
++.def("prepare_layer_gpu", &BC_MoEResidencyManager::prepare_layer_gpu,
++    py::arg("layer_idx"),
++    py::arg("selected_experts"),
++    py::arg("bsz")
++)
++.def("stats_dict", &BC_MoEResidencyManager::stats_dict)
++.def("reset_stats", &BC_MoEResidencyManager::reset_stats)
++.def("detach", &BC_MoEResidencyManager::detach)
++.def_static("is_cpp_enabled", &BC_MoEResidencyManager::is_cpp_enabled);
++
++py_bc_blocksparse_mlp.def("set_residency_mgr", &BC_BlockSparseMLP::set_residency_mgr,
++    py::arg("mgr") = py::none(),
++    py::arg("layer_idx") = -1
++);
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index fee1ab9..2ccc279 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -1180,7 +1180,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             if self.bc_routable is None:
+                 self.bc_routable = self._bc_route_arm()
+             if (
+-                self.bc_routable and self._residency_mgr is None and
++                self.bc_routable and
++                (self._residency_mgr is None or getattr(self._residency_mgr, "_cpp_mgr", None) is not None) and
+                 not self.cpu_offload and self.cpu_split_first is None and
+                 not (params.get("activate_all_experts") or params.get("autosplit_measure") or
+                      params.get("tp_warmup") or "capture_sens" in params)

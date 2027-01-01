@@ -1,0 +1,49 @@
+diff --git a/exllamav3/exllamav3_ext/hc_mix.cu b/exllamav3/exllamav3_ext/hc_mix.cu
+index 19d6a2f..d7eb147 100644
+--- a/exllamav3/exllamav3_ext/hc_mix.cu
++++ b/exllamav3/exllamav3_ext/hc_mix.cu
+@@ -2152,9 +2152,11 @@ void gr_mix
+ 
+     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
+ #if defined(USE_ROCM)
+-    // RDNA: rows dots (rocm/gr_dots_rdna.cuh) and the generic finalize below
+-    const bool fast = false;
+-    (void) smem_dec;
++    // EXL3_ROCM_GR_FOLD: 1 (default) enables the fused decode + hc_apply fold path on RDNA;
++    // 0 restores the separate hc_apply + gr_dots_rows_try path.
++    const char* gr_fold_env = std::getenv("EXL3_ROCM_GR_FOLD");
++    const bool rocm_gr_fold = !(gr_fold_env && gr_fold_env[0] == '0');
++    const bool fast = rocm_gr_fold && R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+ #else
+     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
+ #endif
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 2f825a9..57a8431 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -21,6 +21,7 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
+ # (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
+ # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
+ _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
++_rocm_gr_fold = os.environ.get("EXL3_ROCM_GR_FOLD", "1") != "0"
+ 
+ # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
+ _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
+@@ -734,7 +735,7 @@ class GatedResidual(Module):
+             y_prev = post_prev = None
+             if pend is not None:
+                 can_fold = (
+-                    not ROCM and _gr_mix_fast_enable
++                    (not ROCM or _rocm_gr_fold) and _gr_mix_fast_enable
+                     and R <= self.DECODE_FOLD_MAX_R
+                     and self.rank > 0 and self.rank % 2 == 0
+                     and xw is None and pend[3] is None
+@@ -871,7 +872,7 @@ class GatedResidual(Module):
+             and nxt._use_fast_mix(params)
+         )
+         can_defer_decode = (
+-            not ROCM and _gr_mix_fast_enable
++            (not ROCM or _rocm_gr_fold) and _gr_mix_fast_enable
+             and R <= self.DECODE_FOLD_MAX_R
+             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
+             and nxt.rank > 0 and nxt.rank % 2 == 0

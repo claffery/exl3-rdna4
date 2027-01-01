@@ -1,0 +1,167 @@
+diff --git a/exllamav3/generator/job.py b/exllamav3/generator/job.py
+index 22caab7..ccc2a8a 100644
+--- a/exllamav3/generator/job.py
++++ b/exllamav3/generator/job.py
+@@ -269,12 +269,19 @@ class Job:
+ 
+         # Metrics
+         self.time_enqueue = None
++        self.time_alloc_start = None
+         self.time_first_prefill = None
+         self.time_first_token = None
+         self.time_last_token = None
+         self.time_enqueued = rq_state.get("time_enqueued", 0.0)
+         self.time_prefill = rq_state.get("time_prefill", 0.0)
+         self.time_generate = rq_state.get("time_generate", 0.0)
++        self.time_prefix_lookup = rq_state.get("time_prefix_lookup", 0.0)
++        self.time_kv_ram_restore = rq_state.get("time_kv_ram_restore", 0.0)
++        self.time_kv_ssd_restore = rq_state.get("time_kv_ssd_restore", 0.0)
++        self.time_gdn_unstash = rq_state.get("time_gdn_unstash", 0.0)
++        self.ram_pages_restored = rq_state.get("ram_pages_restored", 0)
++        self.ssd_pages_restored = rq_state.get("ssd_pages_restored", 0)
+         self.accepted_draft_tokens = rq_state.get("accepted_draft_tokens", 0)
+         self.rejected_draft_tokens = rq_state.get("rejected_draft_tokens", 0)
+         self.rq_prompt_tokens = rq_state.get("prompt_tokens")
+@@ -948,6 +955,17 @@ class Job:
+                     self.cached_pages // len(self.sequences),
+                     (self.cached_pages * PAGE_SIZE + self.cached_tokens) // len(self.sequences),
+                 )
++                time_queue_wait = (
++                    max(0.0, self.time_alloc_start - self.time_enqueue)
++                    if (self.time_alloc_start is not None and self.time_enqueue is not None)
++                    else self.time_enqueued
++                )
++                time_cache_restore = (
++                    self.time_prefix_lookup
++                    + self.time_kv_ram_restore
++                    + self.time_kv_ssd_restore
++                    + self.time_gdn_unstash
++                )
+                 r.update({
+                     "full_completion": self.full_completion,
+                     "new_tokens": self.rq_new_tokens + self.new_tokens,
+@@ -955,6 +973,14 @@ class Job:
+                     "time_enqueued": self.time_enqueued,
+                     "time_prefill": self.time_prefill,
+                     "time_generate": self.time_generate,
++                    "time_queue_wait": time_queue_wait,
++                    "time_prefix_lookup": self.time_prefix_lookup,
++                    "time_kv_ram_restore": self.time_kv_ram_restore,
++                    "time_kv_ssd_restore": self.time_kv_ssd_restore,
++                    "time_gdn_unstash": self.time_gdn_unstash,
++                    "time_cache_restore": time_cache_restore,
++                    "ram_pages_restored": self.ram_pages_restored,
++                    "ssd_pages_restored": self.ssd_pages_restored,
+                     "cached_pages": cached[0],
+                     "cached_tokens": cached[1],
+                 })
+@@ -1784,11 +1810,24 @@ class Job:
+         # Pages matching any of the job's own prompt hashes must not be taken to serve this same allocation's
+         # cache misses (e.g. when resuming a partially evicted sequence, the misses at the front must not
+         # cannibalize the surviving pages further along the chain)
++        if self.time_alloc_start is None:
++            self.time_alloc_start = time.time()
++
+         protected_hashes = set(self.all_unique_hashes)
+ 
+         for seq in self.sequences:
++            t_alloc0 = time.perf_counter()
+             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
+                 seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes)
++            alloc_elapsed_s = time.perf_counter() - t_alloc0
++            timings = getattr(self.pagetable, "last_alloc_timings", None) or {}
++            ram_restore_s = float(timings.get("kv_ram_restore_s", 0.0) or 0.0)
++            ssd_restore_s = float(timings.get("kv_ssd_restore_s", 0.0) or 0.0)
++            self.time_kv_ram_restore += ram_restore_s
++            self.time_kv_ssd_restore += ssd_restore_s
++            self.time_prefix_lookup += max(0.0, alloc_elapsed_s - ram_restore_s - ssd_restore_s)
++            self.ram_pages_restored += int(timings.get("ram_pages_restored", 0) or 0)
++            self.ssd_pages_restored += int(timings.get("ssd_pages_restored", 0) or 0)
+ 
+             # Free the previous state before acquiring a new one. A bare assignment drops
+             # the handle without returning the slot index to the cache free list, so every
+@@ -1801,10 +1840,12 @@ class Job:
+                 if stashed_recurrent_state is None:
+                     self.recurrent_state = self.generator.new_recurrent_state()
+                 else:
++                    t_gdn0 = time.perf_counter()
+                     self.recurrent_state = self.generator.recurrent_state_from_stashed(
+                         stashed_recurrent_state,
+                         position = cached_pages * PAGE_SIZE,
+                     )
++                    self.time_gdn_unstash += time.perf_counter() - t_gdn0
+                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
+ 
+             # Metrics
+diff --git a/exllamav3/generator/pagetable.py b/exllamav3/generator/pagetable.py
+index 1801049..e98012f 100644
+--- a/exllamav3/generator/pagetable.py
++++ b/exllamav3/generator/pagetable.py
+@@ -369,6 +369,12 @@ class PageTable:
+             "alloc_disk_pages": 0,        # of those, read from the disk tier (by the prefetch or the allocation)
+             "alloc_kv_only_pages": 0,     # cached KV pages not resumable because no recurrent stash covers them
+         }
++        self.last_alloc_timings = {
++            "kv_ram_restore_s": 0.0,
++            "kv_ssd_restore_s": 0.0,
++            "ram_pages_restored": 0,
++            "ssd_pages_restored": 0,
++        }
+ 
+ 
+     def reset_page_table(self):
+@@ -573,6 +579,10 @@ class PageTable:
+         """
+         allocated_pages = []
+         available_pages = None
++        kv_ram_restore_s = 0.0
++        kv_ssd_restore_s = 0.0
++        ram_pages_restored = 0
++        ssd_pages_restored = 0
+ 
+         def next_evictable():
+             # Deferred so allocations served entirely by hash matches never build the eviction order. Pages
+@@ -615,11 +625,18 @@ class PageTable:
+                     if tier is not None and (restore_limit is None or lp < restore_limit):
+                         entry = None
+                         if h in tier:
++                            t_ram0 = time.perf_counter()
+                             entry = tier.fetch(h, op.page_index, self.access_serial)
++                            kv_ram_restore_s += time.perf_counter() - t_ram0
+                         elif tier.disk_tier is not None and tier.disk_tier.has_page(h):
+                             # On disk only: promote into a slot (waiting for the read) and restore from there
+-                            if tier.promote(h, self.access_serial, protected_hashes) is not None:
++                            t_ssd0 = time.perf_counter()
++                            promoted = tier.promote(h, self.access_serial, protected_hashes)
++                            kv_ssd_restore_s += time.perf_counter() - t_ssd0
++                            if promoted is not None:
++                                t_ram0 = time.perf_counter()
+                                 entry = tier.fetch(h, op.page_index, self.access_serial)
++                                kv_ram_restore_s += time.perf_counter() - t_ram0
+                         if entry is not None:
+                             op.sequence.copy_(entry["tokens"])
+                             op.prev_hash = page_hashes[lp - 1] if lp > 0 else None
+@@ -629,6 +646,9 @@ class PageTable:
+                             # the prefetch or this allocation brought it in; from then on it is a tier entry
+                             if entry.pop("from_disk", False):
+                                 self.metrics["alloc_disk_pages"] += 1
++                                ssd_pages_restored += 1
++                            else:
++                                ram_pages_restored += 1
+                     allocated_pages.append(op)
+ 
+         # Allocate unique pages
+@@ -677,6 +697,13 @@ class PageTable:
+             if page_b.page_index != page_a.page_index + 1:
+                 non_sequential_pages += 1
+ 
++        self.last_alloc_timings = {
++            "kv_ram_restore_s": kv_ram_restore_s,
++            "kv_ssd_restore_s": kv_ssd_restore_s,
++            "ram_pages_restored": ram_pages_restored,
++            "ssd_pages_restored": ssd_pages_restored,
++        }
++
+         return allocated_pages, kv_position, cached_pages, non_sequential_pages
+ 
+ 

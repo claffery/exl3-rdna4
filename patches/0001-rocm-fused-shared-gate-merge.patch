@@ -1,0 +1,242 @@
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index bedcd41..e5dd3ec 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -194,25 +194,49 @@ bool BC_BlockSparseMLP::run_bszN_rdna
+     );
+ 
+     const int H = (int) out_bszn.size(-1);
+-    at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
+-    at::Tensor dst = out_bszn.slice(0, 0, bsz);
++    const bool use_fused_merge = exl3_rocm_fused_shgate_enabled()
++        && out_bszn.scalar_type() == at::kFloat && out_bszn.is_contiguous()
++        && (!shared_gate || (shared_gate->weight.scalar_type() == at::kHalf
++                             && shared_gate->weight.is_contiguous()
++                             && shared_gate->weight.numel() == Hi));
++
+     if (shared_experts && out_d_sh)
+     {
+         at::Tensor x_dense = y.unsqueeze(0);
+         at::Tensor out_d_sh_n = out_d_sh.value().slice(1, 0, bsz);
+         shared_experts->run_bszN(x_dense, out_d_sh_n);
+-        at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
+-        dst.copy_(routed);
+-        if (shared_gate)
++        if (use_fused_merge && out_d_sh_n.scalar_type() == at::kFloat && out_d_sh_n.is_contiguous())
+         {
+-            at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
+-            dst.addcmul_(g, sh);
++            const int64_t sh_stride = out_d_sh_n.numel() / bsz;
++            c10::optional<at::Tensor> w_opt;
++            if (shared_gate) w_opt = shared_gate->weight;
++            exl3_rocm_shared_gate_merge(y, w_opt, out_d2, Ho, out_d_sh_n, sh_stride, out_bszn, H);
+         }
+         else
+-            dst.add_(sh);
++        {
++            at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
++            at::Tensor dst = out_bszn.slice(0, 0, bsz);
++            at::Tensor sh = out_d_sh_n.view({bsz, -1}).slice(1, 0, H);
++            dst.copy_(routed);
++            if (shared_gate)
++            {
++                at::Tensor g = at::sigmoid(at::matmul(y.to(at::kFloat), shared_gate->weight.reshape({-1, 1}).to(at::kFloat)));
++                dst.addcmul_(g, sh);
++            }
++            else
++                dst.add_(sh);
++        }
++    }
++    else if (use_fused_merge)
++    {
++        exl3_rocm_shared_gate_merge(y, c10::nullopt, out_d2, Ho, c10::nullopt, 0, out_bszn, H);
+     }
+     else
++    {
++        at::Tensor routed = out_d2.view({-1, Ho}).slice(0, 0, bsz).slice(1, 0, H);
++        at::Tensor dst = out_bszn.slice(0, 0, bsz);
+         dst.copy_(routed);
++    }
+     return true;
+ }
+ #endif
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 370c1a9..8fb1195 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -1268,3 +1268,153 @@ void exl3_rocm_moe_decode
+         S, top_k, (int) K_d, (int) cb_d, true, device, stream);
+     cuda_check(cudaPeekAtLastError());
+ }
++
++bool exl3_rocm_fused_shgate_enabled()
++{
++    const char* e = std::getenv("EXL3_ROCM_FUSED_SHGATE");
++    return !(e && e[0] == '0');
++}
++
++static __global__
++__launch_bounds__(256)
++void exl3_moe_shared_gate_merge_kernel
++(
++    const half* __restrict__ y,         // (bsz, Hi) contiguous
++    const half* __restrict__ w_gate,    // (Hi) contiguous, or nullptr (g = 1.0)
++    const float* __restrict__ routed,   // (bsz, routed_stride)
++    const float* __restrict__ sh,       // (bsz, sh_stride), or nullptr (copy only)
++    float* __restrict__ dst,            // (bsz, H) contiguous
++    const int Hi,
++    const int H,
++    const int routed_stride,
++    const int sh_stride
++)
++{
++    const int b = blockIdx.x;
++    const int tid = threadIdx.x;
++    float g = 1.0f;
++
++    if (w_gate && sh)
++    {
++        __shared__ float s_warp[8];
++        float sum = 0.0f;
++        const half* yb = y + (int64_t) b * Hi;
++        if ((Hi & 3) == 0)
++        {
++            const int Hi4 = Hi >> 2;
++            const half4* y4 = (const half4*) yb;
++            const half4* w4 = (const half4*) w_gate;
++            for (int i = tid; i < Hi4; i += 256)
++            {
++                half4 yv = y4[i];
++                half4 wv = w4[i];
++                float2 y0 = __half22float2(yv.x);
++                float2 w0 = __half22float2(wv.x);
++                float2 y1 = __half22float2(yv.y);
++                float2 w1 = __half22float2(wv.y);
++                sum = fmaf(y0.x, w0.x, sum);
++                sum = fmaf(y0.y, w0.y, sum);
++                sum = fmaf(y1.x, w1.x, sum);
++                sum = fmaf(y1.y, w1.y, sum);
++            }
++        }
++        else
++        {
++            for (int i = tid; i < Hi; i += 256)
++                sum = fmaf(__half2float(yb[i]), __half2float(w_gate[i]), sum);
++        }
++
++        sum += __shfl_xor(sum, 16, 32);
++        sum += __shfl_xor(sum, 8, 32);
++        sum += __shfl_xor(sum, 4, 32);
++        sum += __shfl_xor(sum, 2, 32);
++        sum += __shfl_xor(sum, 1, 32);
++        if ((tid & 31) == 0) s_warp[tid >> 5] = sum;
++        __syncthreads();
++        if (tid == 0)
++        {
++            float total = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]
++                        + s_warp[4] + s_warp[5] + s_warp[6] + s_warp[7];
++            s_warp[0] = 1.0f / (1.0f + expf(-total));
++        }
++        __syncthreads();
++        g = s_warp[0];
++    }
++
++    const float* r_row = routed + (int64_t) b * routed_stride;
++    float* d_row = dst + (int64_t) b * H;
++    if (sh)
++    {
++        const float* s_row = sh + (int64_t) b * sh_stride;
++        if (((H | routed_stride | sh_stride) & 3) == 0)
++        {
++            const int H4 = H >> 2;
++            const float4* r4 = (const float4*) r_row;
++            const float4* s4 = (const float4*) s_row;
++            float4* d4 = (float4*) d_row;
++            for (int i = tid; i < H4; i += 256)
++            {
++                float4 rv = r4[i];
++                float4 sv = s4[i];
++                float4 dv;
++                dv.x = fmaf(g, sv.x, rv.x);
++                dv.y = fmaf(g, sv.y, rv.y);
++                dv.z = fmaf(g, sv.z, rv.z);
++                dv.w = fmaf(g, sv.w, rv.w);
++                d4[i] = dv;
++            }
++        }
++        else
++        {
++            for (int i = tid; i < H; i += 256)
++                d_row[i] = fmaf(g, s_row[i], r_row[i]);
++        }
++    }
++    else
++    {
++        if (((H | routed_stride) & 3) == 0)
++        {
++            const int H4 = H >> 2;
++            const float4* r4 = (const float4*) r_row;
++            float4* d4 = (float4*) d_row;
++            for (int i = tid; i < H4; i += 256)
++                d4[i] = r4[i];
++        }
++        else
++        {
++            for (int i = tid; i < H; i += 256)
++                d_row[i] = r_row[i];
++        }
++    }
++}
++
++void exl3_rocm_shared_gate_merge
++(
++    const at::Tensor& y,
++    const c10::optional<at::Tensor>& w_gate,
++    const at::Tensor& routed,
++    int64_t routed_stride,
++    const c10::optional<at::Tensor>& sh,
++    int64_t sh_stride,
++    at::Tensor& dst,
++    int64_t H
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(y.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    const int bsz = (int) y.size(0);
++    const int Hi = (int) y.size(-1);
++    const half* w_ptr = (w_gate && w_gate->defined()) ? (const half*) w_gate->data_ptr() : nullptr;
++    const float* s_ptr = (sh && sh->defined()) ? (const float*) sh->data_ptr() : nullptr;
++    hipLaunchKernelGGL(
++        exl3_moe_shared_gate_merge_kernel,
++        dim3(bsz), dim3(256), 0, stream,
++        (const half*) y.data_ptr(),
++        w_ptr,
++        (const float*) routed.data_ptr(),
++        s_ptr,
++        (float*) dst.data_ptr(),
++        Hi, (int) H, (int) routed_stride, (int) sh_stride
++    );
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+index f4b3b61..69d6a55 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cuh
+@@ -108,3 +108,17 @@ void exl3_rocm_moe_decode
+     int64_t cb_d,
+     double act_limit
+ );
++
++// Fused shared_gate sigmoid dot + routed/shared merge into out_bszn (replaces 6 eager ATen ops per layer)
++bool exl3_rocm_fused_shgate_enabled();
++void exl3_rocm_shared_gate_merge
++(
++    const at::Tensor& y,
++    const c10::optional<at::Tensor>& w_gate,
++    const at::Tensor& routed,
++    int64_t routed_stride,
++    const c10::optional<at::Tensor>& sh,
++    int64_t sh_stride,
++    at::Tensor& dst,
++    int64_t H
++);

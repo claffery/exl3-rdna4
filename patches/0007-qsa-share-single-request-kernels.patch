@@ -1,0 +1,65 @@
+diff --git a/exllamav3/modules/attention_fn/bc_attn.py b/exllamav3/modules/attention_fn/bc_attn.py
+index 1bde55e..5379440 100644
+--- a/exllamav3/modules/attention_fn/bc_attn.py
++++ b/exllamav3/modules/attention_fn/bc_attn.py
+@@ -593,6 +593,7 @@ class BCAttn:
+         idx = self.qsa_idx
+         Hi, Di, cr = idx.n_heads, idx.head_dim, idx.compress_ratio
+         R = bsz * q_len
++        share_single = bsz == 1 and regime == 1 and os.getenv("EXL3_QSA_SHARED_SINGLE_SEQ", "0") == "1"
+         rope = self.module.rope
+         # The rotary width (sin/cos table width): the C++ side narrows the query rope view to
+         # it and the pool kernel rotates its leading segment
+@@ -635,7 +636,7 @@ class BCAttn:
+                 "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS", "raw_stride")},
+             dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
+                  attn_factor = float(rope.attn_factor),
+-                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1,
++                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = 1 if share_single else q_len // cr + 1,
+                  raw_stride = raw_stride), 2, 1,
+             pointer_range_32 = pr32)
+ 
+@@ -671,7 +672,7 @@ class BCAttn:
+                     "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
+                 dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
++                     BLOCK_N = 128, SEQ = 1 if share_single else q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                      DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
+             fewq_gy = s_max // 128
+ 
+@@ -680,7 +681,7 @@ class BCAttn:
+                 | {n: "constexpr" for n in (
+                     "P", "SEL", "K_pad", "KP_pool", "TAIL", "SEQ", "MULTIROW", "BLOCK")},
+                 dict(P = cr, SEL = idx.block_topk, K_pad = k_pad, KP_pool = kp_pool,
+-                     TAIL = 1, SEQ = q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
++                     TAIL = 1, SEQ = 0 if share_single else q_len, MULTIROW = mr, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
+ 
+             # Quantized K/V: the gather reads the packed pages through the shared QC
+             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
+@@ -696,7 +697,9 @@ class BCAttn:
+                 dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+                      page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
+                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
+-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False, SEQ = q_len),
++                     # The BC single-request launcher passes a zero block-table row stride.
++                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False,
++                     SEQ = 1 if share_single else q_len),
+                 _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
+ 
+             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
+diff --git a/exllamav3/modules/attention_fn/dsa_triton.py b/exllamav3/modules/attention_fn/dsa_triton.py
+index f71be90..4b0a59d 100644
+--- a/exllamav3/modules/attention_fn/dsa_triton.py
++++ b/exllamav3/modules/attention_fn/dsa_triton.py
+@@ -972,7 +972,9 @@ def _dsa_pool_expand_kernel(
+         loc = r % SEQ
+         q_pos = tl.load(q_pos0 + job) + loc
+     else:
+-        q_pos = q_pos0 + r % SEQ
++        # SEQ=0 is the single-request BC slot: the launch grid has one program
++        # per query row, so r already is the offset within this request.
++        q_pos = q_pos0 + (r if SEQ == 0 else r % SEQ)
+     vis = q_pos + 1
+ 
+     # Expanded region [0, SEL * P)

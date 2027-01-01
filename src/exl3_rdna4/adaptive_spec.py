@@ -7,6 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
 
@@ -37,15 +39,11 @@ class EngineProfile:
     moe_offload_pool_slots: int | None = None
     moe_offload_per_layer_reserved: int = 0
     spec_disable_at_batch: int = 0
+    max_agent_slots: int = 12
 
-    def env_overrides(self) -> dict[str, str]:
+    def env_overrides(self, backend: str = "auto") -> dict[str, str]:
         """Return recommended ExLlamaV3 RDNA 4 environment variables for this profile."""
         env = {
-            "EXL3_ROCM_FUSED_SHGATE": "1",
-            "EXL3_ROCM_GR_FOLD": "1",
-            "EXL3_ROCM_FUSED_SHMLP": "1",
-            "EXL3_ROCM_DECODE_MAX_BSZ": "16" if self.draft_max_rows > 8 or self.max_batch >= 4 else "8",
-            "EXL3_ROCM_MOE_CONC_PROBE": "1",
             "EXL3_ROCM_GDN_FUSE_OP3": "1",
             "EXL3_QSA_COMPACT_RAW_K": "1" if self.qsa_compact_raw_k else "0",
             "EXL3_QSA_SHARED_SINGLE_SEQ": "1" if self.qsa_shared_single_seq else "0",
@@ -56,6 +54,15 @@ class EngineProfile:
             "EXL3_MOE_SPLIT_OVERLAP": "1",
             "EXL3_GDN_ASYNC_FENCE": "1" if self.gdn_single_fence else "0",
         }
+        rocm_only_keys = {
+            "EXL3_ROCM_FUSED_SHGATE": "1",
+            "EXL3_ROCM_GR_FOLD": "1",
+            "EXL3_ROCM_FUSED_SHMLP": "1",
+            "EXL3_ROCM_DECODE_MAX_BSZ": "16" if self.draft_max_rows > 8 or self.max_batch >= 4 else "8",
+            "EXL3_ROCM_MOE_CONC_PROBE": "1",
+        }
+        if backend != "cuda":
+            env.update(rocm_only_keys)
         return env
 
 
@@ -76,6 +83,7 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=1536,
         checkpoint_interval=16384,
         moe_fused_rows=512,
+        max_agent_slots=12,
     ),
     "swarm6": EngineProfile(
         name="swarm6",
@@ -89,7 +97,7 @@ PROFILES: dict[str, EngineProfile] = {
         chunk_size=1024,
         shared_chunk_size=1024,
         prefill_cooldown=6,
-        cpu_cache_mib=2048,
+        cpu_cache_mib=3072,
         state_cache_mib=2048,
         checkpoint_interval=32768,
         moe_fused_rows=512,
@@ -98,6 +106,7 @@ PROFILES: dict[str, EngineProfile] = {
         moe_offload_pool_slots=1536,
         moe_offload_per_layer_reserved=34,
         spec_disable_at_batch=0,
+        max_agent_slots=12,
     ),
     "long": EngineProfile(
         name="long",
@@ -115,6 +124,7 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=1536,
         checkpoint_interval=32768,
         moe_fused_rows=512,
+        max_agent_slots=4,
     ),
     "max-context": EngineProfile(
         name="max-context",
@@ -132,6 +142,33 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=2048,
         checkpoint_interval=32768,
         moe_fused_rows=512,
+        max_agent_slots=2,
+    ),
+    "rtx4070ti-12g": EngineProfile(
+        name="rtx4070ti-12g",
+        description="NVIDIA RTX 4070 Ti 12 GiB (sm_89) profile with zero-sync MoE expert offloading (32K Q4 KV)",
+        ctx=32768,
+        kv_bits=4,
+        mtp_depth=4,
+        max_batch=2,
+        draft_max_rows=8,
+        sparse_head=8192,
+        chunk_size=1024,
+        shared_chunk_size=256,
+        prefill_cooldown=1,
+        cpu_cache_mib=4096,
+        state_cache_mib=1024,
+        checkpoint_interval=16384,
+        moe_fused_rows=512,
+        qsa_compact_raw_k=True,
+        qsa_shared_single_seq=True,
+        gdn_single_fence=True,
+        moe_offload_policy="hybrid_pin_lru",
+        moe_offload_budget_gib=5.5,
+        moe_offload_pool_slots=1024,
+        moe_offload_per_layer_reserved=20,
+        spec_disable_at_batch=0,
+        max_agent_slots=6,
     ),
 }
 
@@ -210,3 +247,64 @@ def read_amd_gpu_memory_mib(sysfs_device: Path | str | None = None) -> dict[str,
         except OSError:
             continue
     return out
+
+
+def read_nvidia_smi_memory_mib(device_index: int = 0) -> dict[str, float]:
+    """Read NVIDIA VRAM telemetry via nvidia-smi without initializing a CUDA context."""
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 2,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={device_index}",
+                "--query-gpu=memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            **kwargs,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) != 3:
+            return {}
+        total_mib, used_mib, free_mib = (float(p) for p in parts)
+        return {
+            "vram_total_mib": round(total_mib, 1),
+            "vram_used_mib": round(used_mib, 1),
+            "vram_free_mib": round(free_mib, 1),
+        }
+    except Exception:
+        return {}
+
+
+def read_gpu_memory_mib(device_index: int = 0, sysfs_device: Path | str | None = None) -> dict[str, float]:
+    """Read GPU VRAM statistics, trying AMD sysfs, nvidia-smi (when torch unloaded), then CUDA fallback."""
+    if os.name != "nt":
+        amd_stats = read_amd_gpu_memory_mib(sysfs_device)
+        if amd_stats:
+            return amd_stats
+    if "torch" not in sys.modules:
+        smi_stats = read_nvidia_smi_memory_mib(device_index)
+        if smi_stats:
+            return smi_stats
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+            mib = 1024 ** 2
+            used_bytes = total_bytes - free_bytes
+            return {
+                "vram_total_mib": round(total_bytes / mib, 1),
+                "vram_used_mib": round(used_bytes / mib, 1),
+                "vram_free_mib": round(free_bytes / mib, 1),
+            }
+    except Exception:
+        pass
+    return {}

@@ -24,7 +24,26 @@ from typing import Any
 import urllib.parse
 import uuid
 
+from .adaptive_capacity import (
+    AdaptiveCapacityManager,
+    AdmissionDecision,
+    CacheGeometry,
+    HardwareSnapshot,
+    auto_size_host_caches,
+    discover_cache_geometry,
+    discover_hardware,
+)
 from .adaptive_spec import AdaptiveSpeculativeController
+from .agent_slots import (
+    AgentSlotTracker,
+    AgentSlotsFullError,
+    DEFAULT_AGENT_IDLE_TTL_S,
+    DEFAULT_AGENT_SLOTS,
+    chat_prefix_hashes,
+    extract_explicit_agent_id,
+    extract_release_flag,
+    text_prefix_hashes,
+)
 from .tool_parser import (
     QwenStreamParser,
     build_qwen_segments,
@@ -83,16 +102,18 @@ _SERVICE_STATUS = {
 
 def validate_model(path: Path) -> None:
     files = {p.name: p for p in path.iterdir()}
-    if files.keys() != _DATA_FILES or any(p.is_symlink() or not p.is_file() for p in files.values()):
-        raise ValueError("expected the seven regular data files of the staged Qwen4 EXL3 checkpoint")
+    required = {"config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"}
+    if not required.issubset(files.keys()) or any(files[name].is_symlink() or not files[name].is_file() for name in required):
+        raise ValueError("expected config.json, tokenizer files, and model.safetensors.index.json in model directory")
     config = json.loads(files["config.json"].read_text())
-    shards = json.loads(files["model.safetensors.index.json"].read_text())["weight_map"]
+    shards = set(json.loads(files["model.safetensors.index.json"].read_text())["weight_map"].values())
     if (
-        config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]
+        not shards
+        or not shards.issubset(files.keys())
+        or any(files[name].is_symlink() or not files[name].is_file() for name in shards)
         or config.get("quantization_config", {}).get("quant_method") != "exl3"
-        or set(shards.values()) != {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
     ):
-        raise ValueError("unexpected model architecture, quantization or shards")
+        raise ValueError("unexpected model quantization or missing EXL3 safetensors shards")
 
 
 def read_free_vram_mib() -> int | None:
@@ -171,6 +192,8 @@ class RequestState:
     time_prefill: float = 0.0
     time_generate: float = 0.0
     error: Exception | None = None
+    ram_restored: bool = False
+    ssd_restored: bool = False
 
 
 class RequestHandle:
@@ -192,6 +215,14 @@ class RequestHandle:
         self.return_top_tokens = max(0, int(return_top_tokens))
         self.cancelled = False
         self.finished = False
+        self.agent_id: str | None = None
+        self.agent_turn_number: int = 1
+        self._agent_released: bool = False
+        self.submitted_at: float = time.monotonic()
+        self.admitted_at: float | None = None
+        self.estimated_uncached_tokens: int = prompt_tokens
+        self.is_heavy_prefill: bool = False
+        self.prefill_done: bool = False
 
 
 def _read_proc_io_write_bytes() -> int:
@@ -342,6 +373,21 @@ class ContinuousBatchEngine:
         adaptive_draft_rows: bool | None = None,
         draft_max_rows: int | None = None,
         spec_disable_at_batch: int = 0,
+        max_agent_slots: int | None = None,
+        agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
+        enforce_agent_slots: bool = False,
+        agent_clock: Any = None,
+        max_concurrent_prefills: int = 1,
+        heavy_prefill_tokens: int = 4096,
+        heavy_prefill_starve_s: float = 30.0,
+        adaptive_capacity: bool = True,
+        adaptive_max_agents: int = 12,
+        cpu_cache_mib: float = 0.0,
+        state_cache_mib: float = 0.0,
+        kv_bits: int = 4,
+        cache_geometry: CacheGeometry | None = None,
+        capacity_hardware_probe: Any = None,
+        capacity_clock: Any = None,
     ) -> None:
         self.generator = generator
         self.tokenizer = tokenizer
@@ -423,8 +469,101 @@ class ContinuousBatchEngine:
         self._last_alloc_disk_pages: int = int(init_stats.get("alloc_disk_pages", 0) or 0)
         self._startup_proc_write_bytes: int = _read_proc_io_write_bytes()
         self._closed = False
+        self.max_concurrent_prefills: int = max(0, int(max_concurrent_prefills))
+        self.heavy_prefill_tokens: int = max(1, int(heavy_prefill_tokens))
+        self.heavy_prefill_starve_s: float = max(1.0, float(heavy_prefill_starve_s))
+        self._warm_admissions_total: int = 0
+        self._heavy_admissions_total: int = 0
+        self._warm_bypasses_total: int = 0
+        self._sched_wait_count: int = 0
+        self._sched_wait_ms_sum: float = 0.0
+        self._sched_wait_ms_max: float = 0.0
+        resolved_max_agent_slots = int(max_agent_slots) if (max_agent_slots is not None and int(max_agent_slots) > 0) else max(self.max_batch_size, DEFAULT_AGENT_SLOTS)
+        tracker_kwargs: dict[str, Any] = {}
+        if agent_clock is not None:
+            tracker_kwargs["clock"] = agent_clock
+        self.agent_slots = AgentSlotTracker(
+            max_slots=resolved_max_agent_slots,
+            idle_ttl_s=agent_idle_ttl_s,
+            enforce=enforce_agent_slots,
+            **tracker_kwargs,
+        )
+        geometry = cache_geometry or discover_cache_geometry(
+            cache=getattr(generator, "cache", None),
+            generator=generator,
+            ctx=ctx,
+            kv_bits=kv_bits,
+            cpu_cache_mib=cpu_cache_mib,
+            state_cache_mib=state_cache_mib,
+            max_batch_size=max_batch_size,
+            max_history=(max(4, mtp) if mtp else 0),
+        )
+        manual_cap = (
+            int(max_agent_slots)
+            if (max_agent_slots is not None and int(max_agent_slots) > 0)
+            else (None if adaptive_capacity else max(self.max_batch_size, DEFAULT_AGENT_SLOTS))
+        )
+        self.capacity = AdaptiveCapacityManager(
+            geometry=geometry,
+            max_gpu_batch=max_batch_size,
+            manual_max_agent_slots=manual_cap,
+            max_adaptive_agents=(
+                int(adaptive_max_agents)
+                if adaptive_max_agents is not None and int(adaptive_max_agents) > 0
+                else None
+            ),
+            enforce=enforce_agent_slots,
+            hardware_probe=capacity_hardware_probe,
+            clock=capacity_clock or time.monotonic,
+        )
         self._thread = threading.Thread(target=self._loop, name="exl3-gen-loop", daemon=True)
         self._thread.start()
+
+    @property
+    def max_agent_slots(self) -> int:
+        return self.agent_slots.max_slots
+
+    @property
+    def agent_idle_ttl_s(self) -> float:
+        return self.agent_slots.idle_ttl_s
+
+    @property
+    def enforce_agent_slots(self) -> bool:
+        return self.agent_slots.enforce
+
+    def agent_slots_summary(self) -> dict[str, Any]:
+        return self.agent_slots.summary()
+
+    def agent_slots_snapshot(self) -> dict[str, Any]:
+        return self.agent_slots.snapshot()
+
+    def capacity_snapshot(self, *, force_probe: bool = False) -> dict[str, Any]:
+        snap = self.capacity.evaluate(
+            self.agent_slots.records_snapshot(),
+            active_gpu_slots=self.slots_processing,
+            queued_requests=self.queued_requests,
+            force_probe=force_probe,
+        )
+        if snap["mode"] == "adaptive":
+            self.agent_slots.set_max_slots(snap["effective_agent_slots"])
+        return snap
+
+    def check_agent_admission(
+        self,
+        *,
+        is_existing_agent: bool,
+        estimated_prompt_tokens: int = 0,
+    ) -> AdmissionDecision:
+        decision = self.capacity.check_admission(
+            self.agent_slots.records_snapshot(),
+            is_existing_agent=is_existing_agent,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            active_gpu_slots=self.slots_processing,
+            queued_requests=self.queued_requests,
+        )
+        if decision.capacity_snapshot.get("mode") == "adaptive":
+            self.agent_slots.set_max_slots(decision.capacity_snapshot["effective_agent_slots"])
+        return decision
 
     @classmethod
     def load(
@@ -440,8 +579,8 @@ class ContinuousBatchEngine:
         chunk: int = 2048,
         shared_chunk: int = 256,
         prefill_cooldown: int = 1,
-        cpu_cache_mib: int = 2048,
-        state_mib: int = 1536,
+        cpu_cache_mib: int = 0,
+        state_mib: int = 0,
         checkpoint_interval: int = 32768,
         gdn_single_fence: bool = False,
         engram_ram: bool = False,
@@ -455,6 +594,13 @@ class ContinuousBatchEngine:
         min_free_vram_mib: int = 300,
         spec_disable_at_batch: int = 0,
         vision_pinned: bool = False,
+        max_agent_slots: int = 0,
+        agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
+        enforce_agent_slots: bool = False,
+        max_concurrent_prefills: int = 1,
+        heavy_prefill_tokens: int = 4096,
+        adaptive_capacity: bool = True,
+        adaptive_max_agents: int = 12,
     ) -> "ContinuousBatchEngine":
         validate_model(model_dir)
         use_offload = bool(moe_offload_policy and moe_offload_policy.lower() not in ("none", "resident", "off"))
@@ -470,8 +616,17 @@ class ContinuousBatchEngine:
         from exllamav3.model.model import Model
         from exllamav3.tokenizer.tokenizer import Tokenizer
 
-        if not torch.version.hip or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1201"):
-            raise RuntimeError("exl3-rdna4-server requires the gfx1201 ROCm runtime")
+        if not torch.cuda.is_available():
+            raise RuntimeError("exl3-rdna4-server requires a ROCm or CUDA GPU runtime")
+        if torch.version.hip:
+            arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+            if not arch.startswith("gfx1201"):
+                raise RuntimeError(f"exl3-rdna4-server ROCm runtime expects gfx1201 (found {arch or 'unknown'})")
+        else:
+            # NVIDIA CUDA uses CUDA Graph capture in BC_GatedDeltaNetSplit::run_bszN;
+            # patch 0008 records GP_conv1d_state/GP_conv1d_slots (verified on sm_89).
+            # Set EXL3_ROCM_GDN_FUSE_OP3=0 to opt out if using an older wheel.
+            os.environ.setdefault("EXL3_ROCM_GDN_FUSE_OP3", "1")
 
         config = Config.from_directory(str(model_dir))
         config.infer_params.ngram_stream_from_disk = not engram_ram
@@ -530,6 +685,7 @@ class ContinuousBatchEngine:
             )
             residency_mgr = MoEExpertResidencyManager(rcfg)
 
+        hw_before_load = discover_hardware()
         model = Model.from_config(config, component="text")
         cache = Cache(model, **cache_opts) if not use_offload else None
         model_load_kwargs = dict(load_opts, **({"draft_model": draft_model} if draft_model is not None else {}))
@@ -583,7 +739,80 @@ class ContinuousBatchEngine:
             if draft_model is not None
             else {}
         )
+        hw_after_load = discover_hardware()
+        if cpu_cache_mib == 0 or state_mib == 0:
+            pre_geom = discover_cache_geometry(
+                model=model,
+                cache=cache,
+                ctx=ctx,
+                kv_bits=kv,
+                cpu_cache_mib=cpu_cache_mib,
+                state_cache_mib=state_mib,
+                max_batch_size=max_batch,
+                max_history=(max(4, mtp) if mtp else 0),
+                vram_used_before_mib=hw_before_load.vram_used_mib,
+                vram_used_after_mib=hw_after_load.vram_used_mib,
+            )
+            auto_cpu, auto_state = auto_size_host_caches(
+                hw_after_load,
+                vram_kv_pool_tokens=pre_geom.vram_kv_pool_tokens,
+                host_kv_bytes_per_token=pre_geom.host_kv_bytes_per_token,
+                gdn_state_bytes_per_agent=pre_geom.gdn_state_bytes_per_agent,
+                has_recurrent_state=pre_geom.has_recurrent_state,
+                requested_cpu_cache_mib=cpu_cache_mib,
+                requested_state_mib=state_mib,
+            )
+            print(
+                f"Auto-sized host caches from {hw_after_load.ram_available_mib:.0f} MiB free RAM: "
+                f"cpu_cache_mib={cpu_cache_mib}->{auto_cpu}, state_mib={state_mib}->{auto_state}",
+                flush=True,
+            )
+            cpu_cache_mib = auto_cpu
+            state_mib = auto_state
+        if os.name == "nt" and (cpu_cache_mib > 0 or state_mib > 0):
+            try:
+                import ctypes
+
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                ms = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                    avail_commit_mib = max(0, int(ms.ullAvailPageFile // MIB) - 1536)
+                    requested_mib = max(0, cpu_cache_mib) + max(0, state_mib)
+                    if requested_mib > avail_commit_mib:
+                        new_state = (
+                            min(state_mib, max(256, avail_commit_mib // 3))
+                            if avail_commit_mib >= 256
+                            else min(state_mib, avail_commit_mib)
+                        )
+                        new_cpu = max(0, min(cpu_cache_mib, avail_commit_mib - new_state))
+                        print(
+                            f"Windows commit charge low ({ms.ullAvailPageFile // MIB} MiB free); "
+                            f"clamping cpu_cache_mib {cpu_cache_mib}->{new_cpu}, state_mib {state_mib}->{new_state}",
+                            flush=True,
+                        )
+                        cpu_cache_mib = new_cpu
+                        state_mib = new_state
+            except Exception:
+                pass
         tiers = {"cpu_cache_size": cpu_cache_mib * MIB} if cpu_cache_mib > 0 else {}
+        if max_agent_slots > 0:
+            resolved_max_agent_slots: int | None = max_agent_slots
+        elif adaptive_capacity:
+            resolved_max_agent_slots = None
+        else:
+            resolved_max_agent_slots = max(max_batch, DEFAULT_AGENT_SLOTS) if cpu_cache_mib > 0 else max_batch
         sched = {}
         if shared_chunk > 0:
             sched["shared_chunk_size"] = shared_chunk
@@ -619,6 +848,19 @@ class ContinuousBatchEngine:
                 ids_only=True,
             )
 
+        discovered_geometry = discover_cache_geometry(
+            model=model,
+            cache=cache,
+            generator=generator,
+            ctx=ctx,
+            kv_bits=kv,
+            cpu_cache_mib=cpu_cache_mib,
+            state_cache_mib=state_mib,
+            max_batch_size=max_batch,
+            max_history=(max(4, mtp) if mtp else 0),
+            vram_used_before_mib=hw_before_load.vram_used_mib,
+            vram_used_after_mib=hw_after_load.vram_used_mib,
+        )
         engine = cls(
             generator=generator,
             tokenizer=tokenizer,
@@ -639,6 +881,17 @@ class ContinuousBatchEngine:
             adaptive_draft_rows=adaptive_draft_rows,
             draft_max_rows=draft_max_rows,
             spec_disable_at_batch=spec_disable_at_batch,
+            max_agent_slots=resolved_max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
+            max_concurrent_prefills=max_concurrent_prefills,
+            heavy_prefill_tokens=heavy_prefill_tokens,
+            adaptive_capacity=adaptive_capacity,
+            adaptive_max_agents=adaptive_max_agents,
+            cpu_cache_mib=cpu_cache_mib,
+            state_cache_mib=state_mib,
+            kv_bits=kv,
+            cache_geometry=discovered_geometry,
         )
 
         print("Warming up continuous-batching engine…", flush=True)
@@ -652,6 +905,7 @@ class ContinuousBatchEngine:
         torch.cuda.synchronize()
         if residency_mgr is not None:
             residency_mgr.reset_stats()
+        engine.capacity.reset_observations()
         if moe_trace is not None:
             moe_trace.begin_request()
             engine._moe_trace = moe_trace
@@ -676,6 +930,52 @@ class ContinuousBatchEngine:
     def active_requests(self) -> int:
         with self._cond:
             return len(self._active_jobs) + len(self._pending_submit)
+
+    @property
+    def slots_processing(self) -> int:
+        with self._cond:
+            return len(self._active_jobs)
+
+    @property
+    def queued_requests(self) -> int:
+        with self._cond:
+            return len(self._pending_submit)
+
+    @property
+    def active_heavy_prefills(self) -> int:
+        with self._cond:
+            return sum(
+                1
+                for h in self._active_jobs.values()
+                if h.is_heavy_prefill and not h.prefill_done
+            )
+
+    def scheduler_telemetry(self) -> dict[str, Any]:
+        with self._cond:
+            queued_warm = sum(1 for h in self._pending_submit if not h.is_heavy_prefill)
+            queued_heavy = len(self._pending_submit) - queued_warm
+            active_heavy = sum(
+                1
+                for h in self._active_jobs.values()
+                if h.is_heavy_prefill and not h.prefill_done
+            )
+            return {
+                "max_concurrent_prefills": self.max_concurrent_prefills,
+                "heavy_prefill_tokens": self.heavy_prefill_tokens,
+                "queued_requests": len(self._pending_submit),
+                "queued_warm_requests": queued_warm,
+                "queued_heavy_prefills": queued_heavy,
+                "active_heavy_prefills": active_heavy,
+                "warm_admissions_total": self._warm_admissions_total,
+                "heavy_admissions_total": self._heavy_admissions_total,
+                "warm_bypasses_total": self._warm_bypasses_total,
+                "queue_wait_ms_mean": (
+                    round(self._sched_wait_ms_sum / self._sched_wait_count, 3)
+                    if self._sched_wait_count > 0
+                    else 0.0
+                ),
+                "queue_wait_ms_max": round(self._sched_wait_ms_max, 3),
+            }
 
     def render_with_embeddings(
         self,
@@ -866,6 +1166,7 @@ class ContinuousBatchEngine:
         embeddings: list | None = None,
         return_probs: bool = False,
         return_top_tokens: int = 0,
+        agent_id: str | None = None,
     ) -> RequestHandle:
         prompt_tokens = self.count(prompt)
         if prompt_tokens + max_tokens + 1 > self.ctx:
@@ -926,16 +1227,21 @@ class ContinuousBatchEngine:
             return_probs=return_probs,
             return_top_tokens=return_top_tokens,
         )
+        handle.agent_id = agent_id
+        handle.agent_turn_number = max(1, self.agent_slots.get_agent_turns(agent_id)) if agent_id else 1
+        prev_ctx = self.agent_slots.get_agent_context_tokens(agent_id)
+        if prev_ctx > 0 and prompt_tokens >= prev_ctx:
+            est_uncached = max(0, prompt_tokens - prev_ctx)
+        else:
+            est_uncached = prompt_tokens
+        handle.estimated_uncached_tokens = est_uncached
+        handle.is_heavy_prefill = est_uncached >= self.heavy_prefill_tokens
+        handle.submitted_at = time.monotonic()
         with self._cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
             handle.task_id = self._next_task_id
             self._next_task_id += 1
-            for i, occupant in enumerate(self._slots):
-                if occupant is None:
-                    self._slots[i] = handle
-                    handle.slot_id = i
-                    break
             self._pending_submit.append(handle)
             self._cond.notify()
         return handle
@@ -951,14 +1257,19 @@ class ContinuousBatchEngine:
     def close(self) -> None:
         with self._cond:
             self._closed = True
-            for h in self._pending_submit:
+            pending = list(self._pending_submit)
+            self._pending_submit.clear()
+            for h in pending:
                 h.cancelled = True
                 h.finished = True
-                if h.slot_id is not None and self._slots[h.slot_id] is h:
-                    self._slots[h.slot_id] = None
+                slot_id = h.slot_id
+                if slot_id is not None and self._slots[slot_id] is h:
+                    self._slots[slot_id] = None
                     h.slot_id = None
+                if h.agent_id is not None and not h._agent_released:
+                    h._agent_released = True
+                    self.agent_slots.finish_request(h.agent_id, slot_id=slot_id)
                 h.queue.put(None)
-            self._pending_submit.clear()
             for h in self._active_jobs.values():
                 h.cancelled = True
                 self._pending_cancel.append(h)
@@ -997,9 +1308,21 @@ class ContinuousBatchEngine:
 
     def _finish_handle(self, handle: RequestHandle) -> None:
         with self._cond:
-            if handle.slot_id is not None and self._slots[handle.slot_id] is handle:
-                self._slots[handle.slot_id] = None
+            slot_id = handle.slot_id
+            if slot_id is not None and self._slots[slot_id] is handle:
+                self._slots[slot_id] = None
                 handle.slot_id = None
+        if handle.agent_id is not None and not handle._agent_released:
+            handle._agent_released = True
+            self.agent_slots.finish_request(
+                handle.agent_id,
+                slot_id=slot_id,
+                prompt_tokens=handle.state.prompt_tokens,
+                decoded_tokens=handle.state.decoded_tokens,
+                cached_tokens=handle.state.cached_tokens,
+                ram_restored=handle.state.ram_restored,
+                ssd_restored=handle.state.ssd_restored,
+            )
         handle.finished = True
         handle.queue.put(None)
 
@@ -1213,6 +1536,7 @@ class ContinuousBatchEngine:
             if self.moe_residency is not None
             else {"enabled": False}
         )
+        cap_snap = self.capacity_snapshot()
         return {
             "cache": cache_payload,
             "context_restore": context_restore_payload,
@@ -1222,6 +1546,9 @@ class ContinuousBatchEngine:
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
             "memory": read_memory_telemetry(),
+            "agent_slots": self.agent_slots_summary(),
+            "scheduler": self.scheduler_telemetry(),
+            "capacity": cap_snap,
         }
 
     def metrics_prometheus(self) -> str:
@@ -1296,6 +1623,41 @@ class ContinuousBatchEngine:
                 f"exl3:moe_predictor_dropped_batches {ovh['dropped_batches']}",
                 "# TYPE exl3:ssd_bytes_written_total counter",
                 f"exl3:ssd_bytes_written_total {ssd['total_ssd_bytes_written']}",
+            ]
+        )
+        agent_summary = self.agent_slots_summary()
+        cap = tel.get("capacity") or {}
+        pressure_map = {"nominal": 0, "elevated": 1, "high": 2, "critical": 3}
+        pressure_val = pressure_map.get(str(cap.get("pressure_level", "nominal")), 0)
+        cap_hw = cap.get("hardware") or {}
+        lines.extend(
+            [
+                "# TYPE exl3:agent_slots_total gauge",
+                f"exl3:agent_slots_total {agent_summary.get('total', 0)}",
+                "# TYPE exl3:agent_slots_occupied gauge",
+                f"exl3:agent_slots_occupied {agent_summary.get('occupied', 0)}",
+                "# TYPE exl3:agent_slots_processing gauge",
+                f"exl3:agent_slots_processing {agent_summary.get('processing', 0)}",
+                "# TYPE exl3:agent_slots_warm gauge",
+                f"exl3:agent_slots_warm {agent_summary.get('warm', 0)}",
+                "# TYPE exl3:agent_slots_available gauge",
+                f"exl3:agent_slots_available {agent_summary.get('available', 0)}",
+                "# TYPE exl3:agent_slots_oversubscribed gauge",
+                f"exl3:agent_slots_oversubscribed {agent_summary.get('oversubscribed', 0)}",
+                "# TYPE exl3:capacity_recommended_agent_slots gauge",
+                f"exl3:capacity_recommended_agent_slots {cap.get('recommended_agent_slots', 0)}",
+                "# TYPE exl3:capacity_available_agent_slots gauge",
+                f"exl3:capacity_available_agent_slots {cap.get('available_agent_slots', 0)}",
+                "# TYPE exl3:capacity_projected_context_mib gauge",
+                f"exl3:capacity_projected_context_mib {float(cap.get('projected_context_mib', 0.0) or 0.0):.2f}",
+                "# TYPE exl3:capacity_ram_available_mib gauge",
+                f"exl3:capacity_ram_available_mib {float(cap_hw.get('ram_available_mib', 0.0) or 0.0):.1f}",
+                "# TYPE exl3:capacity_pressure_level gauge",
+                f"exl3:capacity_pressure_level {pressure_val}",
+                "# TYPE exl3:capacity_deferrals_total counter",
+                f"exl3:capacity_deferrals_total {cap.get('deferrals_total', 0)}",
+                "# TYPE exl3:capacity_evictions_detected_total counter",
+                f"exl3:capacity_evictions_detected_total {cap.get('evictions_detected_total', 0)}",
             ]
         )
         return "\n".join(lines) + "\n"
@@ -1397,8 +1759,98 @@ class ContinuousBatchEngine:
         """Adapt draft_max_rows / speculative drafting by live batch concurrency."""
         self._spec_controller.update(active_jobs)
 
+    def _pop_next_admissible_locked(self, now: float) -> RequestHandle | None:
+        """Select the next queued request to admit into a free GPU batch slot.
+
+        Prioritizes warm/short continuations ahead of heavy cold prefills and enforces
+        `max_concurrent_prefills` so heavy cold prefills cannot lock up all GPU batch
+        slots and starve returning tool-call agents. Anti-starvation aging guarantees
+        long-waiting heavy prefills still make steady progress.
+        """
+        if not self._pending_submit or len(self._active_jobs) >= self.max_batch_size:
+            return None
+
+        active_heavy = sum(
+            1
+            for h in self._active_jobs.values()
+            if h.is_heavy_prefill and not h.prefill_done
+        )
+        can_admit_heavy = (
+            self.max_concurrent_prefills <= 0
+            or active_heavy < self.max_concurrent_prefills
+        )
+
+        warm_idxs: list[int] = []
+        heavy_idxs: list[int] = []
+        for idx, h in enumerate(self._pending_submit):
+            if h.is_heavy_prefill:
+                heavy_idxs.append(idx)
+            else:
+                warm_idxs.append(idx)
+
+        chosen_idx: int | None = None
+        if can_admit_heavy and heavy_idxs:
+            starving = [
+                idx
+                for idx in heavy_idxs
+                if (now - self._pending_submit[idx].submitted_at) >= self.heavy_prefill_starve_s
+            ]
+            if starving and warm_idxs:
+                chosen_idx = min(
+                    starving,
+                    key=lambda idx: (
+                        self._pending_submit[idx].submitted_at,
+                        self._pending_submit[idx].task_id,
+                    ),
+                )
+                self._heavy_admissions_total += 1
+
+        if chosen_idx is None and warm_idxs:
+            chosen_idx = min(
+                warm_idxs,
+                key=lambda idx: (
+                    self._pending_submit[idx].estimated_uncached_tokens
+                    - (now - self._pending_submit[idx].submitted_at) * 500.0,
+                    self._pending_submit[idx].task_id,
+                ),
+            )
+            self._warm_admissions_total += 1
+            if heavy_idxs:
+                self._warm_bypasses_total += 1
+        elif chosen_idx is None and can_admit_heavy and heavy_idxs:
+            chosen_idx = min(
+                heavy_idxs,
+                key=lambda idx: (
+                    self._pending_submit[idx].estimated_uncached_tokens
+                    - (now - self._pending_submit[idx].submitted_at) * 2000.0,
+                    self._pending_submit[idx].task_id,
+                ),
+            )
+            self._heavy_admissions_total += 1
+
+        if chosen_idx is None:
+            return None
+
+        handle = self._pending_submit.pop(chosen_idx)
+        handle.admitted_at = now
+        wait_ms = max(0.0, (now - handle.submitted_at) * 1000.0)
+        self._sched_wait_count += 1
+        self._sched_wait_ms_sum += wait_ms
+        if wait_ms > self._sched_wait_ms_max:
+            self._sched_wait_ms_max = wait_ms
+        for i, occupant in enumerate(self._slots):
+            if occupant is None:
+                self._slots[i] = handle
+                handle.slot_id = i
+                break
+        if handle.agent_id is not None:
+            self.agent_slots.attach_slot(handle.agent_id, handle.slot_id)
+        return handle
+
     def _loop(self) -> None:
         while True:
+            cancelled_queued: list[RequestHandle] = []
+            admits: list[RequestHandle] = []
             with self._cond:
                 while (
                     not self._closed
@@ -1411,8 +1863,19 @@ class ContinuousBatchEngine:
                     break
                 cancels = list(self._pending_cancel)
                 self._pending_cancel.clear()
-                submits = list(self._pending_submit)
-                self._pending_submit.clear()
+
+                # Remove any cancelled or closing handles still waiting in queue
+                if self._pending_submit:
+                    kept: list[RequestHandle] = []
+                    for h in self._pending_submit:
+                        if h.cancelled or self._closed:
+                            cancelled_queued.append(h)
+                        else:
+                            kept.append(h)
+                    self._pending_submit = kept
+
+            for handle in cancelled_queued:
+                self._finish_handle(handle)
 
             for handle in cancels:
                 job_id = id(handle.job)
@@ -1421,18 +1884,35 @@ class ContinuousBatchEngine:
                         self.generator.cancel(handle.job)
                     except Exception:
                         pass
-                    self._active_jobs.pop(job_id, None)
+                    with self._cond:
+                        self._active_jobs.pop(job_id, None)
                     self._finish_handle(handle)
 
-            for handle in submits:
+            now = time.monotonic()
+            with self._cond:
+                while (
+                    not self._closed
+                    and len(self._active_jobs) < self.max_batch_size
+                    and self._pending_submit
+                ):
+                    nxt = self._pop_next_admissible_locked(now)
+                    if nxt is None:
+                        break
+                    self._active_jobs[id(nxt.job)] = nxt
+                    admits.append(nxt)
+
+            for handle in admits:
                 if handle.cancelled or self._closed:
+                    with self._cond:
+                        self._active_jobs.pop(id(handle.job), None)
                     self._finish_handle(handle)
                     continue
                 try:
                     self.generator.enqueue(handle.job)
-                    self._active_jobs[id(handle.job)] = handle
                 except Exception as exc:
                     handle.state.error = exc
+                    with self._cond:
+                        self._active_jobs.pop(id(handle.job), None)
                     self._finish_handle(handle)
 
             if not self._active_jobs:
@@ -1443,10 +1923,12 @@ class ContinuousBatchEngine:
             try:
                 events = self.generator.iterate()
             except Exception as exc:
-                for handle in list(self._active_jobs.values()):
+                with self._cond:
+                    failed_handles = list(self._active_jobs.values())
+                    self._active_jobs.clear()
+                for handle in failed_handles:
                     handle.state.error = exc
                     self._finish_handle(handle)
-                self._active_jobs.clear()
                 continue
 
             self._drain_moe_trace(active_before)
@@ -1459,7 +1941,8 @@ class ContinuousBatchEngine:
                 if event.get("stage") == "error":
                     err = event.get("error")
                     handle.state.error = RuntimeError("EXL3 generation job failed") if err is None else err
-                    self._active_jobs.pop(id(job), None)
+                    with self._cond:
+                        self._active_jobs.pop(id(job), None)
                     try:
                         self.generator.cancel(job)
                     except Exception:
@@ -1469,6 +1952,8 @@ class ContinuousBatchEngine:
                 st = handle.state
                 if "prefill_tokens" in event and event["prefill_tokens"] is not None:
                     st.prompt_tokens_processed = int(event["prefill_tokens"])
+                    if st.prompt_tokens_processed >= st.prompt_tokens:
+                        handle.prefill_done = True
                 token_ids = event.get("token_ids")
                 if token_ids is not None:
                     delta_tokens = (
@@ -1481,6 +1966,7 @@ class ContinuousBatchEngine:
                 else:
                     delta_tokens = 0
                 if delta_tokens > 0:
+                    handle.prefill_done = True
                     st.decoded_tokens += delta_tokens
                     if st.prompt_tokens_processed < st.prompt_tokens and "prefill_tokens" not in event:
                         st.prompt_tokens_processed = st.prompt_tokens
@@ -1541,10 +2027,11 @@ class ContinuousBatchEngine:
                     rejected = event.get("rejected_draft_tokens")
                     tier_inc = 0
                     disk_inc = 0
+                    cstats_eos: dict = {}
                     if cached > 0:
-                        cstats = self._safe_cache_stats()
-                        cur_tier = int(cstats.get("alloc_tier_pages", 0) or 0)
-                        cur_disk = int(cstats.get("alloc_disk_pages", 0) or 0)
+                        cstats_eos = self._safe_cache_stats()
+                        cur_tier = int(cstats_eos.get("alloc_tier_pages", 0) or 0)
+                        cur_disk = int(cstats_eos.get("alloc_disk_pages", 0) or 0)
                         if cur_tier > self._last_alloc_tier_pages:
                             tier_inc = 1
                             self._last_alloc_tier_pages = cur_tier
@@ -1555,6 +2042,12 @@ class ContinuousBatchEngine:
                             tier_inc = 1
                         if int(event.get("ssd_pages_restored", 0) or 0) > 0:
                             disk_inc = 1
+                    else:
+                        cstats_eos = self._safe_cache_stats()
+                    if tier_inc > 0:
+                        st.ram_restored = True
+                    if disk_inc > 0:
+                        st.ssd_restored = True
                     uncached_prefill_ms = t_prefill * 1000.0
                     ttft_ms = (t_queue_wait + t_cache_restore + t_prefill) * 1000.0
                     with self._cond:
@@ -1587,16 +2080,46 @@ class ContinuousBatchEngine:
                             self._gdn_unstash_ms_sum += t_gdn_unstash * 1000.0
                             self._ram_restore_count += tier_inc
                             self._ssd_restore_count += disk_inc
-                    self._active_jobs.pop(id(job), None)
+                        self._active_jobs.pop(id(job), None)
+                    try:
+                        rc = getattr(self.generator, "recurrent_cache", None)
+                        rc_entry_bytes = 0.0
+                        if rc is not None:
+                            rc_cur = getattr(rc, "current_size", None)
+                            rc_len = len(rc) if hasattr(rc, "__len__") else 0
+                            if (
+                                isinstance(rc_cur, (int, float))
+                                and not isinstance(rc_cur, bool)
+                                and rc_cur > 0
+                                and rc_len > 0
+                            ):
+                                rc_entry_bytes = float(rc_cur) / float(rc_len)
+                        self.capacity.observe_turn(
+                            prompt_tokens=st.prompt_tokens,
+                            decoded_tokens=st.completion_tokens,
+                            cached_tokens=cached,
+                            is_returning_agent=(handle.agent_turn_number > 1),
+                            restore_ms=(t_cache_restore * 1000.0 if cached > 0 else 0.0),
+                            ttft_s=(t_queue_wait + t_cache_restore + t_prefill),
+                            decode_tps=(st.completion_tokens / t_generate if t_generate > 0.001 else 0.0),
+                            queue_wait_s=t_queue_wait,
+                            tier_cached_tokens=int(cstats_eos.get("tier_cached_tokens", 0) or 0),
+                            alloc_tier_bytes=int(cstats_eos.get("cpu_cache_used_bytes", 0) or 0),
+                            recurrent_state_bytes_per_entry=rc_entry_bytes,
+                        )
+                    except Exception:
+                        pass
                     self._finish_handle(handle)
 
             # Guard against a job disappearing from the generator without an EOS event.
             if self._active_jobs and self.generator.num_remaining_jobs() == 0:
-                for handle in list(self._active_jobs.values()):
+                with self._cond:
+                    orphans = list(self._active_jobs.values())
+                    self._active_jobs.clear()
+                for handle in orphans:
                     if handle.state.finish_reason is None and handle.state.error is None:
                         handle.state.error = RuntimeError("EXL3 job ended without EOS")
                     self._finish_handle(handle)
-                self._active_jobs.clear()
 
 
 def _parse_sampling_and_stream_params(
@@ -2104,10 +2627,20 @@ def make_server(
             if origin and self._is_loopback_origin(origin):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, X-Agent-Id, X-Session-Id, X-Agent-Release",
+                )
+                self.send_header("Access-Control-Expose-Headers", "X-Agent-Id, X-Capacity-Advisory")
 
-        def respond(self, status: int, data, content_type: str = "application/json; charset=utf-8"):
+        def respond(
+            self,
+            status: int,
+            data,
+            content_type: str = "application/json; charset=utf-8",
+            extra_headers: dict[str, str] | None = None,
+        ):
             if isinstance(data, (dict, list)):
                 data = json.dumps(data).encode()
             elif isinstance(data, str):
@@ -2118,6 +2651,9 @@ def make_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self._send_cors_headers()
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
@@ -2130,6 +2666,38 @@ def make_server(
                         "type": "server_error" if status >= 500 else "invalid_request_error",
                     }
                 },
+            )
+
+        def _respond_agent_slots_full(self, exc: AgentSlotsFullError):
+            self.respond(
+                429,
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "rate_limit_error",
+                        "code": "agent_slots_full",
+                        "agent_slots": exc.summary,
+                    }
+                },
+                extra_headers={"Retry-After": str(max(1, int(math.ceil(exc.retry_after_s))))},
+            )
+
+        def _respond_capacity_deferred(self, eng, decision: AdmissionDecision):
+            code = "agent_slots_full" if decision.limiting_resource == "manual_cap" else "agent_capacity_deferred"
+            self.respond(
+                429,
+                {
+                    "error": {
+                        "message": f"agent admission deferred: {decision.reason}",
+                        "type": "rate_limit_error",
+                        "code": code,
+                        "reason": decision.reason,
+                        "limiting_resource": decision.limiting_resource,
+                        "capacity": decision.capacity_snapshot,
+                        "agent_slots": eng.agent_slots_summary(),
+                    }
+                },
+                extra_headers={"Retry-After": str(max(1, int(math.ceil(decision.retry_after_s))))},
             )
 
         def local(self) -> bool:
@@ -2160,6 +2728,14 @@ def make_server(
             req_path = self.path.split("?", 1)[0]
             if req_path == "/health":
                 active = eng.active_requests
+                slots_proc = eng.slots_processing
+                cap = eng.capacity_snapshot()
+                agent_summary = eng.agent_slots_summary()
+                if cap["mode"] == "adaptive":
+                    agent_summary = dict(agent_summary)
+                    agent_summary["total"] = cap["effective_agent_slots"]
+                    agent_summary["available"] = cap["available_agent_slots"]
+                    agent_summary["is_full"] = cap["available_agent_slots"] == 0
                 payload = {
                     "status": "ok",
                     "model": MODEL_ID,
@@ -2167,9 +2743,19 @@ def make_server(
                     "max_batch": eng.max_batch_size,
                     "mtp": eng.mtp,
                     "active_requests": active,
-                    "slots_processing": active,
-                    "slots_idle": max(0, eng.max_batch_size - active),
+                    "slots_processing": slots_proc,
+                    "slots_idle": max(0, eng.max_batch_size - slots_proc),
+                    "queued_requests": eng.queued_requests,
+                    "active_heavy_prefills": eng.active_heavy_prefills,
+                    "max_concurrent_prefills": eng.max_concurrent_prefills,
                     "free_vram_mib": eng.free_vram_mib(),
+                    "agent_slots_total": agent_summary["total"],
+                    "agent_slots_occupied": agent_summary["occupied"],
+                    "agent_slots_processing": agent_summary["processing"],
+                    "agent_slots_warm": agent_summary["warm"],
+                    "agent_slots_available": agent_summary["available"],
+                    "agent_slots": agent_summary,
+                    "capacity": cap,
                 }
                 if getattr(eng, "moe_shadow", None) is not None:
                     payload["moe_shadow"] = {
@@ -2197,8 +2783,16 @@ def make_server(
                         "model_id": MODEL_ID,
                         "engine": "exl3-rocm",
                         "mtp": eng.mtp,
+                        "max_agent_slots": eng.max_agent_slots,
+                        "agent_idle_ttl_s": eng.agent_idle_ttl_s,
+                        "enforce_agent_slots": eng.enforce_agent_slots,
                     },
                 )
+            elif req_path == "/v1/agents":
+                cap = eng.capacity_snapshot()
+                snap = eng.agent_slots_snapshot()
+                snap["capacity"] = cap
+                self.respond(200, snap)
             elif req_path == "/v1/exl3/telemetry":
                 self.respond(200, eng.exl3_telemetry())
             elif req_path == "/v1/moe/shadow":
@@ -2286,6 +2880,64 @@ def make_server(
             if not self.local():
                 return
             req_path = self.path.split("?", 1)[0]
+            if req_path in ("/v1/agents", "/v1/agents/acquire"):
+                eng = self.server.engine
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.error(400, "invalid Content-Length")
+                if size < 0 or size > MAX_BODY:
+                    return self.error(413, f"request body must be between 0 bytes and {MAX_BODY} bytes")
+                if size == 0:
+                    body = {}
+                else:
+                    if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
+                        return self.error(415, "send application/json with Content-Length")
+                    try:
+                        body = json.loads(self.rfile.read(size))
+                    except (ValueError, RecursionError):
+                        return self.error(400, "invalid JSON request")
+                    except TimeoutError:
+                        return self.error(408, "request body timed out")
+                if not isinstance(body, dict):
+                    return self.error(400, "body must be a JSON object")
+                agent_id = body.get("agent_id")
+                if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip()):
+                    return self.error(400, "agent_id must be a non-empty string")
+                ttl_s = body.get("ttl_s")
+                if ttl_s is not None and (not isinstance(ttl_s, (int, float)) or isinstance(ttl_s, bool) or ttl_s <= 0):
+                    return self.error(400, "ttl_s must be a positive number")
+                metadata = body.get("metadata")
+                if metadata is not None and not isinstance(metadata, dict):
+                    return self.error(400, "metadata must be an object")
+                extra_headers: dict[str, str] = {}
+                if eng.capacity.mode == "adaptive":
+                    is_existing = eng.agent_slots.is_known_agent(explicit_id=agent_id)
+                    decision = eng.check_agent_admission(
+                        is_existing_agent=is_existing,
+                        estimated_prompt_tokens=0,
+                    )
+                    if not decision.allowed:
+                        if eng.enforce_agent_slots:
+                            return self._respond_capacity_deferred(eng, decision)
+                        extra_headers["X-Capacity-Advisory"] = (
+                            f"defer; reason={decision.reason}; limiting={decision.limiting_resource}"
+                        )
+                try:
+                    agent, created = eng.agent_slots.acquire(agent_id, ttl_s=ttl_s, metadata=metadata)
+                except AgentSlotsFullError as exc:
+                    return self._respond_agent_slots_full(exc)
+                extra_headers["X-Agent-Id"] = agent["agent_id"]
+                return self.respond(
+                    200,
+                    {
+                        "agent_id": agent["agent_id"],
+                        "created": created,
+                        "agent": agent,
+                        "agent_slots": eng.agent_slots_summary(),
+                    },
+                    extra_headers=extra_headers,
+                )
             if req_path not in ("/v1/chat/completions", "/v1/completions"):
                 return self.error(404, "not found")
             if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
@@ -2312,19 +2964,89 @@ def make_server(
                         allowed_models=allowed_models,
                         max_batch_size=eng.max_batch_size,
                     )
+                explicit_id, id_source = extract_explicit_agent_id(self.headers, raw_data)
+                release_on_finish = extract_release_flag(self.headers, raw_data)
+                if explicit_id is None:
+                    if req_path == "/v1/completions":
+                        prefix_hashes, min_prefix_len = text_prefix_hashes(raw_data.get("prompt"))
+                    else:
+                        prefix_hashes, min_prefix_len = chat_prefix_hashes(raw_data.get("messages") or [])
+                else:
+                    prefix_hashes, min_prefix_len = [], 1
             except (ValueError, RecursionError) as exc:
                 message = str(exc) if type(exc) is ValueError else "invalid JSON request"
                 return self.error(400, message)
             except TimeoutError:
                 return self.error(408, "request body timed out")
 
-            if req_path == "/v1/completions":
-                self._handle_legacy_completions(eng, req)
-            else:
-                self._handle_chat_completions(eng, req)
+            req_extra_headers: dict[str, str] = {}
+            if eng.capacity.mode == "adaptive":
+                if req_path == "/v1/completions":
+                    est_tokens = len(str(raw_data.get("prompt") or "")) // 4
+                else:
+                    est_chars = 0
+                    est_images = 0
+                    for msg in (raw_data.get("messages") or []):
+                        if not isinstance(msg, dict):
+                            continue
+                        content = msg.get("content")
+                        if isinstance(content, str):
+                            est_chars += len(content)
+                        elif isinstance(content, list):
+                            for part in content:
+                                if isinstance(part, dict):
+                                    if part.get("type") == "image_url":
+                                        est_images += 1
+                                    else:
+                                        est_chars += len(str(part.get("text") or ""))
+                        elif content is not None:
+                            est_chars += len(str(content))
+                    est_tokens = (est_chars // 4) + (est_images * 256)
+                is_existing = eng.agent_slots.is_known_agent(
+                    explicit_id=explicit_id,
+                    prefix_hashes=prefix_hashes,
+                    min_prefix_len=min_prefix_len,
+                )
+                decision = eng.check_agent_admission(
+                    is_existing_agent=is_existing,
+                    estimated_prompt_tokens=est_tokens,
+                )
+                if not decision.allowed:
+                    if eng.enforce_agent_slots:
+                        return self._respond_capacity_deferred(eng, decision)
+                    req_extra_headers["X-Capacity-Advisory"] = (
+                        f"defer; reason={decision.reason}; limiting={decision.limiting_resource}"
+                    )
 
-        def _handle_legacy_completions(self, eng, req: dict):
+            try:
+                agent_id = eng.agent_slots.begin_request(
+                    explicit_id=explicit_id,
+                    identity_source=id_source,
+                    prefix_hashes=prefix_hashes,
+                    min_prefix_len=min_prefix_len,
+                    release_on_finish=release_on_finish,
+                )
+            except AgentSlotsFullError as exc:
+                return self._respond_agent_slots_full(exc)
+
+            if req_path == "/v1/completions":
+                self._handle_legacy_completions(
+                    eng, req, agent_id=agent_id, extra_headers=req_extra_headers or None
+                )
+            else:
+                self._handle_chat_completions(
+                    eng, req, agent_id=agent_id, extra_headers=req_extra_headers or None
+                )
+
+        def _handle_legacy_completions(
+            self,
+            eng,
+            req: dict,
+            agent_id: str | None = None,
+            extra_headers: dict[str, str] | None = None,
+        ):
             started = False
+            submitted = False
             handles: list[RequestHandle] = []
             start_time = time.perf_counter()
             try:
@@ -2347,8 +3069,10 @@ def make_server(
                             stop=req["stop"],
                             return_probs=(req["logprobs"] is not None),
                             return_top_tokens=(req["logprobs"] or 0),
+                            agent_id=agent_id if i == 0 else None,
                         )
                     )
+                    submitted = True
                 base = {"id": "cmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": req["model"]}
 
                 if req["stream"]:
@@ -2357,6 +3081,11 @@ def make_server(
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
+                    if agent_id is not None:
+                        self.send_header("X-Agent-Id", agent_id)
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            self.send_header(k, v)
                     self._send_cors_headers()
                     self.end_headers()
                     started = True
@@ -2445,6 +3174,9 @@ def make_server(
                                 "finish_reason": handle.state.finish_reason or "stop",
                             }
                         )
+                    resp_headers = dict(extra_headers or {})
+                    if agent_id is not None:
+                        resp_headers["X-Agent-Id"] = agent_id
                     self.respond(
                         200,
                         {
@@ -2453,6 +3185,7 @@ def make_server(
                             "choices": choices,
                             "usage": _usage_dict_multi([h.state for h in handles]),
                         },
+                        extra_headers=resp_headers or None,
                     )
             except (ConnectionError, socket.timeout):
                 self.close_connection = True
@@ -2478,9 +3211,18 @@ def make_server(
                 for h in handles:
                     if not h.finished:
                         eng.cancel(h)
+                if agent_id is not None and not submitted:
+                    eng.agent_slots.finish_request(agent_id)
 
-        def _handle_chat_completions(self, eng, req: dict):
+        def _handle_chat_completions(
+            self,
+            eng,
+            req: dict,
+            agent_id: str | None = None,
+            extra_headers: dict[str, str] | None = None,
+        ):
             started = False
+            submitted = False
             handles: list[RequestHandle] = []
             start_time = time.perf_counter()
             try:
@@ -2520,8 +3262,11 @@ def make_server(
                             embeddings=embeddings,
                             return_probs=req["logprobs"],
                             return_top_tokens=req["top_logprobs"],
+                            agent_id=agent_id if i == 0 else None,
                         )
                     )
+                    if i == 0:
+                        submitted = True
                 base = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": req["model"]}
 
                 if req["stream"]:
@@ -2531,6 +3276,11 @@ def make_server(
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
+                    if agent_id is not None:
+                        self.send_header("X-Agent-Id", agent_id)
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            self.send_header(k, v)
                     self._send_cors_headers()
                     self.end_headers()
                     started = True
@@ -2651,6 +3401,9 @@ def make_server(
                             choice_obj["logprobs"] = {"content": collected_logprobs}
                         choices.append(choice_obj)
 
+                    resp_headers = dict(extra_headers or {})
+                    if agent_id is not None:
+                        resp_headers["X-Agent-Id"] = agent_id
                     self.respond(
                         200,
                         {
@@ -2659,6 +3412,7 @@ def make_server(
                             "choices": choices,
                             "usage": _usage_dict_multi([h.state for h in handles]),
                         },
+                        extra_headers=resp_headers or None,
                     )
 
                 if request_metrics:
@@ -2703,6 +3457,31 @@ def make_server(
                 for h in handles:
                     if not h.finished:
                         eng.cancel(h)
+                if agent_id is not None and not submitted:
+                    eng.agent_slots.finish_request(agent_id)
+
+        def do_DELETE(self):
+            if not self.local():
+                return
+            eng = self.server.engine
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path.startswith("/v1/agents/"):
+                agent_id = urllib.parse.unquote(req_path[len("/v1/agents/"):]).strip()
+                if not agent_id:
+                    return self.error(400, "agent_id is required")
+                found, deferred = eng.agent_slots.release(agent_id)
+                if not found:
+                    return self.error(404, f"agent not found: {agent_id}")
+                return self.respond(
+                    200,
+                    {
+                        "released": True,
+                        "deferred": deferred,
+                        "agent_id": agent_id,
+                        "agent_slots": eng.agent_slots_summary(),
+                    },
+                )
+            self.error(404, "not found")
 
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -2719,7 +3498,33 @@ def make_server(
         raise
 
 
+def _suppress_windows_console_popups() -> None:
+    if os.name != "nt":
+        return
+    import subprocess
+
+    if getattr(subprocess.Popen.__init__, "_exl3_no_window", False):
+        return
+    orig_init = subprocess.Popen.__init__
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    console_flags = (
+        create_no_window
+        | getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    )
+
+    def _no_window_init(self, *args, **kwargs):
+        flags = kwargs.get("creationflags", 0)
+        if not (flags & console_flags):
+            kwargs["creationflags"] = flags | create_no_window
+        return orig_init(self, *args, **kwargs)
+
+    _no_window_init._exl3_no_window = True  # type: ignore[attr-defined]
+    subprocess.Popen.__init__ = _no_window_init  # type: ignore[method-assign]
+
+
 def main() -> int:
+    _suppress_windows_console_popups()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--port", type=int, default=8081)
@@ -2738,8 +3543,24 @@ def main() -> int:
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--shared-chunk", type=int, default=256)
     ap.add_argument("--prefill-cooldown", type=int, default=1)
-    ap.add_argument("--cpu-cache-mib", type=int, default=2048)
-    ap.add_argument("--state-mib", type=int, default=1536)
+    ap.add_argument(
+        "--cpu-cache-mib",
+        type=int,
+        default=0,
+        help="Host RAM KV cache size in MiB (0 = auto-size from available system RAM)",
+    )
+    ap.add_argument(
+        "--state-mib",
+        type=int,
+        default=0,
+        help="Host RAM recurrent state cache size in MiB (0 = auto-size from available system RAM)",
+    )
+    ap.add_argument(
+        "--adaptive-capacity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Dynamically size agent capacity and admission control from live RAM/VRAM/KV telemetry (default: enabled)",
+    )
     ap.add_argument("--checkpoint-interval", type=int, default=32768)
     ap.add_argument("--gdn-single-fence", action="store_true")
     ap.add_argument("--engram-ram", action="store_true")
@@ -2771,6 +3592,41 @@ def main() -> int:
         action="append",
         default=[],
         help="Optional extra model ID alias(es), repeatable or comma-separated",
+    )
+    ap.add_argument(
+        "--max-agent-slots",
+        type=int,
+        default=0,
+        help="Max logical agent slots to report/enforce (0 = auto: 12 with RAM cache, else max_batch)",
+    )
+    ap.add_argument(
+        "--agent-idle-ttl",
+        type=float,
+        default=DEFAULT_AGENT_IDLE_TTL_S,
+        help="Seconds an idle warm agent retains its agent slot before expiring",
+    )
+    ap.add_argument(
+        "--enforce-agent-slots",
+        action="store_true",
+        help="Reject new agents with HTTP 429 when all agent slots are occupied",
+    )
+    ap.add_argument(
+        "--max-concurrent-prefills",
+        type=int,
+        default=1,
+        help="Max concurrent heavy cold prefills admitted to GPU batch slots (0 = unlimited)",
+    )
+    ap.add_argument(
+        "--heavy-prefill-tokens",
+        type=int,
+        default=4096,
+        help="Estimated uncached token threshold for classifying a request as a heavy cold prefill",
+    )
+    ap.add_argument(
+        "--adaptive-max-agents",
+        type=int,
+        default=12,
+        help="Configurable adaptive agent safety ceiling (default: 12; 0 = uncapped hardware-only)",
     )
     args = ap.parse_args()
 
@@ -2827,6 +3683,13 @@ def main() -> int:
             min_free_vram_mib=args.min_free_vram_mib,
             spec_disable_at_batch=args.spec_disable_at_batch,
             vision_pinned=args.vision_pinned,
+            max_agent_slots=args.max_agent_slots,
+            agent_idle_ttl_s=args.agent_idle_ttl,
+            enforce_agent_slots=args.enforce_agent_slots,
+            max_concurrent_prefills=args.max_concurrent_prefills,
+            heavy_prefill_tokens=args.heavy_prefill_tokens,
+            adaptive_capacity=args.adaptive_capacity,
+            adaptive_max_agents=args.adaptive_max_agents,
         )
         server.engine = engine
         server.server_activate()
@@ -2837,7 +3700,8 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _stop)
         print(
             f"exl3-rdna4 server ready: http://127.0.0.1:{args.port}/ "
-            f"(ctx={args.ctx}, max_batch={args.max_batch}, mtp={args.mtp})",
+            f"(ctx={args.ctx}, max_batch={args.max_batch}, "
+            f"max_agent_slots={engine.max_agent_slots}, mtp={args.mtp})",
             flush=True,
         )
         try:

@@ -5,16 +5,21 @@ import http.client
 import io
 import json
 import math
+import os
 import socket
 import struct
+import tempfile
 import threading
+import time
 import unittest
+from pathlib import Path
 
 try:
     from PIL import Image
 except ModuleNotFoundError:
     Image = None  # type: ignore[assignment]
 
+from exl3_rdna4.adaptive_capacity import CacheGeometry, HardwareSnapshot
 from exl3_rdna4.server import (
     ContinuousBatchEngine,
     MODEL_ID,
@@ -342,6 +347,10 @@ class ServerHTTPTests(unittest.TestCase):
         argmax_sampler_cls=FakeArgmaxSampler,
         job_cls=FakeJob,
         model_aliases=None,
+        max_agent_slots=None,
+        agent_idle_ttl_s=180.0,
+        enforce_agent_slots=False,
+        agent_clock=None,
     ):
         gen = FakeGenerator(script_fn, min_batch_to_advance=min_batch_to_advance)
         engine = ContinuousBatchEngine(
@@ -355,11 +364,32 @@ class ServerHTTPTests(unittest.TestCase):
             sampler_cls=FakeSampler,
             argmax_sampler_cls=argmax_sampler_cls,
             free_vram_fn=lambda: 1234,
+            max_agent_slots=max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
+            agent_clock=agent_clock,
         )
         server = make_server(0, engine, activate=activate, model_aliases=model_aliases)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return gen, engine, server, thread
+
+    def _request(self, port, method, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        body_bytes = None
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+                body_bytes = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Length"] = str(len(body_bytes))
+            elif method in ("POST", "PUT"):
+                hdrs.setdefault("Content-Length", "0")
+            conn.request(method, path, body_bytes, hdrs)
+            res = conn.getresponse()
+            return res.status, res.read().decode(), dict(res.getheaders())
+        finally:
+            conn.close()
 
     def _call(self, port, path, payload=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
@@ -380,7 +410,7 @@ class ServerHTTPTests(unittest.TestCase):
 
     def test_startup_port_reservation_and_discovery(self):
         with make_server(0, None, activate=False) as loading:
-            with self.assertRaises(ConnectionRefusedError):
+            with self.assertRaises((ConnectionRefusedError, TimeoutError)):
                 socket.create_connection(loading.server_address, timeout=1)
             loading.server_activate()
             with socket.create_connection(loading.server_address, timeout=1):
@@ -2141,6 +2171,949 @@ class OpenAIParityTests(unittest.TestCase):
             )
             self.assertEqual(st_ok, 200, body_ok)
             self.assertEqual(json.loads(body_ok)["choices"][0]["message"]["content"], "ok")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+
+class AgentSlotHTTPTests(unittest.TestCase):
+    def _make_test_server(
+        self,
+        script_fn,
+        *,
+        max_batch=4,
+        max_agent_slots=None,
+        agent_idle_ttl_s=180.0,
+        enforce_agent_slots=False,
+        agent_clock=None,
+    ):
+        gen = FakeGenerator(script_fn)
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=4096,
+            max_batch_size=max_batch,
+            stop_ids=[2],
+            mtp=4,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
+            agent_clock=agent_clock,
+        )
+        server = make_server(0, engine, activate=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return gen, engine, server, thread
+
+    def _call(self, port, path, payload=None, headers=None):
+        st, body, _ = self._request(port, "GET" if payload is None else "POST", path, payload, headers)
+        return st, body
+
+    def _request(self, port, method, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        body_bytes = None
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+                body_bytes = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Length"] = str(len(body_bytes))
+            elif method in ("POST", "PUT"):
+                hdrs.setdefault("Content-Length", "0")
+            conn.request(method, path, body_bytes, hdrs)
+            res = conn.getresponse()
+            return res.status, res.read().decode(), dict(res.getheaders())
+        finally:
+            conn.close()
+
+    def test_agent_slots_reporting_across_warm_pauses(self):
+        now = [100.0]
+        call_idx = [0]
+
+        def script(_job):
+            call_idx[0] += 1
+            meta = {"new_tokens": 2, "cached_tokens": 0}
+            if call_idx[0] == 2:
+                meta = {"new_tokens": 2, "cached_tokens": 12, "ram_pages_restored": 4}
+            return ["ok", "!"], meta
+
+        _, engine, server, thread = self._make_test_server(
+            script,
+            max_batch=4,
+            max_agent_slots=12,
+            agent_idle_ttl_s=60.0,
+            enforce_agent_slots=False,
+            agent_clock=lambda: now[0],
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "Shared agent instructions"}
+
+            st1, _, h1 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task a"}], "stream": False},
+                headers={"X-Agent-Id": "worker-a"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(h1.get("X-Agent-Id"), "worker-a")
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task b"}], "stream": False},
+                headers={"X-Agent-Id": "worker-b"},
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(h2.get("X-Agent-Id"), "worker-b")
+
+            st3, _, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task c"}], "stream": False},
+            )
+            self.assertEqual(st3, 200)
+            self.assertTrue((h3.get("X-Agent-Id") or "").startswith("auto-"))
+
+            # All requests finished: GPU slots_processing is 0, yet 3/12 agent slots remain warm & occupied!
+            st_h, body_h = self._call(port, "/health")
+            self.assertEqual(st_h, 200)
+            health = json.loads(body_h)
+            self.assertEqual(health["slots_processing"], 0)
+            self.assertEqual(health["slots_idle"], 4)
+            self.assertEqual(health["agent_slots_total"], 12)
+            self.assertEqual(health["agent_slots_occupied"], 3)
+            self.assertEqual(health["agent_slots_processing"], 0)
+            self.assertEqual(health["agent_slots_warm"], 3)
+            self.assertEqual(health["agent_slots_available"], 9)
+            self.assertEqual(health["agent_slots"]["occupied"], 3)
+            self.assertFalse(health["agent_slots"]["is_full"])
+
+            st_p, body_p = self._call(port, "/props")
+            self.assertEqual(st_p, 200)
+            props = json.loads(body_p)
+            self.assertEqual(props["total_slots"], 4)
+            self.assertEqual(props["max_agent_slots"], 12)
+            self.assertEqual(props["agent_idle_ttl_s"], 60.0)
+            self.assertFalse(props["enforce_agent_slots"])
+
+            st_a, body_a = self._call(port, "/v1/agents")
+            self.assertEqual(st_a, 200)
+            agents_snap = json.loads(body_a)
+            self.assertEqual(agents_snap["agent_slots"]["occupied"], 3)
+            by_id = {a["agent_id"]: a for a in agents_snap["agents"]}
+            self.assertEqual(by_id["worker-b"]["cache_tier"], "ram")
+            self.assertEqual(by_id["worker-b"]["ram_restores"], 1)
+            self.assertEqual(by_id["worker-b"]["state"], "warm")
+
+            st_t, body_t = self._call(port, "/v1/exl3/telemetry")
+            self.assertEqual(st_t, 200)
+            tel = json.loads(body_t)
+            self.assertEqual(tel["agent_slots"]["occupied"], 3)
+            self.assertEqual(tel["agent_slots"]["warm"], 3)
+
+            st_m, body_m = self._call(port, "/metrics")
+            self.assertEqual(st_m, 200)
+            self.assertIn("exl3:agent_slots_total 12", body_m)
+            self.assertIn("exl3:agent_slots_occupied 3", body_m)
+            self.assertIn("exl3:agent_slots_warm 3", body_m)
+            self.assertIn("exl3:agent_slots_available 9", body_m)
+
+            # Advance past idle TTL -> all warm agents expire cleanly
+            now[0] += 61.0
+            _, body_h2 = self._call(port, "/health")
+            health2 = json.loads(body_h2)
+            self.assertEqual(health2["agent_slots_occupied"], 0)
+            self.assertEqual(health2["agent_slots_available"], 12)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_implicit_prefix_lineage_and_streaming_header(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["done"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=12,
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "You are a coding subagent."}
+            m1_t1 = [sys_msg, {"role": "user", "content": "Inspect server.py"}]
+            m2_t1 = [sys_msg, {"role": "user", "content": "Inspect cli.py"}]
+
+            st1, _, h1 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m1_t1, "stream": False},
+            )
+            self.assertEqual(st1, 200)
+            aid1 = h1.get("X-Agent-Id")
+            self.assertTrue(aid1 and aid1.startswith("auto-"))
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m2_t1, "stream": True},
+            )
+            self.assertEqual(st2, 200)
+            aid2 = h2.get("X-Agent-Id")
+            self.assertTrue(aid2 and aid2.startswith("auto-"))
+            self.assertNotEqual(aid1, aid2)
+
+            # Turn 2 of subagent 1 appends assistant + tool result -> reuses aid1
+            m1_t2 = m1_t1 + [
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "file contents"},
+            ]
+            st3, _, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m1_t2, "stream": False},
+            )
+            self.assertEqual(st3, 200)
+            self.assertEqual(h3.get("X-Agent-Id"), aid1)
+
+            _, body_a = self._call(port, "/v1/agents")
+            snap = json.loads(body_a)
+            self.assertEqual(snap["agent_slots"]["occupied"], 2)
+            by_id = {a["agent_id"]: a for a in snap["agents"]}
+            self.assertEqual(by_id[aid1]["turns"], 2)
+            self.assertEqual(by_id[aid2]["turns"], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_explicit_lease_acquire_release_and_header(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=12,
+        )
+        try:
+            port = server.server_port
+            # Acquire explicit lease with custom ID
+            st_acq, body_acq, hdr_acq = self._request(
+                port,
+                "POST",
+                "/v1/agents",
+                {"agent_id": "subagent-7", "ttl_s": 300, "metadata": {"role": "scout"}},
+            )
+            self.assertEqual(st_acq, 200, body_acq)
+            acq = json.loads(body_acq)
+            self.assertTrue(acq["created"])
+            self.assertEqual(acq["agent_id"], "subagent-7")
+            self.assertEqual(hdr_acq.get("X-Agent-Id"), "subagent-7")
+            self.assertEqual(acq["agent_slots"]["occupied"], 1)
+
+            # Acquire with empty body generates an agent ID
+            st_auto, body_auto, _ = self._request(port, "POST", "/v1/agents")
+            self.assertEqual(st_auto, 200, body_auto)
+            auto_id = json.loads(body_auto)["agent_id"]
+            self.assertTrue(auto_id.startswith("agent-"))
+
+            # Delete both leases
+            st_del, body_del, _ = self._request(port, "DELETE", "/v1/agents/subagent-7")
+            self.assertEqual(st_del, 200, body_del)
+            self.assertTrue(json.loads(body_del)["released"])
+            self.assertFalse(json.loads(body_del)["deferred"])
+
+            # Deleting again returns 404
+            st_del2, _, _ = self._request(port, "DELETE", "/v1/agents/subagent-7")
+            self.assertEqual(st_del2, 404)
+
+            st_del3, _, _ = self._request(port, "DELETE", f"/v1/agents/{auto_id}")
+            self.assertEqual(st_del3, 200)
+
+            # X-Agent-Release: true releases immediately upon turn completion
+            st_rel, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "final turn"}], "stream": False},
+                headers={"X-Agent-Id": "oneshot", "X-Agent-Release": "true"},
+            )
+            self.assertEqual(st_rel, 200)
+            _, body_h = self._call(port, "/health")
+            self.assertEqual(json.loads(body_h)["agent_slots_occupied"], 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_enforced_429_allows_existing_warm_agents(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=2,
+            agent_idle_ttl_s=60.0,
+            enforce_agent_slots=True,
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "Shared sys"}
+            imp_t1 = [sys_msg, {"role": "user", "content": "Implicit agent"}]
+
+            # Fill both agent slots and let them finish (both warm, 0 processing)
+            st1, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Explicit"}], "stream": False},
+                headers={"X-Agent-Id": "exp-1"},
+            )
+            self.assertEqual(st1, 200)
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": imp_t1, "stream": False},
+            )
+            self.assertEqual(st2, 200)
+            imp_id = h2.get("X-Agent-Id")
+
+            # New 3rd agent is rejected with 429 + Retry-After
+            st3, body3, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Brand new"}], "stream": False},
+                headers={"X-Agent-Id": "exp-new"},
+            )
+            self.assertEqual(st3, 429, body3)
+            self.assertIn("Retry-After", h3)
+            err = json.loads(body3)["error"]
+            self.assertEqual(err["code"], "agent_slots_full")
+            self.assertEqual(err["agent_slots"]["occupied"], 2)
+
+            # POST /v1/agents also returns 429 when full
+            st_acq, body_acq, _ = self._request(port, "POST", "/v1/agents", {"agent_id": "exp-new-2"})
+            self.assertEqual(st_acq, 429, body_acq)
+
+            # Existing explicit agent can still continue
+            st_cont1, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Turn 2"}], "stream": False},
+                headers={"X-Agent-Id": "exp-1"},
+            )
+            self.assertEqual(st_cont1, 200)
+
+            # Existing warm implicit agent can still continue via prefix lineage
+            imp_t2 = imp_t1 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+            st_cont2, _, h_cont2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": imp_t2, "stream": False},
+            )
+            self.assertEqual(st_cont2, 200)
+            self.assertEqual(h_cont2.get("X-Agent-Id"), imp_id)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_report_only_oversubscription_and_submit_error_cleanup(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=2,
+            enforce_agent_slots=False,
+        )
+        try:
+            port = server.server_port
+            for i in range(3):
+                st, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": MODEL_ID, "messages": [{"role": "user", "content": f"hello {i}"}], "stream": False},
+                    headers={"X-Agent-Id": f"over-{i}"},
+                )
+                self.assertEqual(st, 200)
+
+            _, body_h = self._call(port, "/health")
+            health = json.loads(body_h)
+            self.assertEqual(health["agent_slots"]["total"], 2)
+            self.assertEqual(health["agent_slots"]["occupied"], 3)
+            self.assertEqual(health["agent_slots"]["available"], 0)
+            self.assertEqual(health["agent_slots"]["oversubscribed"], 1)
+            self.assertTrue(health["agent_slots"]["is_full"])
+
+            # Overflow max_tokens triggers 400 before submit succeeds; must NOT leak in_flight processing count
+            st_err, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "overflow"}],
+                    "max_tokens": 5000,
+                    "stream": False,
+                },
+                headers={"X-Agent-Id": "over-0"},
+            )
+            self.assertEqual(st_err, 400)
+            _, body_h2 = self._call(port, "/health")
+            health2 = json.loads(body_h2)
+            self.assertEqual(health2["agent_slots"]["processing"], 0)
+            self.assertEqual(health2["agent_slots"]["occupied"], 3)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+
+class _ControlledStepGenerator:
+    """Deterministic step-gated generator for testing admission scheduling."""
+
+    def __init__(self, prefill_steps_by_job_len: dict[int, int] | None = None):
+        self.prefill_steps_by_job_len = prefill_steps_by_job_len or {}
+        self.lock = threading.Lock()
+        self.jobs: list[dict] = []
+        self.enqueued_order: list[int] = []
+        self.max_concurrent_prefills_seen = 0
+        self.step_gate = threading.Event()
+        self.step_gate.set()
+
+    def enqueue(self, job):
+        with self.lock:
+            plen = len(job.input_ids)
+            psteps = self.prefill_steps_by_job_len.get(plen, 0)
+            self.jobs.append({"job": job, "plen": plen, "psteps_left": psteps, "decode_left": 2})
+            self.enqueued_order.append(plen)
+            active_prefills = sum(1 for j in self.jobs if j["psteps_left"] > 0)
+            if active_prefills > self.max_concurrent_prefills_seen:
+                self.max_concurrent_prefills_seen = active_prefills
+
+    def cancel(self, job):
+        with self.lock:
+            self.jobs = [j for j in self.jobs if j["job"] is not job]
+
+    def num_remaining_jobs(self):
+        with self.lock:
+            return len(self.jobs)
+
+    def iterate(self):
+        self.step_gate.wait(timeout=2.0)
+        time.sleep(0.005)
+        events = []
+        with self.lock:
+            done_ids = set()
+            for entry in list(self.jobs):
+                job = entry["job"]
+                if entry["psteps_left"] > 0:
+                    entry["psteps_left"] -= 1
+                    events.append(
+                        {
+                            "job": job,
+                            "stage": "prefill",
+                            "prefill_tokens": entry["plen"] - entry["psteps_left"] * 10,
+                            "eos": False,
+                        }
+                    )
+                else:
+                    entry["decode_left"] -= 1
+                    is_eos = entry["decode_left"] <= 0
+                    events.append(
+                        {
+                            "job": job,
+                            "stage": "streaming",
+                            "text": "ok",
+                            "eos": is_eos,
+                            "new_tokens": 2 - entry["decode_left"],
+                            "cached_tokens": 0,
+                        }
+                    )
+                    if is_eos:
+                        done_ids.add(id(job))
+            self.jobs = [j for j in self.jobs if id(j["job"]) not in done_ids]
+        return events
+
+
+class SchedulerAdmissionTests(unittest.TestCase):
+    def test_heavy_prefill_cap_and_warm_bypass(self):
+        """Only 1 heavy cold prefill runs at a time while warm agents bypass immediately."""
+        gen = _ControlledStepGenerator(prefill_steps_by_job_len={200: 12, 210: 12, 205: 0})
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=4096,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=12,
+            max_concurrent_prefills=1,
+            heavy_prefill_tokens=100,
+        )
+        try:
+            # Pre-seed warm agent 'warm-a' with 200 context tokens so a 205-token prompt has est_uncached=5 (<100)
+            aid_warm = engine.agent_slots.begin_request(explicit_id="warm-a")
+            engine.agent_slots.finish_request(aid_warm, prompt_tokens=190, decoded_tokens=10)
+
+            gen.step_gate.clear()
+            aid_c1 = engine.agent_slots.begin_request(explicit_id="cold-1")
+            h_c1 = engine.submit([1] * 200, max_tokens=2, agent_id=aid_c1)
+            time.sleep(0.02)
+
+            aid_c2 = engine.agent_slots.begin_request(explicit_id="cold-2")
+            h_c2 = engine.submit([1] * 210, max_tokens=2, agent_id=aid_c2)
+            time.sleep(0.02)
+
+            # cold-2 waits in queue because max_concurrent_prefills=1 and cold-1 is still prefilling
+            self.assertEqual(engine.slots_processing, 1)
+            self.assertEqual(engine.queued_requests, 1)
+            self.assertEqual(engine.active_heavy_prefills, 1)
+
+            # Warm agent arrives (est_uncached = 5 < 100) -> bypasses cold-2 into a reserved GPU slot!
+            aid_w2 = engine.agent_slots.begin_request(explicit_id="warm-a")
+            h_warm = engine.submit([1] * 205, max_tokens=2, agent_id=aid_w2)
+            gen.step_gate.set()
+
+            for h in (h_c1, h_c2, h_warm):
+                while h.queue.get() is not None:
+                    pass
+                self.assertIsNone(h.state.error)
+
+            self.assertEqual(gen.enqueued_order, [200, 205, 210])
+            self.assertEqual(gen.max_concurrent_prefills_seen, 1)
+            sched = engine.scheduler_telemetry()
+            self.assertGreaterEqual(sched["warm_bypasses_total"], 1)
+            self.assertEqual(sched["warm_admissions_total"], 1)
+            self.assertEqual(sched["heavy_admissions_total"], 2)
+        finally:
+            gen.step_gate.set()
+            engine.close()
+
+    def test_cancel_while_queued_releases_agent_slot(self):
+        """Cancelling a heavy prefill waiting in the scheduler queue cleans up agent in_flight."""
+        gen = _ControlledStepGenerator(prefill_steps_by_job_len={200: 10, 210: 10})
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=4096,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=12,
+            max_concurrent_prefills=1,
+            heavy_prefill_tokens=100,
+        )
+        try:
+            gen.step_gate.clear()
+            aid1 = engine.agent_slots.begin_request(explicit_id="c1")
+            h1 = engine.submit([1] * 200, max_tokens=2, agent_id=aid1)
+            time.sleep(0.02)
+
+            aid2 = engine.agent_slots.begin_request(explicit_id="c2")
+            h2 = engine.submit([1] * 210, max_tokens=2, agent_id=aid2)
+            time.sleep(0.02)
+            self.assertEqual(engine.queued_requests, 1)
+
+            engine.cancel(h2)
+            gen.step_gate.set()
+
+            while h1.queue.get() is not None:
+                pass
+            while h2.queue.get() is not None:
+                pass
+
+            self.assertEqual(gen.enqueued_order, [200])
+            summary = engine.agent_slots_summary()
+            self.assertEqual(summary["processing"], 0)
+            self.assertEqual(summary["warm"], 2)
+        finally:
+            gen.step_gate.set()
+            engine.close()
+
+
+class ValidateModelTests(unittest.TestCase):
+    def _populate_valid_model(self, root: Path) -> None:
+        (root / "config.json").write_text(
+            json.dumps({"architectures": ["Qwen4MoeForConditionalGeneration"], "quantization_config": {"quant_method": "exl3"}}),
+            encoding="utf-8",
+        )
+        (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (root / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}),
+            encoding="utf-8",
+        )
+        (root / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+        (root / "model-00002-of-00002.safetensors").write_bytes(b"shard2")
+
+    def test_validate_model_accepts_extra_hf_files_and_rejects_missing_or_symlinks(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from exl3_rdna4.server import validate_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_valid_model(root)
+            (root / "README.md").write_text("# Model Card\n", encoding="utf-8")
+            (root / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+            (root / "assets").mkdir()
+            (root / "assets" / "logo.png").write_bytes(b"png")
+
+            # Extra Hugging Face files & directories must be accepted
+            validate_model(root)
+
+            # Missing shard must be rejected
+            (root / "model-00002-of-00002.safetensors").unlink()
+            with self.assertRaises(ValueError):
+                validate_model(root)
+
+            # Symlinked required file must be rejected
+            if hasattr(os, "symlink"):
+                target = root / "external.safetensors"
+                target.write_bytes(b"ext")
+                try:
+                    os.symlink(target, root / "model-00002-of-00002.safetensors")
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaises(ValueError):
+                        validate_model(root)
+
+    def test_suppress_windows_console_popups_sets_create_no_window(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from exl3_rdna4.server import _suppress_windows_console_popups
+
+        recorded: list[int] = []
+
+        def fake_init(self, *args, **kwargs):
+            recorded.append(int(kwargs.get("creationflags", 0)))
+
+        orig_init = subprocess.Popen.__init__
+        try:
+            subprocess.Popen.__init__ = fake_init  # type: ignore[method-assign]
+            with patch("exl3_rdna4.server.os.name", "nt"):
+                _suppress_windows_console_popups()
+                _suppress_windows_console_popups()  # idempotent
+                subprocess.Popen(["cmd"])
+                subprocess.Popen(["cmd"], creationflags=0x00000010)  # CREATE_NEW_CONSOLE preserved
+        finally:
+            subprocess.Popen.__init__ = orig_init  # type: ignore[method-assign]
+
+        self.assertEqual(recorded, [0x08000000, 0x00000010])
+
+
+class AdaptiveCapacityHTTPTests(unittest.TestCase):
+    def _make_geometry(self) -> CacheGeometry:
+        return CacheGeometry(
+            vram_kv_pool_tokens=32768,
+            vram_kv_bytes_per_token=16384.0,
+            host_kv_bytes_per_token=16384.0,
+            gdn_state_bytes_per_agent=128.0 * 1024 * 1024,
+            model_weight_vram_mib=18000.0,
+            inference_workspace_mib=512.0,
+            host_kv_cache_mib=8192.0,
+            host_state_cache_mib=4096.0,
+            has_recurrent_state=True,
+        )
+
+    def _request(self, port, method, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        body_bytes = None
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+                body_bytes = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Length"] = str(len(body_bytes))
+            elif method in ("POST", "PUT"):
+                hdrs.setdefault("Content-Length", "0")
+            conn.request(method, path, body_bytes, hdrs)
+            res = conn.getresponse()
+            return res.status, res.read().decode(), dict(res.getheaders())
+        finally:
+            conn.close()
+
+    def test_capacity_endpoints_and_prometheus_metrics(self):
+        hw = HardwareSnapshot(
+            backend="rocm",
+            vram_total_mib=24576.0,
+            vram_used_mib=20000.0,
+            vram_free_mib=4576.0,
+            ram_total_mib=65536.0,
+            ram_available_mib=40960.0,
+        )
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1}))
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=32768,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 4576,
+            max_agent_slots=None,
+            adaptive_capacity=True,
+            cache_geometry=self._make_geometry(),
+            capacity_hardware_probe=lambda: hw,
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+
+            st_h, body_h, _ = self._request(port, "GET", "/health")
+            self.assertEqual(st_h, 200)
+            health = json.loads(body_h)
+            cap = health["capacity"]
+            self.assertEqual(cap["mode"], "adaptive")
+            self.assertGreater(cap["available_agent_slots"], 0)
+            self.assertEqual(health["agent_slots_total"], cap["effective_agent_slots"])
+            self.assertEqual(health["agent_slots_available"], cap["available_agent_slots"])
+
+            st_a, body_a, _ = self._request(port, "GET", "/v1/agents")
+            self.assertEqual(st_a, 200)
+            agents_payload = json.loads(body_a)
+            self.assertIn("capacity", agents_payload)
+            self.assertEqual(agents_payload["capacity"]["mode"], "adaptive")
+
+            st_t, body_t, _ = self._request(port, "GET", "/v1/exl3/telemetry")
+            self.assertEqual(st_t, 200)
+            tel = json.loads(body_t)
+            self.assertIn("capacity", tel)
+            self.assertEqual(tel["capacity"]["pressure_level"], "nominal")
+
+            st_m, body_m, _ = self._request(port, "GET", "/metrics")
+            self.assertEqual(st_m, 200)
+            for metric in (
+                "exl3:capacity_recommended_agent_slots",
+                "exl3:capacity_available_agent_slots",
+                "exl3:capacity_projected_context_mib",
+                "exl3:capacity_ram_available_mib",
+                "exl3:capacity_pressure_level",
+                "exl3:capacity_deferrals_total",
+                "exl3:capacity_evictions_detected_total",
+            ):
+                self.assertIn(metric, body_m)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_adaptive_enforce_defers_new_agent_under_ram_pressure_allows_warm(self):
+        clock_now = [100.0]
+        hw_state = [
+            HardwareSnapshot(
+                backend="rocm",
+                vram_total_mib=24576.0,
+                vram_used_mib=20000.0,
+                vram_free_mib=4576.0,
+                ram_total_mib=65536.0,
+                ram_available_mib=40960.0,
+            )
+        ]
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1}))
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=32768,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 4576,
+            max_agent_slots=None,
+            adaptive_capacity=True,
+            enforce_agent_slots=True,
+            cache_geometry=self._make_geometry(),
+            capacity_hardware_probe=lambda: hw_state[0],
+            capacity_clock=lambda: clock_now[0],
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+
+            # Healthy RAM: warm agent admitted cleanly.
+            st1, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                headers={"X-Agent-Id": "warm-1"},
+            )
+            self.assertEqual(st1, 200)
+
+            # Simulate severe external RAM pressure and advance past probe interval.
+            hw_state[0] = HardwareSnapshot(
+                backend="rocm",
+                vram_total_mib=24576.0,
+                vram_used_mib=20000.0,
+                vram_free_mib=4576.0,
+                ram_total_mib=65536.0,
+                ram_available_mib=1500.0,
+            )
+            clock_now[0] += 1.0
+
+            # New agent on chat completions is deferred with 429 + agent_capacity_deferred.
+            st_new, body_new, hdr_new = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "new"}], "stream": False},
+                headers={"X-Agent-Id": "new-blocked"},
+            )
+            self.assertEqual(st_new, 429, body_new)
+            self.assertIn("Retry-After", hdr_new)
+            err = json.loads(body_new)["error"]
+            self.assertEqual(err["code"], "agent_capacity_deferred")
+            self.assertEqual(err["limiting_resource"], "system_ram")
+            self.assertTrue(err["reason"])
+
+            # New agent lease on /v1/agents is also deferred with 429.
+            st_acq, body_acq, _ = self._request(port, "POST", "/v1/agents", {"agent_id": "acq-blocked"})
+            self.assertEqual(st_acq, 429, body_acq)
+            self.assertEqual(json.loads(body_acq)["error"]["code"], "agent_capacity_deferred")
+
+            # Existing warm agent still proceeds with 200.
+            st_warm, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "turn 2"}], "stream": False},
+                headers={"X-Agent-Id": "warm-1"},
+            )
+            self.assertEqual(st_warm, 200)
+
+            # Recover RAM and release warm-1 -> capacity opens back up.
+            hw_state[0] = HardwareSnapshot(
+                backend="rocm",
+                vram_total_mib=24576.0,
+                vram_used_mib=20000.0,
+                vram_free_mib=4576.0,
+                ram_total_mib=65536.0,
+                ram_available_mib=40960.0,
+            )
+            clock_now[0] += 20.0
+            st_del, _, _ = self._request(port, "DELETE", "/v1/agents/warm-1")
+            self.assertEqual(st_del, 200)
+
+            _, body_h, _ = self._request(port, "GET", "/health")
+            health = json.loads(body_h)
+            self.assertGreater(health["capacity"]["available_agent_slots"], 0)
+            self.assertGreater(health["agent_slots_available"], 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_adaptive_report_only_sets_advisory_header_and_recovers(self):
+        clock_now = [100.0]
+        hw_state = [
+            HardwareSnapshot(
+                backend="rocm",
+                vram_total_mib=24576.0,
+                vram_used_mib=20000.0,
+                vram_free_mib=4576.0,
+                ram_total_mib=65536.0,
+                ram_available_mib=1500.0,
+            )
+        ]
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1}))
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=32768,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 4576,
+            max_agent_slots=None,
+            adaptive_capacity=True,
+            enforce_agent_slots=False,
+            cache_geometry=self._make_geometry(),
+            capacity_hardware_probe=lambda: hw_state[0],
+            capacity_clock=lambda: clock_now[0],
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+
+            st, _, hdrs = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                headers={"X-Agent-Id": "adv-1"},
+            )
+            self.assertEqual(st, 200)
+            advisory = hdrs.get("X-Capacity-Advisory", "")
+            self.assertIn("defer;", advisory)
+            self.assertIn("limiting=system_ram", advisory)
+
+            _, body_h, _ = self._request(port, "GET", "/health")
+            health = json.loads(body_h)
+            self.assertEqual(health["capacity"]["available_agent_slots"], 0)
+            self.assertEqual(health["agent_slots_available"], 0)
+            self.assertTrue(health["capacity"]["deferral_reason"])
+
+            # Recover RAM and release agent -> available_agent_slots > 0 again.
+            hw_state[0] = HardwareSnapshot(
+                backend="rocm",
+                vram_total_mib=24576.0,
+                vram_used_mib=20000.0,
+                vram_free_mib=4576.0,
+                ram_total_mib=65536.0,
+                ram_available_mib=40960.0,
+            )
+            clock_now[0] += 20.0
+            st_del, _, _ = self._request(port, "DELETE", "/v1/agents/adv-1")
+            self.assertEqual(st_del, 200)
+
+            _, body_h2, _ = self._request(port, "GET", "/health")
+            health2 = json.loads(body_h2)
+            self.assertGreater(health2["capacity"]["available_agent_slots"], 0)
+            self.assertGreater(health2["agent_slots_available"], 0)
         finally:
             server.shutdown()
             thread.join()

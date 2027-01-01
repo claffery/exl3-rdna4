@@ -32,10 +32,15 @@ runtime = [
     "safetensors>=0.3.2",
     "tokenizers>=0.21.1",
     "ninja",
+    "pillow>=10.0.0",
+    "llguidance>=0.7.0",
 ]
 dev = [
     "pytest>=8.0",
 ]
+
+[project.scripts]
+exl3-rdna4-server = "exl3_rdna4.server:main"
 
 [project.urls]
 Homepage = "https://github.com/claffery/exl3-rdna4"

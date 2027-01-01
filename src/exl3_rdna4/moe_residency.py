@@ -15,6 +15,8 @@ Design guarantees:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gc
 import gzip
@@ -190,16 +192,23 @@ class ResidencyConfig:
             raise ValueError(f"per_layer_reserved must be >= 0, got {self.per_layer_reserved}")
 
 
-def _is_moe_layer(mod: Any) -> bool:
-    return (
-        getattr(mod, "bc", None) is not None
-        and getattr(mod, "multi_up", None) is not None
+def _is_moe_layer(mod: Any, pre_load: bool = False) -> bool:
+    has_experts = (
+        getattr(mod, "num_experts", None) is not None
         and getattr(mod, "ups", None) is not None
         and getattr(mod, "downs", None) is not None
+        and len(getattr(mod, "ups", ())) > 0
+    )
+    if pre_load:
+        return has_experts
+    return (
+        has_experts
+        and getattr(mod, "bc", None) is not None
+        and getattr(mod, "multi_up", None) is not None
     )
 
 
-def _discover_moe_layers(model: Any) -> list[Any]:
+def _discover_moe_layers(model: Any, pre_load: bool = False) -> list[Any]:
     """Recursively find all BlockSparseMLP-like modules in deterministic layer order."""
     found: list[Any] = []
     seen: set[int] = set()
@@ -208,7 +217,7 @@ def _discover_moe_layers(model: Any) -> list[Any]:
         if obj is None or id(obj) in seen:
             return
         seen.add(id(obj))
-        if _is_moe_layer(obj):
+        if _is_moe_layer(obj, pre_load=pre_load):
             found.append(obj)
             return
         children = getattr(obj, "modules", None)
@@ -319,8 +328,28 @@ class MoEExpertResidencyManager:
         self.vram_reclaimed_mib = 0.0
         self.pinned_ram_mib = 0.0
 
+        self.attach_info: dict[str, Any] | None = None
+        self.streaming_attach_info: dict[str, Any] | None = None
+        self._reset_streaming_state()
+
         self._stats: dict[str, Any] = {}
         self.reset_stats()
+
+    def _reset_streaming_state(self) -> None:
+        self._stream_active = False
+        self._stream_initialized = False
+        self._stream_layers: list[Any] = []
+        self._stream_processed: set[int] = set()
+        self._stream_use_cpp = False
+        self._stream_cpp_cls: Any = None
+        self._stream_use_pin = False
+        self._stream_total_host_bytes = 0
+        self._stream_host_row = 0
+        self._stream_expert_slot_init: torch.Tensor | None = None
+        self._stream_expert_host_idx: torch.Tensor | None = None
+
+    def _discover_moe_layers(self, model: Any, pre_load: bool = False) -> list[Any]:
+        return _discover_moe_layers(model, pre_load=pre_load)
 
     def _free_vram_mib(self) -> float:
         if not self.is_cuda:
@@ -340,32 +369,21 @@ class MoEExpertResidencyManager:
         except RuntimeError:
             return 0.0
 
-    def attach(self, model: Any) -> dict[str, Any]:
-        """Attach to all BlockSparseMLP layers, offload cold experts, and allocate pool."""
-        if self.attached:
-            raise RuntimeError("MoEExpertResidencyManager is already attached")
-
-        layers = _discover_moe_layers(model)
-        if not layers:
-            raise RuntimeError("No BlockSparseMLP layers found to attach")
-
+    def _init_residency_plan(self, layers: list[Any], sample_layer: Any) -> None:
+        """Compute pack layout, pinned/offloaded split, and host slab allocation."""
         self.layers = layers
         self.num_layers = len(layers)
         self.layer_names = [
             str(getattr(layer, "key", f"model.layers.{i}.mlp"))
             for i, layer in enumerate(layers)
         ]
-        self.num_experts = int(getattr(layers[0], "num_experts", len(layers[0].ups)))
+        self.num_experts = int(getattr(sample_layer, "num_experts", len(sample_layer.ups)))
 
-        sample_tensors = _expert_tensors_9(layers[0], 0)
+        sample_tensors = _expert_tensors_9(sample_layer, 0)
         self.device = sample_tensors[0].device
         self.is_cuda = self.device.type == "cuda"
         self.tensor_nbytes9 = tuple(int(t.numel() * t.element_size()) for t in sample_tensors)
         self.offsets9, self.packed_bytes = compute_expert_pack_layout(self.tensor_nbytes9, ALIGN_BYTES)
-
-        if self.is_cuda:
-            torch.cuda.synchronize(self.device)
-        self.vram_before_mib = self._used_vram_mib()
 
         # Load priors from shadow state (if available)
         priors = load_shadow_priors(
@@ -402,7 +420,6 @@ class MoEExpertResidencyManager:
                     else max(self.num_experts, total_vram_slots)
                 )
                 pool_slots = min(total_experts, max(self.num_experts, pool_slots))
-                pinned_total = 0
                 pinned_mask = [[False] * self.num_experts for _ in range(self.num_layers)]
             elif policy == "static_pin":
                 # Keep minimal staging pool (<= num_experts) and pin maximum hot experts!
@@ -459,12 +476,6 @@ class MoEExpertResidencyManager:
             self._layer_reserved = [0] * self.num_layers
         self._layer_slot_count = [0] * self.num_layers
 
-        # PHASE A: Offload cold experts to packed host RAM AND compact pinned experts
-        # into per-layer contiguous GPU slabs so ALL original scattered expert allocations
-        # are released -> zero PyTorch caching-allocator segment fragmentation!
-        # When C++ GPU-autonomous residency is active, allocate ONE contiguous host_slab
-        # so BC_MoEResidencyManager registers it once with hipHostRegisterMapped for
-        # zero-copy GPU int4 fills at 12.5-14.3 GB/s (no CPU syncs!).
         use_cpp_candidate = (
             self.is_cuda
             and 0 < self.pool_slots <= 4096
@@ -483,114 +494,135 @@ class MoEExpertResidencyManager:
                 cpp_cls = None
         use_cpp = cpp_cls is not None
 
-        use_pin = self.is_cuda and self.config.pin_memory and not use_cpp
-        total_host_bytes = 0
+        self._stream_use_cpp = use_cpp
+        self._stream_cpp_cls = cpp_cls
+        self._stream_use_pin = self.is_cuda and self.config.pin_memory and not use_cpp
+        self._stream_total_host_bytes = 0
+        self._stream_host_row = 0
+        self.host_packed.clear()
         self.pinned_slabs = [None] * self.num_layers
         self._host_slab = None
-        expert_slot_init = torch.full((self.num_layers, self.num_experts), -2, dtype=torch.int16)
-        expert_host_idx = torch.full((self.num_layers, self.num_experts), -1, dtype=torch.int32)
+        self._stream_expert_slot_init = torch.full(
+            (self.num_layers, self.num_experts), -2, dtype=torch.int16
+        )
+        self._stream_expert_host_idx = torch.full(
+            (self.num_layers, self.num_experts), -1, dtype=torch.int32
+        )
         if use_cpp:
             self._host_slab = torch.empty((self.offloaded_total, self.packed_bytes), dtype=torch.uint8)
-        host_row = 0
 
-        for l_idx, layer in enumerate(self.layers):
-            gated = bool(getattr(layer, "gated", True)) and len(getattr(layer, "gates", ())) == self.num_experts
-            pinned_ids = [e for e in range(self.num_experts) if self.is_pinned[l_idx][e]]
-            offloaded_ids = [e for e in range(self.num_experts) if not self.is_pinned[l_idx][e]]
+    def _process_layer_residency(
+        self,
+        l_idx: int,
+        layer: Any,
+        empty_cache_immediately: bool = False,
+    ) -> None:
+        """Offload cold experts, compact pinned experts, and release raw scattered tensors for one layer."""
+        gated = bool(getattr(layer, "gated", True)) and len(getattr(layer, "gates", ())) == self.num_experts
+        pinned_ids = [e for e in range(self.num_experts) if self.is_pinned[l_idx][e]]
+        offloaded_ids = [e for e in range(self.num_experts) if not self.is_pinned[l_idx][e]]
+        use_cpp = self._stream_use_cpp
+        use_pin = self._stream_use_pin
 
-            # 1) Copy offloaded experts to host RAM (contiguous slab for C++ mapped zero-copy, or pinned per-expert)
-            for e in offloaded_ids:
-                tensors = _expert_tensors_9(layer, e)
-                if use_cpp and self._host_slab is not None:
-                    host_buf = self._host_slab[host_row]
-                    expert_slot_init[l_idx, e] = -1
-                    expert_host_idx[l_idx, e] = host_row
-                    host_row += 1
+        # 1) Copy offloaded experts to host RAM (contiguous slab for C++ mapped zero-copy, or pinned per-expert)
+        for e in offloaded_ids:
+            tensors = _expert_tensors_9(layer, e)
+            if use_cpp and self._host_slab is not None:
+                host_buf = self._host_slab[self._stream_host_row]
+                if self._stream_expert_slot_init is not None:
+                    self._stream_expert_slot_init[l_idx, e] = -1
+                if self._stream_expert_host_idx is not None:
+                    self._stream_expert_host_idx[l_idx, e] = self._stream_host_row
+                self._stream_host_row += 1
+            else:
+                host_buf = torch.empty(
+                    (self.packed_bytes,),
+                    dtype=torch.uint8,
+                    pin_memory=use_pin,
+                )
+            for j, t in enumerate(tensors):
+                off = self.offsets9[j]
+                nb = self.tensor_nbytes9[j]
+                raw_u8 = t.detach().contiguous().view(torch.uint8).reshape(-1)
+                if raw_u8.device.type == "cuda":
+                    host_buf[off : off + nb].copy_(raw_u8.cpu())
                 else:
-                    host_buf = torch.empty(
-                        (self.packed_bytes,),
-                        dtype=torch.uint8,
-                        pin_memory=use_pin,
-                    )
+                    host_buf[off : off + nb].copy_(raw_u8)
+            self.host_packed[(l_idx, e)] = host_buf
+            self._stream_total_host_bytes += self.packed_bytes
+
+        # 2) Compact pinned experts into ONE contiguous GPU slab per layer and patch their ptrs
+        bc = getattr(layer, "bc", None)
+        if self.config.compact_pinned and pinned_ids:
+            slab = torch.empty(
+                (len(pinned_ids), self.packed_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            slab_base = int(slab.data_ptr())
+            pin_ptrs9 = np.empty((len(pinned_ids), NUM_RAW_TENSORS_PER_EXPERT), dtype=np.int64)
+            offsets_np = np.asarray(self.offsets9, dtype=np.int64)
+            for idx_p, e in enumerate(pinned_ids):
+                tensors = _expert_tensors_9(layer, e)
+                row = slab[idx_p]
                 for j, t in enumerate(tensors):
                     off = self.offsets9[j]
                     nb = self.tensor_nbytes9[j]
-                    raw_u8 = t.detach().contiguous().view(torch.uint8).reshape(-1)
-                    if raw_u8.device.type == "cuda":
-                        host_buf[off : off + nb].copy_(raw_u8.cpu())
-                    else:
-                        host_buf[off : off + nb].copy_(raw_u8)
-                self.host_packed[(l_idx, e)] = host_buf
-                total_host_bytes += self.packed_bytes
-
-            # 2) Compact pinned experts into ONE contiguous GPU slab per layer and patch their ptrs
-            if self.config.compact_pinned and pinned_ids:
-                slab = torch.empty(
-                    (len(pinned_ids), self.packed_bytes),
-                    dtype=torch.uint8,
-                    device=self.device,
-                )
-                slab_base = int(slab.data_ptr())
-                pin_ptrs9 = np.empty((len(pinned_ids), NUM_RAW_TENSORS_PER_EXPERT), dtype=np.int64)
-                offsets_np = np.asarray(self.offsets9, dtype=np.int64)
-                for idx_p, e in enumerate(pinned_ids):
-                    tensors = _expert_tensors_9(layer, e)
-                    row = slab[idx_p]
-                    for j, t in enumerate(tensors):
-                        off = self.offsets9[j]
-                        nb = self.tensor_nbytes9[j]
-                        row[off : off + nb].copy_(t.detach().contiguous().view(torch.uint8).reshape(-1))
-                    pin_ptrs9[idx_p] = (slab_base + idx_p * self.packed_bytes) + offsets_np
-                self.pinned_slabs[l_idx] = slab
-                layer.bc.patch_expert_ptrs(
+                    row[off : off + nb].copy_(t.detach().contiguous().view(torch.uint8).reshape(-1))
+                pin_ptrs9[idx_p] = (slab_base + idx_p * self.packed_bytes) + offsets_np
+            self.pinned_slabs[l_idx] = slab
+            if bc is not None:
+                bc.patch_expert_ptrs(
                     torch.tensor(pinned_ids, dtype=torch.int64),
                     torch.from_numpy(pin_ptrs9),
                 )
-                recon = getattr(layer, "batch_recon", None)
-                if recon is not None and recon is not False:
-                    ids_arr = np.asarray(pinned_ids, dtype=np.int64)
-                    ptr_tables_h = getattr(recon, "ptr_tables_h", None)
-                    if isinstance(ptr_tables_h, tuple) and len(ptr_tables_h) == 3:
-                        tg, tu, td = ptr_tables_h
-                        if tg is not None:
-                            tg[ids_arr] = pin_ptrs9[:, 0]
-                        if tu is not None:
-                            tu[ids_arr] = pin_ptrs9[:, 3]
-                        if td is not None:
-                            td[ids_arr] = pin_ptrs9[:, 6]
-                    scale_ptrs_h = getattr(recon, "scale_ptrs_h", None)
-                    if isinstance(scale_ptrs_h, dict):
-                        if "g" in scale_ptrs_h:
-                            scale_ptrs_h["g"][0][ids_arr] = pin_ptrs9[:, 1]
-                            scale_ptrs_h["g"][1][ids_arr] = pin_ptrs9[:, 2]
-                        if "u" in scale_ptrs_h:
-                            scale_ptrs_h["u"][0][ids_arr] = pin_ptrs9[:, 4]
-                            scale_ptrs_h["u"][1][ids_arr] = pin_ptrs9[:, 5]
-                        if "d" in scale_ptrs_h:
-                            scale_ptrs_h["d"][0][ids_arr] = pin_ptrs9[:, 7]
-                            scale_ptrs_h["d"][1][ids_arr] = pin_ptrs9[:, 8]
+            recon = getattr(layer, "batch_recon", None)
+            if recon is not None and recon is not False:
+                ids_arr = np.asarray(pinned_ids, dtype=np.int64)
+                ptr_tables_h = getattr(recon, "ptr_tables_h", None)
+                if isinstance(ptr_tables_h, tuple) and len(ptr_tables_h) == 3:
+                    tg, tu, td = ptr_tables_h
+                    if tg is not None:
+                        tg[ids_arr] = pin_ptrs9[:, 0]
+                    if tu is not None:
+                        tu[ids_arr] = pin_ptrs9[:, 3]
+                    if td is not None:
+                        td[ids_arr] = pin_ptrs9[:, 6]
+                scale_ptrs_h = getattr(recon, "scale_ptrs_h", None)
+                if isinstance(scale_ptrs_h, dict):
+                    if "g" in scale_ptrs_h:
+                        scale_ptrs_h["g"][0][ids_arr] = pin_ptrs9[:, 1]
+                        scale_ptrs_h["g"][1][ids_arr] = pin_ptrs9[:, 2]
+                    if "u" in scale_ptrs_h:
+                        scale_ptrs_h["u"][0][ids_arr] = pin_ptrs9[:, 4]
+                        scale_ptrs_h["u"][1][ids_arr] = pin_ptrs9[:, 5]
+                    if "d" in scale_ptrs_h:
+                        scale_ptrs_h["d"][0][ids_arr] = pin_ptrs9[:, 7]
+                        scale_ptrs_h["d"][1][ids_arr] = pin_ptrs9[:, 8]
 
-            # 3) Release Python & C++ refs for offloaded experts (and ALL experts if compacted!)
-            to_release = list(range(self.num_experts)) if self.config.compact_pinned else offloaded_ids
-            for e in to_release:
-                projs = (layer.gates[e], layer.ups[e], layer.downs[e]) if gated else (layer.ups[e], layer.downs[e])
-                for lin in projs:
-                    inner = getattr(lin, "inner", None)
-                    if inner is not None:
-                        inner.trellis = None
-                        inner.suh = None
-                        inner.svh = None
-                        inner.bc = None
+        # 3) Release Python & C++ refs for offloaded experts (and ALL experts if compacted!)
+        to_release = list(range(self.num_experts)) if self.config.compact_pinned else offloaded_ids
+        for e in to_release:
+            projs = (layer.gates[e], layer.ups[e], layer.downs[e]) if gated else (layer.ups[e], layer.downs[e])
+            for lin in projs:
+                inner = getattr(lin, "inner", None)
+                if inner is not None:
+                    inner.trellis = None
+                    inner.suh = None
+                    inner.svh = None
+                    inner.bc = None
 
-            if to_release and hasattr(layer.bc, "release_expert_refs"):
-                layer.bc.release_expert_refs(to_release)
+        if to_release and bc is not None and hasattr(bc, "release_expert_refs"):
+            bc.release_expert_refs(to_release)
 
-            # Periodically flush freed segments so per-layer compaction never spikes peak VRAM
-            if self.is_cuda and (l_idx % 4 == 3):
-                gc.collect()
-                torch.cuda.empty_cache()
+        # Periodically (or immediately during streaming load) flush freed segments so peak VRAM stays minimal
+        if self.is_cuda and (empty_cache_immediately or (l_idx % 4 == 3)):
+            gc.collect()
+            torch.cuda.empty_cache()
 
-        self.pinned_ram_mib = float(total_host_bytes / (1024 ** 2))
+    def _finalize_residency_attach(self) -> dict[str, Any]:
+        """Allocate shared dynamic GPU pool, bind C++ residency manager if enabled, and attach hooks."""
+        self.pinned_ram_mib = float(self._stream_total_host_bytes / (1024 ** 2))
 
         # Reclaim freed VRAM BEFORE allocating the dynamic pool slab (prevents load-time OOM!)
         gc.collect()
@@ -640,18 +672,25 @@ class MoEExpertResidencyManager:
 
         # Attach hooks onto every MoE layer (and optionally bind C++ zero-sync GPU residency engine)
         self._cpp_mgr = None
-        if use_cpp and cpp_cls is not None and self.pool is not None and self._host_slab is not None:
-            self._cpp_mgr = cpp_cls(
+        if (
+            self._stream_use_cpp
+            and self._stream_cpp_cls is not None
+            and self.pool is not None
+            and self._host_slab is not None
+            and self._stream_expert_slot_init is not None
+            and self._stream_expert_host_idx is not None
+        ):
+            self._cpp_mgr = self._stream_cpp_cls(
                 self.num_layers,
                 self.num_experts,
                 self.pool_slots,
                 self.packed_bytes,
                 list(self.offsets9),
                 self.pool,
-                expert_slot_init,
+                self._stream_expert_slot_init,
                 torch.tensor(self._layer_reserved, dtype=torch.int32),
                 self._host_slab,
-                expert_host_idx,
+                self._stream_expert_host_idx,
                 int(self.config.prefill_bsz_threshold),
                 bool(self._prefill_isolate),
             )
@@ -667,7 +706,7 @@ class MoEExpertResidencyManager:
         self.vram_reclaimed_mib = self.vram_before_mib - self.vram_after_mib
         self.reset_stats()
 
-        return {
+        summary = {
             "policy": self.config.policy,
             "vram_budget_gib": self.config.vram_budget_gib,
             "num_layers": self.num_layers,
@@ -688,6 +727,160 @@ class MoEExpertResidencyManager:
             "vram_reclaimed_mib": round(self.vram_reclaimed_mib, 2),
             "priors_loaded": self._priors_loaded,
         }
+        self.attach_info = summary
+        return summary
+
+    def attach(self, model: Any) -> dict[str, Any]:
+        """Attach to all BlockSparseMLP layers, offload cold experts, and allocate pool."""
+        if self.attached:
+            raise RuntimeError("MoEExpertResidencyManager is already attached")
+
+        layers = self._discover_moe_layers(model, pre_load=False)
+        if not layers:
+            raise RuntimeError("No BlockSparseMLP layers found to attach")
+
+        sample_tensors = _expert_tensors_9(layers[0], 0)
+        self.device = sample_tensors[0].device
+        self.is_cuda = self.device.type == "cuda"
+        if self.is_cuda:
+            torch.cuda.synchronize(self.device)
+        self.vram_before_mib = self._used_vram_mib()
+
+        self._init_residency_plan(layers, layers[0])
+        for l_idx, layer in enumerate(self.layers):
+            self._process_layer_residency(l_idx, layer, empty_cache_immediately=False)
+
+        return self._finalize_residency_attach()
+
+    def _process_streamed_layer(self, l_idx: int, layer: Any) -> None:
+        if l_idx in self._stream_processed:
+            return
+        if not self._stream_initialized:
+            self._init_residency_plan(self._stream_layers, layer)
+            self._stream_initialized = True
+        self._process_layer_residency(l_idx, layer, empty_cache_immediately=True)
+        self._stream_processed.add(l_idx)
+
+    @contextmanager
+    def streaming_load(self, model: Any, device: torch.device | str) -> Iterator[MoEExpertResidencyManager]:
+        """Stream-offload each MoE layer during `model.load()` to avoid full-model peak VRAM."""
+        if self.attached:
+            raise RuntimeError("MoEExpertResidencyManager is already attached")
+        if self._stream_active:
+            raise RuntimeError("streaming_load is already active")
+
+        layers = self._discover_moe_layers(model, pre_load=True)
+        if not layers:
+            raise RuntimeError("No BlockSparseMLP layers found to stream-load")
+
+        self._reset_streaming_state()
+        self._stream_active = True
+        self._stream_layers = layers
+        self.device = torch.device(device)
+        self.is_cuda = self.device.type == "cuda"
+        if self.is_cuda:
+            torch.cuda.synchronize(self.device)
+        self.vram_before_mib = self._used_vram_mib()
+
+        cfg = getattr(model, "config", None)
+        stc = getattr(cfg, "stc", None) if cfg is not None else None
+        in_deferred = False
+        pending_layers: list[int] = []
+
+        def _is_deferred() -> bool:
+            return bool(getattr(stc, "deferred_mode", False)) or in_deferred
+
+        saved_attrs: list[tuple[Any, str, bool, Any]] = []
+
+        def _save_and_set(obj: Any, attr: str, wrapper: Any) -> None:
+            had_own = attr in getattr(obj, "__dict__", {})
+            orig_val = obj.__dict__.get(attr) if had_own else None
+            saved_attrs.append((obj, attr, had_own, orig_val))
+            setattr(obj, attr, wrapper)
+
+        if stc is not None and callable(getattr(stc, "begin_deferred_load", None)):
+            orig_begin = stc.begin_deferred_load
+
+            def _wrapped_begin(*args: Any, **kwargs: Any) -> Any:
+                nonlocal in_deferred
+                in_deferred = True
+                return orig_begin(*args, **kwargs)
+
+            _save_and_set(stc, "begin_deferred_load", _wrapped_begin)
+
+        if stc is not None and callable(getattr(stc, "end_deferred_load", None)):
+            orig_end = stc.end_deferred_load
+
+            def _wrapped_end(*args: Any, **kwargs: Any) -> Any:
+                nonlocal in_deferred
+                res = orig_end(*args, **kwargs)
+                in_deferred = False
+                if pending_layers:
+                    to_process = list(pending_layers)
+                    pending_layers.clear()
+                    for p_idx in to_process:
+                        self._process_streamed_layer(p_idx, layers[p_idx])
+                return res
+
+            _save_and_set(stc, "end_deferred_load", _wrapped_end)
+
+        for l_idx, layer in enumerate(layers):
+            orig_load = layer.load
+
+            def _make_load_wrapper(idx: int, lyr: Any, fn: Any) -> Any:
+                def _wrapped_load(*args: Any, **kwargs: Any) -> Any:
+                    res = fn(*args, **kwargs)
+                    if _is_deferred():
+                        if idx not in pending_layers:
+                            pending_layers.append(idx)
+                    else:
+                        self._process_streamed_layer(idx, lyr)
+                    return res
+
+                return _wrapped_load
+
+            _save_and_set(layer, "load", _make_load_wrapper(l_idx, layer, orig_load))
+
+        exc_occurred = False
+        try:
+            yield self
+        except BaseException:
+            exc_occurred = True
+            raise
+        finally:
+            for obj, attr, had_own, orig_val in reversed(saved_attrs):
+                if had_own:
+                    obj.__dict__[attr] = orig_val
+                else:
+                    obj.__dict__.pop(attr, None)
+            if not exc_occurred:
+                if pending_layers:
+                    to_process = list(pending_layers)
+                    pending_layers.clear()
+                    for p_idx in to_process:
+                        self._process_streamed_layer(p_idx, layers[p_idx])
+                self.finalize_streaming_load(model)
+            else:
+                self._reset_streaming_state()
+
+    def finalize_streaming_load(self, model: Any) -> dict[str, Any]:
+        """Finalize streaming load by allocating the dynamic pool and attaching layer hooks."""
+        if self.attached and self.streaming_attach_info is not None:
+            return self.streaming_attach_info
+        if not self._stream_initialized:
+            raise RuntimeError("No streamed MoE layers were processed before finalize_streaming_load")
+        summary = self._finalize_residency_attach()
+        self.streaming_attach_info = summary
+        self._stream_active = False
+        return summary
+
+    def attach_or_finalize(self, model: Any) -> dict[str, Any]:
+        """Return existing attach summary if already finalized by streaming_load, else attach."""
+        if self.attached and self.attach_info is not None:
+            return self.attach_info
+        if self._stream_initialized:
+            return self.finalize_streaming_load(model)
+        return self.attach(model)
 
     def _select_pinned_per_layer(self, ppl: int) -> list[list[bool]]:
         mask = [[False] * self.num_experts for _ in range(self.num_layers)]
@@ -1098,6 +1291,9 @@ class MoEExpertResidencyManager:
             if getattr(layer, "_residency_mgr", None) is self:
                 layer._residency_mgr = None
         self.attached = False
+        self.attach_info = None
+        self.streaming_attach_info = None
+        self._reset_streaming_state()
         self.pool = None
         self._host_slab = None
         self.pinned_slabs.clear()

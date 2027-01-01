@@ -30,6 +30,12 @@ def __getattr__(name: str):
     if name == "MoETrace":
         from .moe_trace import MoETrace
         return MoETrace
+    if name in ("ContinuousBatchEngine", "make_server"):
+        from . import server
+        return getattr(server, name)
+    if name == "QwenStreamParser":
+        from .tool_parser import QwenStreamParser
+        return QwenStreamParser
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -51,4 +57,7 @@ __all__ = [
     "moe_offload_enabled",
     "MoEShadowPredictor",
     "MoETrace",
+    "ContinuousBatchEngine",
+    "make_server",
+    "QwenStreamParser",
 ]

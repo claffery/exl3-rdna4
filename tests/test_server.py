@@ -2632,6 +2632,29 @@ class ValidateModelTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         validate_model(root)
 
+    def test_suppress_windows_console_popups_sets_create_no_window(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+        from exl3_rdna4.server import _suppress_windows_console_popups
+
+        recorded: list[int] = []
+
+        def fake_init(self, *args, **kwargs):
+            recorded.append(int(kwargs.get("creationflags", 0)))
+
+        orig_init = subprocess.Popen.__init__
+        try:
+            subprocess.Popen.__init__ = fake_init  # type: ignore[method-assign]
+            with patch("exl3_rdna4.server.os.name", "nt"):
+                _suppress_windows_console_popups()
+                _suppress_windows_console_popups()  # idempotent
+                subprocess.Popen(["cmd"])
+                subprocess.Popen(["cmd"], creationflags=0x00000010)  # CREATE_NEW_CONSOLE preserved
+        finally:
+            subprocess.Popen.__init__ = orig_init  # type: ignore[method-assign]
+
+        self.assertEqual(recorded, [0x08000000, 0x00000010])
+
 
 if __name__ == "__main__":
     unittest.main()

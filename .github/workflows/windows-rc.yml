@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - windows-rc
+    tags:
+      - "v*-win-rc*"
     paths-ignore:
       - "README.md"
       - "CHANGELOG.md"
@@ -27,7 +29,7 @@ permissions:
 jobs:
   build-win-cuda-sm89:
     name: Build exllamav3 wheel (CUDA 12.8 / sm_89 / cp312)
-    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'cuda_sm89'
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'cuda_sm89'))
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -167,7 +169,7 @@ jobs:
 
   build-win-rocm-gfx1201:
     name: Build exllamav3 wheel (ROCm 10.0 / gfx1201 / cp312)
-    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm_gfx1201'
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'rocm_gfx1201'))
     runs-on: windows-2022
     continue-on-error: false
     timeout-minutes: 90
@@ -274,7 +276,7 @@ jobs:
 
   build-exl3-rdna4-wheel:
     name: Build exl3-rdna4 wheel (py3-none-any)
-    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'package_only'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'package_only'))
     runs-on: windows-2022
     timeout-minutes: 20
     steps:

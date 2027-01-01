@@ -3008,7 +3008,33 @@ def make_server(
         raise
 
 
+def _suppress_windows_console_popups() -> None:
+    if os.name != "nt":
+        return
+    import subprocess
+
+    if getattr(subprocess.Popen.__init__, "_exl3_no_window", False):
+        return
+    orig_init = subprocess.Popen.__init__
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    console_flags = (
+        create_no_window
+        | getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    )
+
+    def _no_window_init(self, *args, **kwargs):
+        flags = kwargs.get("creationflags", 0)
+        if not (flags & console_flags):
+            kwargs["creationflags"] = flags | create_no_window
+        return orig_init(self, *args, **kwargs)
+
+    _no_window_init._exl3_no_window = True  # type: ignore[attr-defined]
+    subprocess.Popen.__init__ = _no_window_init  # type: ignore[method-assign]
+
+
 def main() -> int:
+    _suppress_windows_console_popups()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--port", type=int, default=8081)

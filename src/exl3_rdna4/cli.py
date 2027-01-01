@@ -143,6 +143,7 @@ def terminate_pid(pid: int, force: bool = False, timeout: float = 8.0) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
         )
         deadline = time.monotonic() + max(0.2, timeout)
         while time.monotonic() < deadline:
@@ -164,6 +165,7 @@ def terminate_pid(pid: int, force: bool = False, timeout: float = 8.0) -> bool:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
                 )
             time.sleep(0.3)
         return not is_pid_running(pid_int)
@@ -828,8 +830,8 @@ def start_server(
     }
     if os.name == "nt":
         create_new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        popen_kwargs["creationflags"] = create_new_process_group | detached_process
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs["creationflags"] = create_new_process_group | create_no_window
     else:
         popen_kwargs["start_new_session"] = True
 

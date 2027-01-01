@@ -58,6 +58,8 @@ class AdaptiveSpecTests(unittest.TestCase):
         self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_MOE_OFFLOAD"], "1")
         self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_MOE_CPP_RESIDENCY"], "1")
         self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_MOE_SPLIT_OVERLAP"], "1")
+        self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_MOE_PREFILL_PREFETCH"], "1")
+        self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_MOE_PREFILL_SDMA"], "1")
         self.assertEqual(PROFILES["swarm6"].env_overrides()["EXL3_GDN_ASYNC_FENCE"], "1")
         self.assertEqual(PROFILES["swarm6"].ctx, 458752)
         self.assertEqual(PROFILES["swarm6"].max_batch, 6)
@@ -172,6 +174,8 @@ class AdaptiveSpecTests(unittest.TestCase):
             "EXL3_MOE_CPP_RESIDENCY",
             "EXL3_MOE_PREFILL_ISOLATE",
             "EXL3_MOE_SPLIT_OVERLAP",
+            "EXL3_MOE_PREFILL_PREFETCH",
+            "EXL3_MOE_PREFILL_SDMA",
             "EXL3_GDN_ASYNC_FENCE",
         }
         for key in cross_backend_keys:

@@ -120,7 +120,7 @@ If no prebuilt wheel exists for your target release tag or you want to compile l
 
 1. Install **Visual Studio 2022 Build Tools** (17.x) with the **C++ desktop workload** (avoid VS 2026 / `_MSC_VER >= 1950` for CUDA 12.8 compatibility).
 2. On NVIDIA, ensure CUDA 12.8 toolkit is installed (`CUDA_PATH` set).
-3. Run the installer with `-BuildFromSource`, which automatically enters the VS 2022 x64 DevShell via `vswhere.exe`, applies patches `0001..0013` to pinned ExLlamaV3 `v1.7.1`, and calls:
+3. Run the installer with `-BuildFromSource`, which automatically enters the VS 2022 x64 DevShell via `vswhere.exe`, applies patches `0001..0014` to pinned ExLlamaV3 `v1.7.1`, and calls:
 
 ```powershell
 python scripts/apply_patches.py --dest third_party/exllamav3

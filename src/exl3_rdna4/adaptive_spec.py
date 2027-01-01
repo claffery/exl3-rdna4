@@ -52,6 +52,8 @@ class EngineProfile:
             "EXL3_MOE_CPP_RESIDENCY": "1",
             "EXL3_MOE_PREFILL_ISOLATE": "1",
             "EXL3_MOE_SPLIT_OVERLAP": "1",
+            "EXL3_MOE_PREFILL_PREFETCH": "1",
+            "EXL3_MOE_PREFILL_SDMA": "1",
             "EXL3_GDN_ASYNC_FENCE": "1" if self.gdn_single_fence else "0",
         }
         rocm_only_keys = {

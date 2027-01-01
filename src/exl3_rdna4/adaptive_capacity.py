@@ -494,6 +494,7 @@ def discover_cache_geometry(
     cache: Any = None,
     generator: Any = None,
     *,
+    draft_cache: Any = None,
     ctx: int = 32768,
     kv_bits: int = 4,
     cpu_cache_mib: float = 0.0,
@@ -510,6 +511,8 @@ def discover_cache_geometry(
     """
     if cache is None and generator is not None:
         cache = getattr(generator, "cache", None)
+    if draft_cache is None and generator is not None:
+        draft_cache = getattr(generator, "draft_cache", None)
     if model is None and generator is not None:
         model = getattr(generator, "model", None)
 
@@ -532,10 +535,17 @@ def discover_cache_geometry(
     cfg_kv_bpt, cfg_state_bytes, cfg_has_recurrent = _estimate_from_model_config(config, kv_bits)
 
     layer_kv_bpt = _inspect_layer_kv_bytes(cache, vram_kv_pool_tokens)
+    draft_kv_bpt: float | None = None
+    if draft_cache is not None and draft_cache is not cache:
+        draft_pool_tokens = _safe_int(getattr(draft_cache, "max_num_tokens", None))
+        if draft_pool_tokens is None or draft_pool_tokens <= 0:
+            draft_pool_tokens = vram_kv_pool_tokens
+        draft_kv_bpt = _inspect_layer_kv_bytes(draft_cache, draft_pool_tokens)
+    extra_draft_bpt = draft_kv_bpt if (draft_kv_bpt is not None and draft_kv_bpt > 0) else 0.0
     if layer_kv_bpt is not None and layer_kv_bpt > 0:
-        vram_kv_bytes_per_token = layer_kv_bpt
+        vram_kv_bytes_per_token = layer_kv_bpt + extra_draft_bpt
     elif cfg_kv_bpt is not None and cfg_kv_bpt > 0:
-        vram_kv_bytes_per_token = cfg_kv_bpt
+        vram_kv_bytes_per_token = cfg_kv_bpt + extra_draft_bpt
     else:
         # Generic analytical estimate scaled linearly with kv_bits.
         bits = max(1, int(kv_bits))
@@ -755,6 +765,7 @@ class AdaptiveCapacityManager:
         *,
         geometry: CacheGeometry,
         max_gpu_batch: int = 4,
+        gpu_batch_oversubscription: int = 4,
         manual_max_agent_slots: int | None = None,
         max_adaptive_agents: int | None = None,
         enforce: bool = False,
@@ -771,6 +782,7 @@ class AdaptiveCapacityManager:
         self._lock = threading.RLock()
         self._geometry = geometry
         self._max_gpu_batch = max(1, int(max_gpu_batch))
+        self._gpu_batch_oversubscription = max(1, int(gpu_batch_oversubscription))
         self._manual_max_agent_slots = (
             int(manual_max_agent_slots)
             if manual_max_agent_slots is not None and int(manual_max_agent_slots) > 0
@@ -1085,7 +1097,7 @@ class AdaptiveCapacityManager:
 
         # 5. Productive GPU concurrency ceiling (prevents unbounded queue contention
         # even when host RAM can store far more dormant contexts than the GPU can serve).
-        cap_by_gpu_concurrency = max(1, self._max_gpu_batch * 4)
+        cap_by_gpu_concurrency = max(1, self._max_gpu_batch * self._gpu_batch_oversubscription)
 
         # 6. Pressure ceiling (swap, eviction, latency).
         swap_active = self._swap_pressure_active_locked(now)

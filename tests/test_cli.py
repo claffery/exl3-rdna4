@@ -673,6 +673,28 @@ class AgentSlotsTests(unittest.TestCase):
         self.assertEqual(st["vram"]["vram_free_mib"], 582.0)
         self.assertEqual(st["vram"]["vram_used_mib"], 15794.0)
 
+    def test_build_serve_command_forwards_gpu_batch_oversubscription(self) -> None:
+        cmd = cli.build_serve_command(
+            "/models/qwen",
+            profile="swarm6",
+            gpu_batch_oversubscription=6,
+        )
+        idx = cmd.index("--gpu-batch-oversubscription")
+        self.assertEqual(cmd[idx + 1], "6")
+
+    def test_cli_start_and_restart_preserve_gpu_batch_oversubscription(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            ["start", "--model-dir", "/models/qwen", "--gpu-batch-oversubscription", "8"]
+        )
+        self.assertEqual(args.gpu_batch_oversubscription, 8)
+        with patch("exl3_rdna4.cli._load_state", return_value={"model_dir": "/models/qwen", "gpu_batch_oversubscription": 8}), \
+             patch("exl3_rdna4.cli.stop_server", return_value={"ok": True}), \
+             patch("exl3_rdna4.cli.start_server", return_value={"ok": True, "state": "RUNNING"}) as mock_start:
+            rc = cli.main(["restart", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_start.call_args.kwargs["gpu_batch_oversubscription"], 8)
+
     def test_gui_capacity_status_and_start_payload(self) -> None:
         server = gui.create_server(host="127.0.0.1", port=0)
         port = server.server_address[1]

@@ -587,6 +587,7 @@ def build_serve_command(
     cpu_cache_mib: int | None = None,
     state_cache_mib: int | None = None,
     adaptive_capacity: bool | None = None,
+    gpu_batch_oversubscription: int | None = None,
 ) -> list[str]:
     """Build the subprocess argv list for `python -m exl3_rdna4.server`."""
     del host, backend
@@ -681,6 +682,8 @@ def build_serve_command(
         cmd.extend(["--max-concurrent-prefills", str(max(0, int(max_concurrent_prefills)))])
     if heavy_prefill_tokens is not None:
         cmd.extend(["--heavy-prefill-tokens", str(max(1, int(heavy_prefill_tokens)))])
+    if gpu_batch_oversubscription is not None:
+        cmd.extend(["--gpu-batch-oversubscription", str(max(1, int(gpu_batch_oversubscription)))])
     if prof.gdn_single_fence:
         cmd.append("--gdn-single-fence")
     if prof.moe_offload_pool_slots is not None:
@@ -793,6 +796,7 @@ def start_server(
     cpu_cache_mib: int | None = None,
     state_cache_mib: int | None = None,
     adaptive_capacity: bool | None = None,
+    gpu_batch_oversubscription: int | None = None,
     foreground: bool = False,
     wait: bool = True,
     wait_timeout: float = 120.0,
@@ -844,6 +848,7 @@ def start_server(
         cpu_cache_mib=cpu_cache_mib,
         state_cache_mib=state_cache_mib,
         adaptive_capacity=adaptive_capacity,
+        gpu_batch_oversubscription=gpu_batch_oversubscription,
     )
     env = _build_serve_env(
         profile=profile,
@@ -903,6 +908,9 @@ def start_server(
         "adaptive_capacity": adaptive_capacity,
         "max_concurrent_prefills": int(max_concurrent_prefills) if max_concurrent_prefills is not None else None,
         "heavy_prefill_tokens": int(heavy_prefill_tokens) if heavy_prefill_tokens is not None else None,
+        "gpu_batch_oversubscription": (
+            int(gpu_batch_oversubscription) if gpu_batch_oversubscription is not None else None
+        ),
         "started_at": started_at,
         "log_file": str(log_path),
         "cmd": cmd,
@@ -1193,6 +1201,12 @@ def _add_server_options(parser: argparse.ArgumentParser, *, model_required: bool
         default=None,
         help="Enable or disable hardware-aware adaptive capacity (default: enabled)",
     )
+    parser.add_argument(
+        "--gpu-batch-oversubscription",
+        type=int,
+        default=None,
+        help="Adaptive agent-slot multiplier over --max-batch (default: 4)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1319,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
             cpu_cache_mib=args.cpu_cache_mib,
             state_cache_mib=args.state_mib,
             adaptive_capacity=args.adaptive_capacity,
+            gpu_batch_oversubscription=args.gpu_batch_oversubscription,
             foreground=args.foreground,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,
@@ -1375,6 +1390,11 @@ def main(argv: list[str] | None = None) -> int:
                 if args.heavy_prefill_tokens is not None
                 else saved.get("heavy_prefill_tokens")
             ),
+            "gpu_batch_oversubscription": (
+                args.gpu_batch_oversubscription
+                if args.gpu_batch_oversubscription is not None
+                else saved.get("gpu_batch_oversubscription")
+            ),
         }
         stop_res = stop_server(force=args.force)
         if not stop_res.get("ok"):
@@ -1404,6 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
             adaptive_capacity=cfg["adaptive_capacity"],
             max_concurrent_prefills=cfg["max_concurrent_prefills"],
             heavy_prefill_tokens=cfg["heavy_prefill_tokens"],
+            gpu_batch_oversubscription=cfg["gpu_batch_oversubscription"],
             foreground=False,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,

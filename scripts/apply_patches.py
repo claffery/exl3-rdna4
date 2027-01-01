@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clone or verify pinned upstream ExLlamaV3 v1.7.1 and apply patches 0001..0012.
+"""Clone or verify pinned upstream ExLlamaV3 v1.7.1 and apply patches 0001..0014.
 
 Usage:
     python3 scripts/apply_patches.py --dest ./third_party/exllamav3

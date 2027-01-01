@@ -21,7 +21,7 @@ Many of the largest measured gains in `exl3-rdna4` target the specific architect
 4. **KV cache quantization quality trade-offs:**
    - `Q2` KV cache unlocks 320K–512K capacity and passed all deep needle retrieval tests (`6/6` at `6×64K`, `90%` depth at `512K`), but `Q4` KV cache offers higher precision for smaller context pools when VRAM allows.
 5. **Upstream version coupling:**
-   - Patches `0001..0012` are pinned strictly to upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`). Newer upstream commits may require rebasing.
+   - Patches `0001..0014` are pinned strictly to upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`). Newer upstream commits may require rebasing.
 6. **Single-GPU focus:**
    - `cache_persistence.py` and `gdn_restore.py` intentionally target single-GPU setups (`tp == False`). Multi-GPU tensor parallelism is out of scope.
 7. **Text-only verification:**

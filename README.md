@@ -44,7 +44,7 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 # 1. Install exl3-rdna4 Python engine modules (inside your ROCm PyTorch venv)
 pip install --no-build-isolation --no-deps -e .
 
-# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0013
+# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0014
 python3 scripts/apply_patches.py --dest ./third_party/exllamav3
 
 # 3. Build & install patched ExLlamaV3 for RDNA 4 (gfx1201)
@@ -130,7 +130,7 @@ exl3-rdna4/
 ├── THIRD_PARTY_NOTICES.md
 ├── CHANGELOG.md
 ├── pyproject.toml
-├── patches/          # Verified patches 0001..0012 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
+├── patches/          # Verified patches 0001..0014 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
 ├── src/exl3_rdna4/   # Continuous-batching server, tool parser, MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary

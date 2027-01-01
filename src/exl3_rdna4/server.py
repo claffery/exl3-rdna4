@@ -223,6 +223,7 @@ class RequestHandle:
         self.estimated_uncached_tokens: int = prompt_tokens
         self.is_heavy_prefill: bool = False
         self.prefill_done: bool = False
+        self._page_hashes: list[bytes] | None = None
 
 
 def _read_proc_io_write_bytes() -> int:
@@ -382,6 +383,7 @@ class ContinuousBatchEngine:
         heavy_prefill_starve_s: float = 30.0,
         adaptive_capacity: bool = True,
         adaptive_max_agents: int = 12,
+        gpu_batch_oversubscription: int = 4,
         cpu_cache_mib: float = 0.0,
         state_cache_mib: float = 0.0,
         kv_bits: int = 4,
@@ -475,6 +477,7 @@ class ContinuousBatchEngine:
         self._warm_admissions_total: int = 0
         self._heavy_admissions_total: int = 0
         self._warm_bypasses_total: int = 0
+        self._shared_prefix_promotions_total: int = 0
         self._sched_wait_count: int = 0
         self._sched_wait_ms_sum: float = 0.0
         self._sched_wait_ms_max: float = 0.0
@@ -490,6 +493,7 @@ class ContinuousBatchEngine:
         )
         geometry = cache_geometry or discover_cache_geometry(
             cache=getattr(generator, "cache", None),
+            draft_cache=getattr(generator, "draft_cache", None),
             generator=generator,
             ctx=ctx,
             kv_bits=kv_bits,
@@ -506,6 +510,7 @@ class ContinuousBatchEngine:
         self.capacity = AdaptiveCapacityManager(
             geometry=geometry,
             max_gpu_batch=max_batch_size,
+            gpu_batch_oversubscription=max(1, int(gpu_batch_oversubscription)),
             manual_max_agent_slots=manual_cap,
             max_adaptive_agents=(
                 int(adaptive_max_agents)
@@ -601,6 +606,7 @@ class ContinuousBatchEngine:
         heavy_prefill_tokens: int = 4096,
         adaptive_capacity: bool = True,
         adaptive_max_agents: int = 12,
+        gpu_batch_oversubscription: int = 4,
     ) -> "ContinuousBatchEngine":
         validate_model(model_dir)
         use_offload = bool(moe_offload_policy and moe_offload_policy.lower() not in ("none", "resident", "off"))
@@ -744,6 +750,7 @@ class ContinuousBatchEngine:
             pre_geom = discover_cache_geometry(
                 model=model,
                 cache=cache,
+                draft_cache=draft_cache,
                 ctx=ctx,
                 kv_bits=kv,
                 cpu_cache_mib=cpu_cache_mib,
@@ -851,6 +858,7 @@ class ContinuousBatchEngine:
         discovered_geometry = discover_cache_geometry(
             model=model,
             cache=cache,
+            draft_cache=draft_cache,
             generator=generator,
             ctx=ctx,
             kv_bits=kv,
@@ -888,6 +896,7 @@ class ContinuousBatchEngine:
             heavy_prefill_tokens=heavy_prefill_tokens,
             adaptive_capacity=adaptive_capacity,
             adaptive_max_agents=adaptive_max_agents,
+            gpu_batch_oversubscription=gpu_batch_oversubscription,
             cpu_cache_mib=cpu_cache_mib,
             state_cache_mib=state_mib,
             kv_bits=kv,
@@ -969,6 +978,7 @@ class ContinuousBatchEngine:
                 "warm_admissions_total": self._warm_admissions_total,
                 "heavy_admissions_total": self._heavy_admissions_total,
                 "warm_bypasses_total": self._warm_bypasses_total,
+                "shared_prefix_promotions_total": self._shared_prefix_promotions_total,
                 "queue_wait_ms_mean": (
                     round(self._sched_wait_ms_sum / self._sched_wait_count, 3)
                     if self._sched_wait_count > 0
@@ -1230,10 +1240,10 @@ class ContinuousBatchEngine:
         handle.agent_id = agent_id
         handle.agent_turn_number = max(1, self.agent_slots.get_agent_turns(agent_id)) if agent_id else 1
         prev_ctx = self.agent_slots.get_agent_context_tokens(agent_id)
-        if prev_ctx > 0 and prompt_tokens >= prev_ctx:
-            est_uncached = max(0, prompt_tokens - prev_ctx)
-        else:
-            est_uncached = prompt_tokens
+        same_agent_cached = prev_ctx if (prev_ctx > 0 and prompt_tokens >= prev_ctx) else 0
+        prefix_cached = self._estimate_cached_prefix_tokens(job, handle=handle)
+        cached_est = max(same_agent_cached, prefix_cached)
+        est_uncached = max(0, prompt_tokens - cached_est)
         handle.estimated_uncached_tokens = est_uncached
         handle.is_heavy_prefill = est_uncached >= self.heavy_prefill_tokens
         handle.submitted_at = time.monotonic()
@@ -1759,6 +1769,136 @@ class ContinuousBatchEngine:
         """Adapt draft_max_rows / speculative drafting by live batch concurrency."""
         self._spec_controller.update(active_jobs)
 
+    def _estimate_cached_prefix_tokens(
+        self,
+        job,
+        *,
+        handle: RequestHandle | None = None,
+    ) -> int:
+        """Read-only estimate of contiguous cached prefix tokens for ``job``.
+
+        Probes live ``pagetable`` (VRAM referenced/unreferenced pages + CPU
+        RAM/disk tier) and ``recurrent_cache`` checkpoints without mutating
+        ``pagetable`` or ``job``. On hybrid models with a ``recurrent_cache``,
+        only prefixes backed by a matching recurrent checkpoint are counted as
+        reusable.
+        """
+        try:
+            pagetable = getattr(self.generator, "pagetable", None)
+            if pagetable is None:
+                return 0
+
+            try:
+                from exllamav3.constants import PAGE_SIZE as _EXL_PAGE_SIZE
+                page_size = int(_EXL_PAGE_SIZE)
+            except Exception:
+                page_size = 256
+            if page_size <= 0:
+                page_size = 256
+
+            hashes: list[bytes] | None = None
+            if handle is not None and handle._page_hashes is not None:
+                hashes = handle._page_hashes
+            else:
+                sequences = getattr(job, "sequences", None)
+                if not sequences or not isinstance(sequences, (list, tuple)):
+                    return 0
+                seq = sequences[0]
+                existing_hashes = getattr(seq, "page_hashes", None)
+                if isinstance(existing_hashes, (list, tuple)) and existing_hashes:
+                    hashes = list(existing_hashes)
+                else:
+                    seq_ids = getattr(seq, "sequence_ids", None)
+                    if seq_ids is None or not hasattr(seq_ids, "torch_slice"):
+                        return 0
+                    seq_len = len(seq_ids)
+                    context_pages = (seq_len - 1) // page_size
+                    if context_pages <= 0:
+                        hashes = []
+                    else:
+                        from exllamav3.generator.pagetable import tensor_hash_checksum
+                        computed: list[bytes] = []
+                        r_hash: bytes | None = None
+                        for i in range(context_pages):
+                            page_ids = seq_ids.torch_slice(i * page_size, (i + 1) * page_size)
+                            r_hash = (
+                                tensor_hash_checksum(page_ids)
+                                if r_hash is None
+                                else tensor_hash_checksum(page_ids, r_hash)
+                            )
+                            computed.append(r_hash)
+                        hashes = computed
+                max_cached = getattr(seq, "max_cached_pages", None)
+                if (
+                    isinstance(max_cached, int)
+                    and not isinstance(max_cached, bool)
+                    and max_cached >= 0
+                ):
+                    hashes = hashes[:max_cached]
+                if handle is not None:
+                    handle._page_hashes = hashes
+
+            if not hashes:
+                return 0
+
+            ref_pages = getattr(pagetable, "referenced_pages", None)
+            unref_pages = getattr(pagetable, "unreferenced_pages", None)
+            if not isinstance(ref_pages, dict):
+                ref_pages = {}
+            if not isinstance(unref_pages, dict):
+                unref_pages = {}
+            cpu_tier = getattr(pagetable, "cpu_tier", None)
+            disk_tier = getattr(cpu_tier, "disk_tier", None) if cpu_tier is not None else None
+            disk_has_page = getattr(disk_tier, "has_page", None) if disk_tier is not None else None
+
+            kv_hit_pages = 0
+            for h in hashes:
+                p = ref_pages.get(h)
+                if p is not None and getattr(p, "kv_position", page_size) == page_size:
+                    kv_hit_pages += 1
+                    continue
+                p = unref_pages.get(h)
+                if p is not None and getattr(p, "kv_position", page_size) == page_size:
+                    kv_hit_pages += 1
+                    continue
+                if cpu_tier is not None:
+                    in_cpu = False
+                    try:
+                        in_cpu = h in cpu_tier
+                    except Exception:
+                        in_cpu = False
+                    if in_cpu:
+                        kv_hit_pages += 1
+                        continue
+                    if callable(disk_has_page) and disk_has_page(h):
+                        kv_hit_pages += 1
+                        continue
+                break
+
+            if kv_hit_pages <= 0:
+                return 0
+
+            recurrent_cache = getattr(self.generator, "recurrent_cache", None)
+            if recurrent_cache is not None:
+                has_fn = getattr(recurrent_cache, "has", None)
+                last_rec_pi = -1
+                if callable(has_fn):
+                    for pi in range(kv_hit_pages):
+                        res = has_fn(hashes[pi])
+                        if isinstance(res, (bool, int)) and res:
+                            last_rec_pi = pi
+                else:
+                    for pi in range(kv_hit_pages):
+                        if hashes[pi] in recurrent_cache:
+                            last_rec_pi = pi
+                effective_cached_pages = last_rec_pi + 1 if last_rec_pi >= 0 else 0
+            else:
+                effective_cached_pages = kv_hit_pages
+
+            return effective_cached_pages * page_size
+        except Exception:
+            return 0
+
     def _pop_next_admissible_locked(self, now: float) -> RequestHandle | None:
         """Select the next queued request to admit into a free GPU batch slot.
 
@@ -1783,6 +1923,15 @@ class ContinuousBatchEngine:
         warm_idxs: list[int] = []
         heavy_idxs: list[int] = []
         for idx, h in enumerate(self._pending_submit):
+            if h.is_heavy_prefill:
+                prefix_cached = self._estimate_cached_prefix_tokens(h.job, handle=h)
+                if prefix_cached > 0:
+                    new_uncached = max(0, h.state.prompt_tokens - prefix_cached)
+                    if new_uncached < h.estimated_uncached_tokens:
+                        h.estimated_uncached_tokens = new_uncached
+                    if new_uncached < self.heavy_prefill_tokens:
+                        h.is_heavy_prefill = False
+                        self._shared_prefix_promotions_total += 1
             if h.is_heavy_prefill:
                 heavy_idxs.append(idx)
             else:
@@ -3628,6 +3777,17 @@ def main() -> int:
         default=12,
         help="Configurable adaptive agent safety ceiling (default: 12; 0 = uncapped hardware-only)",
     )
+    _env_oversub = os.environ.get("EXL3_GPU_BATCH_OVERSUBSCRIPTION", "").strip()
+    try:
+        _default_oversub = max(1, int(_env_oversub)) if _env_oversub else 4
+    except ValueError:
+        _default_oversub = 4
+    ap.add_argument(
+        "--gpu-batch-oversubscription",
+        type=int,
+        default=_default_oversub,
+        help="Adaptive agent-slot multiplier over --max-batch (default: 4; env: EXL3_GPU_BATCH_OVERSUBSCRIPTION)",
+    )
     args = ap.parse_args()
 
     model_aliases: list[str] = []
@@ -3690,6 +3850,7 @@ def main() -> int:
             heavy_prefill_tokens=args.heavy_prefill_tokens,
             adaptive_capacity=args.adaptive_capacity,
             adaptive_max_agents=args.adaptive_max_agents,
+            gpu_batch_oversubscription=args.gpu_batch_oversubscription,
         )
         server.engine = engine
         server.server_activate()

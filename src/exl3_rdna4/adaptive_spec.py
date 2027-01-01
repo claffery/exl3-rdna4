@@ -7,6 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
 
@@ -247,12 +249,51 @@ def read_amd_gpu_memory_mib(sysfs_device: Path | str | None = None) -> dict[str,
     return out
 
 
+def read_nvidia_smi_memory_mib(device_index: int = 0) -> dict[str, float]:
+    """Read NVIDIA VRAM telemetry via nvidia-smi without initializing a CUDA context."""
+    try:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 2,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--id={device_index}",
+                "--query-gpu=memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            **kwargs,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) != 3:
+            return {}
+        total_mib, used_mib, free_mib = (float(p) for p in parts)
+        return {
+            "vram_total_mib": round(total_mib, 1),
+            "vram_used_mib": round(used_mib, 1),
+            "vram_free_mib": round(free_mib, 1),
+        }
+    except Exception:
+        return {}
+
+
 def read_gpu_memory_mib(device_index: int = 0, sysfs_device: Path | str | None = None) -> dict[str, float]:
-    """Read GPU VRAM statistics, trying AMD sysfs first then CUDA fallback."""
+    """Read GPU VRAM statistics, trying AMD sysfs, nvidia-smi (when torch unloaded), then CUDA fallback."""
     if os.name != "nt":
         amd_stats = read_amd_gpu_memory_mib(sysfs_device)
         if amd_stats:
             return amd_stats
+    if "torch" not in sys.modules:
+        smi_stats = read_nvidia_smi_memory_mib(device_index)
+        if smi_stats:
+            return smi_stats
     try:
         import torch
         if torch.cuda.is_available():

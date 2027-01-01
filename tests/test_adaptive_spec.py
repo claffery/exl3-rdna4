@@ -248,6 +248,26 @@ class AdaptiveSpecTests(unittest.TestCase):
 
         self.assertEqual(result, {})
 
+    def test_read_gpu_memory_mib_uses_nvidia_smi_when_torch_unloaded(self) -> None:
+        import sys
+        from exl3_rdna4.adaptive_spec import read_gpu_memory_mib
+
+        fake_stats = {"vram_total_mib": 16376.0, "vram_used_mib": 1807.0, "vram_free_mib": 14569.0}
+        saved_torch = sys.modules.pop("torch", None)
+        try:
+            with patch(
+                "exl3_rdna4.adaptive_spec.read_amd_gpu_memory_mib", return_value={}
+            ), patch(
+                "exl3_rdna4.adaptive_spec.read_nvidia_smi_memory_mib", return_value=fake_stats
+            ) as mock_smi:
+                result = read_gpu_memory_mib()
+                self.assertEqual(result, fake_stats)
+                self.assertNotIn("torch", sys.modules)
+                mock_smi.assert_called_once_with(0)
+        finally:
+            if saved_torch is not None:
+                sys.modules["torch"] = saved_torch
+
 
 if __name__ == "__main__":
     unittest.main()

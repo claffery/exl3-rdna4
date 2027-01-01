@@ -91,8 +91,8 @@ index 4ecefd76..2b5f7fba 100644
          extra_cuda_cflags += []
 -elif torch and torch_version.hip:
 +elif windows and hip:
-+    # Windows ROCm/HIP: avoid -Xcompiler=/Zc:preprocessor on hipcc.
-+    extra_cflags += ["/O2", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS"]
++    # Windows ROCm/HIP: cl.exe needs /Zc:preprocessor, while hipcc must not receive -Xcompiler=/Zc:preprocessor.
++    extra_cflags += ["/O2", "/Zc:preprocessor", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/D_CRT_SECURE_NO_WARNINGS"]
 +    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS"]
 +    if ext_debug:
 +        extra_cflags += ["/Zi"]

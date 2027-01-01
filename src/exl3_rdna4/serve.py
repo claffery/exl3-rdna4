@@ -100,6 +100,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=5000, help="Listen port (default: 5000)")
     ap.add_argument("--model-name", default=None, help="Display model ID for /v1/models")
     ap.add_argument("--ctx", type=int, default=None, help="Override profile KV context pool tokens")
+    ap.add_argument(
+        "--swarm-size",
+        "--max-batch",
+        dest="swarm_size",
+        type=int,
+        default=None,
+        help="Override max concurrent streams / swarm size",
+    )
     ap.add_argument("--kv-bits", type=int, default=None, choices=(2, 3, 4, 8, 16), help="Override KV bits")
     ap.add_argument("--moe-budget-gib", type=float, default=None, help="Override MoE VRAM budget (GiB)")
     ap.add_argument("--moe-policy", default=None, help="Override MoE offload policy (e.g. none, hybrid_pin_lru)")
@@ -117,6 +125,7 @@ class EngineRuntime:
         *,
         model_name: str | None = None,
         ctx: int | None = None,
+        swarm_size: int | None = None,
         kv_bits: int | None = None,
         moe_budget_gib: float | None = None,
         moe_policy: str | None = None,
@@ -126,6 +135,12 @@ class EngineRuntime:
         self.profile = profile
         self.model_name = model_name or self.model_dir.name
         self.ctx = int(ctx) if ctx is not None else int(profile.ctx)
+        self.max_batch = int(swarm_size) if swarm_size is not None else int(profile.max_batch)
+        self.draft_max_rows = (
+            16
+            if (self.max_batch >= 4 or int(profile.draft_max_rows) > 8)
+            else int(profile.draft_max_rows)
+        )
         self.kv_bits = int(kv_bits) if kv_bits is not None else int(profile.kv_bits)
         self.moe_policy = (
             moe_policy if moe_policy is not None else profile.moe_offload_policy
@@ -136,6 +151,7 @@ class EngineRuntime:
             else float(profile.moe_offload_budget_gib)
         )
         self.backend = backend
+        self.started_at = time.time()
         self._lock = threading.Lock()
         self.config: Any = None
         self.model: Any = None
@@ -168,6 +184,8 @@ class EngineRuntime:
         env_map = self.profile.env_overrides(backend=backend)
         offload_enabled = self.moe_policy not in ("", "none", "resident", "off")
         env_map["EXL3_MOE_OFFLOAD"] = "1" if offload_enabled else "0"
+        if backend != "cuda" and (self.max_batch >= 4 or self.profile.draft_max_rows > 8):
+            env_map["EXL3_ROCM_DECODE_MAX_BSZ"] = "16"
         for key, value in env_map.items():
             os.environ.setdefault(key, value)
 
@@ -183,7 +201,7 @@ class EngineRuntime:
             if "max_chunk_size" in load_sig:
                 load_kwargs["max_chunk_size"] = self.profile.chunk_size
             if "max_batch_size" in load_sig:
-                load_kwargs["max_batch_size"] = self.profile.max_batch
+                load_kwargs["max_batch_size"] = self.max_batch
             self.model.load(**load_kwargs)
 
         # Attach MoE expert residency BEFORE allocating KV cache so reclaimed VRAM is available.
@@ -230,9 +248,9 @@ class EngineRuntime:
         gen_kwargs: dict[str, Any] = {}
         gen_params = inspect.signature(Generator.__init__).parameters
         if "draft_max_rows" in gen_params:
-            gen_kwargs["draft_max_rows"] = self.profile.draft_max_rows
+            gen_kwargs["draft_max_rows"] = self.draft_max_rows
         if "max_batch_size" in gen_params:
-            gen_kwargs["max_batch_size"] = self.profile.max_batch
+            gen_kwargs["max_batch_size"] = self.max_batch
         if "max_chunk_size" in gen_params:
             gen_kwargs["max_chunk_size"] = self.profile.chunk_size
         if "cpu_page_cache" in gen_params and self.cpu_cache is not None:
@@ -251,7 +269,7 @@ class EngineRuntime:
 
         self.spec_controller = AdaptiveSpeculativeController(
             self.generator,
-            base_draft_max_rows=self.profile.draft_max_rows,
+            base_draft_max_rows=self.draft_max_rows,
             spec_disable_at_batch=self.profile.spec_disable_at_batch,
         )
 
@@ -333,7 +351,14 @@ def create_app(runtime: EngineRuntime) -> Any:
             "status": "ok",
             "model": runtime.model_name,
             "profile": runtime.profile.name,
+            "swarm_size": runtime.max_batch,
+            "ctx": runtime.ctx,
+            "kv_bits": runtime.kv_bits,
             "moe_offload": runtime.moe_offload_active,
+            "moe_policy": runtime.moe_policy,
+            "moe_budget_gib": runtime.moe_budget_gib,
+            "uptime_s": round(time.time() - runtime.started_at, 1),
+            "vram": read_gpu_memory_mib(),
         }
 
     @app.get("/v1/models")
@@ -437,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
         profile,
         model_name=args.model_name,
         ctx=args.ctx,
+        swarm_size=args.swarm_size,
         kv_bits=args.kv_bits,
         moe_budget_gib=args.moe_budget_gib,
         moe_policy=args.moe_policy,

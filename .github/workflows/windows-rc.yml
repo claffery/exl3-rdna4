@@ -296,10 +296,12 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -m build --wheel
 
-      - name: Run CPU unit tests
+      - name: Install built wheel and run CPU unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $wheel = Get-ChildItem dist\*.whl | Select-Object -First 1
+          python -m pip install --no-cache-dir $wheel.FullName
           python -B -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Upload exl3-rdna4 wheel artifact

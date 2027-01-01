@@ -78,7 +78,45 @@ The Windows installer equips you with **both** OpenAI-compatible servers out of 
 
 ### Option A — Built-in `exl3_rdna4.serve` (Recommended for Offload & `swarm6`)
 
-`python -m exl3_rdna4.serve` natively attaches `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes OpenAI `/v1/chat/completions`, `/v1/models`, and `/health`:
+`exl3_rdna4.serve` natively attaches `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes OpenAI `/v1/chat/completions`, `/v1/models`, and `/health`.
+
+The easiest way to run the server is via the `exl3-ctl` workflow CLI, which wraps `python -m exl3_rdna4.serve` with process management, logging, and profile awareness. It defaults to CLI-only mode (no GUI unless you explicitly opt in with `--gui`):
+
+```powershell
+# Start the server with a named profile
+exl3-ctl start --profile auto --swarm-size 6 --ctx 320000
+
+# Check server status
+exl3-ctl status
+
+# View server logs
+exl3-ctl logs
+
+# Restart the server
+exl3-ctl restart
+
+# Stop the server
+exl3-ctl stop
+
+# List available profiles
+exl3-ctl profiles
+
+# Opt-in GUI mode (not the default)
+exl3-ctl gui --profile swarm6
+```
+
+**Workflow scripting flags** for `exl3-ctl start`:
+
+| Flag | Purpose |
+|---|---|
+| `--swarm-size N` | Number of swarm streams (e.g., `6` for 448K Q2 on 16 GiB) |
+| `--ctx TOKENS` | Context window size in tokens |
+| `--kv-bits N` | KV cache quantization bits (`4`, `8`, or `16`) |
+| `--moe-policy POLICY` | MoE expert residency policy (e.g., `offload`, `resident`) |
+| `--moe-budget-gib GIB` | MoE residency budget in GiB |
+| `--json` | Emit machine-readable JSON status output for scripting |
+
+You can also invoke the underlying module directly:
 
 ```powershell
 python -m exl3_rdna4.serve --model-dir C:\models\YourModel --profile auto --port 5000

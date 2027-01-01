@@ -1,0 +1,772 @@
+"""Cross-platform CLI controller (`exl3-ctl`) for the exl3-rdna4 OpenAI server.
+
+Defaults strictly to CLI-only operation. An optional lightweight local web GUI
+can be launched explicitly with `exl3-ctl gui` or `exl3-ctl start ... --gui`.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import ctypes
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from .adaptive_spec import PROFILES, read_gpu_memory_mib
+
+STATE_FILENAME = "server.json"
+LOG_FILENAME = "server.log"
+
+
+def get_state_dir() -> Path:
+    """Return the cross-platform state directory for server metadata and logs."""
+    env_dir = os.environ.get("EXL3_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+        return base / "exl3-rdna4"
+    return Path.home() / ".local" / "state" / "exl3-rdna4"
+
+
+def _state_file() -> Path:
+    return get_state_dir() / STATE_FILENAME
+
+
+def _log_file() -> Path:
+    return get_state_dir() / LOG_FILENAME
+
+
+def _load_state() -> dict[str, Any]:
+    path = _state_file()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_state(data: dict[str, Any]) -> None:
+    state_dir = get_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _state_file().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _clear_state() -> None:
+    try:
+        _state_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_pid_running(pid: int) -> bool:
+    """Return True if a process with the given PID appears to be alive."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+
+    if os.name == "nt":
+        process_query_limited_information = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid_int)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def terminate_pid(pid: int, force: bool = False, timeout: float = 8.0) -> bool:
+    """Terminate a process cross-platform and return True when it is no longer running."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid_int <= 0 or not is_pid_running(pid_int):
+        return True
+
+    if os.name == "nt":
+        args = ["taskkill", "/PID", str(pid_int), "/T"]
+        if force:
+            args.append("/F")
+        subprocess.run(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        deadline = time.monotonic() + max(0.2, timeout)
+        while time.monotonic() < deadline:
+            if not is_pid_running(pid_int):
+                return True
+            time.sleep(0.2)
+        if is_pid_running(pid_int):
+            process_terminate = 0x0001
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(process_terminate, False, pid_int)
+            if handle:
+                try:
+                    kernel32.TerminateProcess(handle, 1)
+                finally:
+                    kernel32.CloseHandle(handle)
+            else:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid_int), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            time.sleep(0.3)
+        return not is_pid_running(pid_int)
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.kill(pid_int, sig)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return not is_pid_running(pid_int)
+
+    deadline = time.monotonic() + max(0.2, timeout)
+    while time.monotonic() < deadline:
+        if not is_pid_running(pid_int):
+            return True
+        time.sleep(0.15)
+
+    if not force:
+        try:
+            os.kill(pid_int, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            if not is_pid_running(pid_int):
+                return True
+            time.sleep(0.1)
+    return not is_pid_running(pid_int)
+
+
+def _probe_host(host: str) -> str:
+    if host in ("0.0.0.0", "::", ""):
+        return "127.0.0.1"
+    return host
+
+
+def _probe_health(host: str, port: int, timeout: float = 1.5) -> dict[str, Any] | None:
+    url = f"http://{_probe_host(host)}:{int(port)}/health"
+    try:
+        with urlopen(url, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else None
+    except (OSError, URLError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def build_serve_command(
+    model_dir: str | Path,
+    *,
+    profile: str = "auto",
+    swarm_size: int | None = None,
+    ctx: int | None = None,
+    kv_bits: int | None = None,
+    moe_policy: str | None = None,
+    moe_budget_gib: float | None = None,
+    host: str = "127.0.0.1",
+    port: int = 5000,
+    backend: str = "auto",
+    model_name: str | None = None,
+) -> list[str]:
+    """Build the subprocess argv list for `python -m exl3_rdna4.serve`."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "exl3_rdna4.serve",
+        "--model-dir",
+        str(model_dir),
+        "--profile",
+        str(profile),
+        "--host",
+        str(host),
+        "--port",
+        str(int(port)),
+        "--backend",
+        str(backend),
+    ]
+    if swarm_size is not None:
+        cmd.extend(["--swarm-size", str(int(swarm_size))])
+    if ctx is not None:
+        cmd.extend(["--ctx", str(int(ctx))])
+    if kv_bits is not None:
+        cmd.extend(["--kv-bits", str(int(kv_bits))])
+    if moe_policy is not None and str(moe_policy).strip() != "":
+        cmd.extend(["--moe-policy", str(moe_policy)])
+    if moe_budget_gib is not None:
+        cmd.extend(["--moe-budget-gib", str(float(moe_budget_gib))])
+    if model_name is not None and str(model_name).strip() != "":
+        cmd.extend(["--model-name", str(model_name)])
+    return cmd
+
+
+def get_status() -> dict[str, Any]:
+    """Inspect saved state, live PID status, live `/health`, and GPU VRAM."""
+    saved = _load_state()
+    pid = saved.get("pid")
+    host = str(saved.get("host") or "127.0.0.1")
+    port = int(saved.get("port") or 5000)
+    running = bool(pid) and is_pid_running(int(pid))
+    health = _probe_health(host, port, timeout=1.5) if running else None
+    healthy = health is not None and health.get("status") == "ok"
+
+    vram = (health or {}).get("vram") or read_gpu_memory_mib()
+    started_at = saved.get("started_at")
+    uptime_s: float | None = None
+    if health is not None and health.get("uptime_s") is not None:
+        try:
+            uptime_s = float(health["uptime_s"])
+        except (TypeError, ValueError):
+            uptime_s = None
+    elif running and started_at is not None:
+        try:
+            uptime_s = round(max(0.0, time.time() - float(started_at)), 1)
+        except (TypeError, ValueError):
+            uptime_s = None
+
+    display_host = _probe_host(host)
+    url = f"http://{display_host}:{port}/v1"
+
+    return {
+        "state": "RUNNING" if running else "STOPPED",
+        "running": running,
+        "healthy": healthy,
+        "pid": int(pid) if running and pid is not None else None,
+        "host": host,
+        "port": port,
+        "url": url,
+        "model": (health or {}).get("model") or saved.get("model_name") or (
+            Path(str(saved["model_dir"])).name if saved.get("model_dir") else None
+        ),
+        "model_dir": saved.get("model_dir"),
+        "profile": (health or {}).get("profile") or saved.get("profile"),
+        "swarm_size": (health or {}).get("swarm_size") if health else saved.get("swarm_size"),
+        "ctx": (health or {}).get("ctx") if health else saved.get("ctx"),
+        "kv_bits": (health or {}).get("kv_bits") if health else saved.get("kv_bits"),
+        "moe_offload": (health or {}).get("moe_offload") if health else None,
+        "moe_policy": (health or {}).get("moe_policy") if health else saved.get("moe_policy"),
+        "moe_budget_gib": (health or {}).get("moe_budget_gib") if health else saved.get("moe_budget_gib"),
+        "backend": saved.get("backend"),
+        "uptime_s": uptime_s,
+        "started_at": started_at,
+        "vram": vram if isinstance(vram, dict) else {},
+        "log_file": str(saved.get("log_file") or _log_file()),
+        "health": health,
+        "saved": saved,
+    }
+
+
+def start_server(
+    model_dir: str | Path,
+    *,
+    profile: str = "auto",
+    swarm_size: int | None = None,
+    ctx: int | None = None,
+    kv_bits: int | None = None,
+    moe_policy: str | None = None,
+    moe_budget_gib: float | None = None,
+    host: str = "127.0.0.1",
+    port: int = 5000,
+    backend: str = "auto",
+    model_name: str | None = None,
+    foreground: bool = False,
+    wait: bool = True,
+    wait_timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Launch `exl3_rdna4.serve` detached (or foreground) and optionally wait for `/health`."""
+    current = get_status()
+    if current["running"]:
+        return {
+            "ok": False,
+            "error": (
+                f"Server is already running (PID {current['pid']}) at {current['url']}. "
+                "Stop it first or use restart."
+            ),
+            **current,
+        }
+
+    if not model_dir or not str(model_dir).strip():
+        return {"ok": False, "error": "model_dir is required", **current}
+
+    cmd = build_serve_command(
+        model_dir,
+        profile=profile,
+        swarm_size=swarm_size,
+        ctx=ctx,
+        kv_bits=kv_bits,
+        moe_policy=moe_policy,
+        moe_budget_gib=moe_budget_gib,
+        host=host,
+        port=port,
+        backend=backend,
+        model_name=model_name,
+    )
+
+    if foreground:
+        completed = subprocess.run(cmd, check=False)
+        return {
+            "ok": completed.returncode == 0,
+            "returncode": completed.returncode,
+            "foreground": True,
+            "cmd": cmd,
+        }
+
+    state_dir = get_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = _log_file()
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        create_new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        popen_kwargs["creationflags"] = create_new_process_group | detached_process
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with log_path.open("a", encoding="utf-8") as log_fh:
+        popen_kwargs["stdout"] = log_fh
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    started_at = time.time()
+    state = {
+        "pid": proc.pid,
+        "host": host,
+        "port": int(port),
+        "model_dir": str(model_dir),
+        "model_name": model_name,
+        "profile": profile,
+        "swarm_size": int(swarm_size) if swarm_size is not None else None,
+        "ctx": int(ctx) if ctx is not None else None,
+        "kv_bits": int(kv_bits) if kv_bits is not None else None,
+        "moe_policy": moe_policy,
+        "moe_budget_gib": float(moe_budget_gib) if moe_budget_gib is not None else None,
+        "backend": backend,
+        "started_at": started_at,
+        "log_file": str(log_path),
+        "cmd": cmd,
+    }
+    _save_state(state)
+
+    ready = False
+    error: str | None = None
+    if wait:
+        deadline = time.monotonic() + max(0.5, float(wait_timeout))
+        while time.monotonic() < deadline:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                error = f"Server process exited early with code {exit_code}. Check logs: {log_path}"
+                break
+            health = _probe_health(host, int(port), timeout=1.5)
+            if health is not None and health.get("status") == "ok":
+                ready = True
+                break
+            time.sleep(0.25)
+        if not ready and error is None:
+            error = f"Timed out waiting for /health after {wait_timeout}s. Process may still be loading."
+
+    status = get_status()
+    ok = (ready if wait else True) and error is None and status["running"]
+    result: dict[str, Any] = {"ok": ok, "ready": ready, **status}
+    if error:
+        result["error"] = error
+    return result
+
+
+def stop_server(force: bool = False) -> dict[str, Any]:
+    """Stop the tracked server process if running."""
+    saved = _load_state()
+    pid = saved.get("pid")
+    if not pid:
+        return {
+            "ok": True,
+            "stopped": False,
+            "pid": None,
+            "message": "No tracked server is running.",
+            **get_status(),
+        }
+
+    pid_int = int(pid)
+    if not is_pid_running(pid_int):
+        _clear_state()
+        return {
+            "ok": True,
+            "stopped": False,
+            "pid": pid_int,
+            "message": f"Cleared stale state for exited PID {pid_int}.",
+            **get_status(),
+        }
+
+    stopped = terminate_pid(pid_int, force=force)
+    if stopped:
+        _clear_state()
+    return {
+        "ok": stopped,
+        "stopped": stopped,
+        "pid": pid_int,
+        "message": (
+            f"Stopped server PID {pid_int}."
+            if stopped
+            else f"Failed to stop server PID {pid_int}."
+        ),
+        **get_status(),
+    }
+
+
+def read_logs(tail: int = 50) -> str:
+    """Return the last `tail` lines from the server log file."""
+    path = _log_file()
+    if not path.is_file():
+        return ""
+    limit = max(1, int(tail))
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            lines = deque(fh, maxlen=limit)
+        return "".join(lines)
+    except OSError:
+        return ""
+
+
+def list_profiles_data() -> list[dict[str, Any]]:
+    """Return serializable engine profile metadata."""
+    items: list[dict[str, Any]] = []
+    for name in sorted(PROFILES):
+        prof = PROFILES[name]
+        items.append(
+            {
+                "name": prof.name,
+                "description": prof.description,
+                "ctx": prof.ctx,
+                "kv_bits": prof.kv_bits,
+                "max_batch": prof.max_batch,
+                "draft_max_rows": prof.draft_max_rows,
+                "moe_offload_policy": prof.moe_offload_policy,
+                "moe_offload_budget_gib": prof.moe_offload_budget_gib,
+            }
+        )
+    return items
+
+
+def _fmt_uptime(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    total = int(max(0, round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def format_status_summary(info: dict[str, Any]) -> str:
+    """Format a concise multi-line terminal summary of server status."""
+    state = info.get("state") or ("RUNNING" if info.get("running") else "STOPPED")
+    url = info.get("url") or f"http://{info.get('host', '127.0.0.1')}:{info.get('port', 5000)}/v1"
+    pid = info.get("pid")
+    uptime = _fmt_uptime(info.get("uptime_s"))
+    model = info.get("model") or "-"
+    profile = info.get("profile") or "-"
+    swarm_size = info.get("swarm_size")
+    ctx = info.get("ctx")
+    kv_bits = info.get("kv_bits")
+    moe_offload = info.get("moe_offload")
+    moe_policy = info.get("moe_policy") or "none"
+    moe_budget = info.get("moe_budget_gib")
+    log_file = info.get("log_file") or str(_log_file())
+
+    vram = info.get("vram") or {}
+    vram_used = vram.get("vram_used_mib")
+    vram_total = vram.get("vram_total_mib")
+    if vram_used is not None and vram_total is not None:
+        vram_str = f"{vram_used:.0f} / {vram_total:.0f} MiB"
+    else:
+        vram_str = "-"
+
+    if moe_offload is True:
+        moe_str = f"on ({moe_policy}, {moe_budget} GiB)" if moe_budget else f"on ({moe_policy})"
+    elif moe_offload is False:
+        moe_str = "off"
+    else:
+        moe_str = moe_policy if moe_policy not in ("none", "") else "-"
+
+    lines = [
+        f"State:      {state}",
+        f"OpenAI URL: {url}",
+        f"PID:        {pid if pid is not None else '-'}",
+        f"Uptime:     {uptime}",
+        f"Model:      {model}",
+        f"Profile:    {profile}",
+        f"Swarm Size: {swarm_size if swarm_size is not None else '-'}",
+        f"Context:    {ctx if ctx is not None else '-'}",
+        f"KV Bits:    {f'Q{kv_bits}' if kv_bits is not None else '-'}",
+        f"MoE Offload:{' ' + moe_str}",
+        f"VRAM:       {vram_str}",
+        f"Log File:   {log_file}",
+    ]
+    return "\n".join(lines)
+
+
+def _add_server_options(parser: argparse.ArgumentParser, *, model_required: bool) -> None:
+    env_model = os.environ.get("EXL3_MODEL_DIR", "").strip()
+    parser.add_argument(
+        "--model-dir",
+        default=env_model or None,
+        required=model_required and not bool(env_model),
+        help="Path to EXL3 model directory (or set EXL3_MODEL_DIR)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("auto", *sorted(PROFILES.keys())),
+        default=None,
+        help="Engine profile preset (default: auto)",
+    )
+    parser.add_argument(
+        "--swarm-size",
+        "--max-batch",
+        dest="swarm_size",
+        type=int,
+        default=None,
+        help="Override max concurrent streams / swarm size",
+    )
+    parser.add_argument("--ctx", type=int, default=None, help="Override KV context pool tokens")
+    parser.add_argument("--kv-bits", type=int, default=None, choices=(2, 3, 4, 8, 16), help="Override KV bits")
+    parser.add_argument("--moe-policy", default=None, help="Override MoE offload policy")
+    parser.add_argument("--moe-budget-gib", type=float, default=None, help="Override MoE VRAM budget (GiB)")
+    parser.add_argument("--host", default=None, help="Bind address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="Listen port (default: 5000)")
+    parser.add_argument("--backend", choices=("auto", "rocm", "cuda"), default=None, help="Backend mode")
+    parser.add_argument("--model-name", default=None, help="Display model ID for /v1/models")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="exl3-ctl",
+        description="CLI controller for the standalone exl3-rdna4 OpenAI server (CLI-only by default).",
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Start the exl3-rdna4 OpenAI server")
+    _add_server_options(p_start, model_required=True)
+    p_start.add_argument("--foreground", action="store_true", help="Run server in the foreground")
+    p_start.add_argument("--no-wait", action="store_true", help="Do not wait for /health readiness")
+    p_start.add_argument("--wait-timeout", type=float, default=120.0, help="Readiness wait timeout (seconds)")
+    p_start.add_argument("--gui", action="store_true", help="Also open the optional local web GUI after starting")
+    p_start.add_argument("--gui-host", default="127.0.0.1", help="Optional web GUI bind address")
+    p_start.add_argument("--gui-port", type=int, default=5050, help="Optional web GUI port")
+    p_start.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_stop = sub.add_parser("stop", help="Stop the running server")
+    p_stop.add_argument("--force", action="store_true", help="Force terminate immediately")
+    p_stop.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_restart = sub.add_parser("restart", help="Restart the server (reuses saved config with optional overrides)")
+    _add_server_options(p_restart, model_required=False)
+    p_restart.add_argument("--force", action="store_true", help="Force terminate previous server")
+    p_restart.add_argument("--no-wait", action="store_true", help="Do not wait for /health readiness")
+    p_restart.add_argument("--wait-timeout", type=float, default=120.0, help="Readiness wait timeout (seconds)")
+    p_restart.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_status = sub.add_parser("status", help="Show server status, OpenAI URL, and VRAM usage")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_logs = sub.add_parser("logs", help="Show tail of server logs")
+    p_logs.add_argument("--tail", type=int, default=50, help="Number of trailing lines (default: 50)")
+
+    p_profiles = sub.add_parser("profiles", help="List built-in engine profiles")
+    p_profiles.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_gui = sub.add_parser("gui", help="Launch optional local web control GUI")
+    p_gui.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_gui.add_argument("--port", type=int, default=5050, help="Listen port (default: 5050)")
+    p_gui.add_argument("--open", action="store_true", help="Open GUI URL in default browser")
+
+    return ap
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "profiles":
+        profiles = list_profiles_data()
+        if args.json:
+            _print_json(profiles)
+        else:
+            for item in profiles:
+                moe = item["moe_offload_policy"]
+                if moe and moe != "none":
+                    moe_str = f"{moe} ({item['moe_offload_budget_gib']} GiB)"
+                else:
+                    moe_str = "resident"
+                print(
+                    f"{item['name']:<14} ctx={item['ctx']:<7} Q{item['kv_bits']:<2} "
+                    f"batch={item['max_batch']:<2} moe={moe_str}  {item['description']}"
+                )
+        return 0
+
+    if args.command == "status":
+        info = get_status()
+        if args.json:
+            _print_json(info)
+        else:
+            print(format_status_summary(info))
+        return 0
+
+    if args.command == "logs":
+        text = read_logs(tail=args.tail)
+        if text:
+            sys.stdout.write(text)
+            if not text.endswith("\n"):
+                sys.stdout.write("\n")
+        return 0
+
+    if args.command == "stop":
+        result = stop_server(force=args.force)
+        if args.json:
+            _print_json(result)
+        else:
+            print(result.get("message", "Done."))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "start":
+        result = start_server(
+            args.model_dir,
+            profile=args.profile or "auto",
+            swarm_size=args.swarm_size,
+            ctx=args.ctx,
+            kv_bits=args.kv_bits,
+            moe_policy=args.moe_policy,
+            moe_budget_gib=args.moe_budget_gib,
+            host=args.host or "127.0.0.1",
+            port=args.port if args.port is not None else 5000,
+            backend=args.backend or "auto",
+            model_name=args.model_name,
+            foreground=args.foreground,
+            wait=not args.no_wait,
+            wait_timeout=args.wait_timeout,
+        )
+        if args.json:
+            _print_json(result)
+        elif not args.foreground:
+            if not result.get("ok") and result.get("error"):
+                print(f"Error: {result['error']}", file=sys.stderr)
+            print(format_status_summary(result))
+
+        if args.gui and not args.foreground and result.get("ok"):
+            from .gui import run_gui
+
+            return run_gui(host=args.gui_host, port=args.gui_port, open_browser=False)
+        return 0 if result.get("ok") else 1
+
+    if args.command == "restart":
+        saved = _load_state()
+        model_dir = args.model_dir or saved.get("model_dir")
+        if not model_dir:
+            msg = "No saved server configuration found. Pass --model-dir to restart."
+            if args.json:
+                _print_json({"ok": False, "error": msg})
+            else:
+                print(f"Error: {msg}", file=sys.stderr)
+            return 1
+
+        cfg = {
+            "model_dir": model_dir,
+            "profile": args.profile if args.profile is not None else (saved.get("profile") or "auto"),
+            "swarm_size": args.swarm_size if args.swarm_size is not None else saved.get("swarm_size"),
+            "ctx": args.ctx if args.ctx is not None else saved.get("ctx"),
+            "kv_bits": args.kv_bits if args.kv_bits is not None else saved.get("kv_bits"),
+            "moe_policy": args.moe_policy if args.moe_policy is not None else saved.get("moe_policy"),
+            "moe_budget_gib": args.moe_budget_gib if args.moe_budget_gib is not None else saved.get("moe_budget_gib"),
+            "host": args.host if args.host is not None else (saved.get("host") or "127.0.0.1"),
+            "port": args.port if args.port is not None else int(saved.get("port") or 5000),
+            "backend": args.backend if args.backend is not None else (saved.get("backend") or "auto"),
+            "model_name": args.model_name if args.model_name is not None else saved.get("model_name"),
+        }
+        stop_res = stop_server(force=args.force)
+        if not stop_res.get("ok"):
+            if args.json:
+                _print_json(stop_res)
+            else:
+                print(f"Error: {stop_res.get('message', 'Failed to stop previous server.')}", file=sys.stderr)
+            return 1
+
+        start_res = start_server(
+            cfg["model_dir"],
+            profile=cfg["profile"],
+            swarm_size=cfg["swarm_size"],
+            ctx=cfg["ctx"],
+            kv_bits=cfg["kv_bits"],
+            moe_policy=cfg["moe_policy"],
+            moe_budget_gib=cfg["moe_budget_gib"],
+            host=cfg["host"],
+            port=cfg["port"],
+            backend=cfg["backend"],
+            model_name=cfg["model_name"],
+            foreground=False,
+            wait=not args.no_wait,
+            wait_timeout=args.wait_timeout,
+        )
+        if args.json:
+            _print_json(start_res)
+        else:
+            if not start_res.get("ok") and start_res.get("error"):
+                print(f"Error: {start_res['error']}", file=sys.stderr)
+            print(format_status_summary(start_res))
+        return 0 if start_res.get("ok") else 1
+
+    if args.command == "gui":
+        from .gui import run_gui
+
+        return run_gui(host=args.host, port=args.port, open_browser=args.open)
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

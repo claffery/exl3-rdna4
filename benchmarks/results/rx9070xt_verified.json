@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "project": "exl3-rdna4",
+  "version": "0.1.0",
+  "upstream_exllamav3": {
+    "version": "1.7.1",
+    "commit": "0ae901ba08387d3b5d4237af0bd2d798ad75d22c",
+    "patches": [
+      "0001-rocm-fused-shared-gate-merge.patch",
+      "0002-rocm-gr-decode-fold.patch",
+      "0003-rocm-fused-shmlp-and-r16-decode.patch",
+      "0004-rocm-moe-prefill-conc-and-slice-gemv.patch",
+      "0005-qsa-compact-raw-k-ring.patch",
+      "0006-moe-passive-router-trace.patch",
+      "0007-qsa-share-single-request-kernels.patch",
+      "0008-rocm-gdn-fused-op3-conv1d.patch",
+      "0009-rocm-adaptive-moe-residency-hooks.patch",
+      "0010-job-restore-phase-timings.patch",
+      "0011-rocm-zero-sync-gpu-moe-residency.patch",
+      "0012-rocm-moe-split-hit-miss-overlap.patch"
+    ]
+  },
+  "testbed": {
+    "gpu": "AMD Radeon RX 9070 XT (RDNA 4 / gfx1201, 32 WGPs / 64 CUs, 16 GiB GDDR6 VRAM / 16,304 MiB)",
+    "system_ram_gib": 32,
+    "os": "Linux 7.4 (CachyOS x86_64, glibc 2.44)",
+    "python": "3.14.10",
+    "pytorch": "2.13.0+rocm10.0.0",
+    "rocm_sdk": "10.0.0 (HIP 7.15.26333)",
+    "triton": "3.8.0+rocm10.0.0",
+    "model": "Qwen4-35B-A3B EXL3 (~2.5 bpw half-rate H2 MoE, E=256, top_k=8, 40 target layers, MTP4)"
+  },
+  "single_stream_resident": {
+    "stock_v1_7_1_m0_16k_tok_s": 60.2,
+    "stock_v1_7_1_m4_16k_tok_s": 141.4,
+    "patched_m0_4k_tok_s": 89.38,
+    "patched_m4_4k_tok_s": 201.28,
+    "patched_m4_16k_tok_s": 200.25,
+    "patched_m4_high_accept_coding_tok_s": 272.2,
+    "prefill_mtp0_4k_tok_s": 4734.1,
+    "prefill_mtp0_16k_tok_s": 4466.4,
+    "prefill_mtp4_4k_tok_s": 4406.2,
+    "prefill_mtp4_16k_tok_s": 4226.5
+  },
+  "multi_stream_resident_49k_q4_mtp4": {
+    "streams_2_g280_r8_tok_s": 286.3,
+    "streams_2_g4096_r8_tok_s": 243.9,
+    "streams_4_g280_r16_med_tok_s": 350.3,
+    "streams_4_g280_r16_peak_tok_s": 362.4,
+    "streams_4_g4096_r16_med_tok_s": 311.2,
+    "streams_4_g4096_r16_peak_tok_s": 312.4,
+    "streams_8_g280_r16_med_tok_s": 417.9,
+    "streams_8_g4096_r16_med_tok_s": 377.3,
+    "streams_8_g4096_r16_peak_tok_s": 381.0,
+    "min_free_vram_mib": 430
+  },
+  "qsa_compact_ring_and_mega_context": {
+    "raw_k_reduction_factor": 8,
+    "exact_ab_4k_16k_64k_128k": "4/4 bit-exact",
+    "resident_320k_q2_mtp4": {
+      "populated_tokens": 320016,
+      "needle_90pct_pass": true,
+      "min_free_vram_mib": 655,
+      "prefill_tok_s": 2769.3,
+      "decode_tok_s": 132.5
+    },
+    "offload_320k_q4_mtp4_7_0g": {
+      "policy": "hybrid_pin_lru",
+      "budget_gib": 7.0,
+      "allocated_tokens": 327680,
+      "populated_tokens": 327424,
+      "needle_90pct_pass": true,
+      "min_free_vram_mib": 971,
+      "prefill_tok_s": 2345.0,
+      "decode_tok_s": 106.2,
+      "decode_expert_hit_rate": 0.9513
+    },
+    "offload_512k_q2_mtp4_7_5g": {
+      "policy": "hybrid_pin_lru",
+      "budget_gib": 7.5,
+      "allocated_tokens": 524288,
+      "populated_tokens": 524032,
+      "needle_90pct_pass": true,
+      "min_free_vram_mib": 336,
+      "prefill_tok_s": 2330.2,
+      "decode_tok_s": 65.7,
+      "decode_expert_hit_rate": 0.9655
+    }
+  },
+  "adaptive_moe_offload_parity_16k_q4": {
+    "exact_greedy_sha256_arms": "12/12 (MTP4 & MTP0 across all 4 policies)",
+    "hybrid_pin_lru_8_0g": {
+      "reclaimed_vram_mib": 1490,
+      "decode_hit_rate": 0.978,
+      "decode_tok_s": 163.0,
+      "prefill_tok_s": 1754.9
+    },
+    "hybrid_pin_lru_7_0g": {
+      "reclaimed_vram_mib": 2514,
+      "decode_hit_rate": 0.9329,
+      "decode_tok_s": 141.4,
+      "prefill_tok_s": 1618.1
+    },
+    "pcie_h2d_microbench": {
+      "expert_payload_bytes": 998400,
+      "batch_1_gbps": 9.61,
+      "batch_8_gbps": 10.20,
+      "batch_16_gbps": 10.24
+    }
+  },
+  "swarm6_448k_q2_per_layer_reservations": {
+    "ctx_pool_tokens": 458752,
+    "kv_bits": 2,
+    "slots": 6,
+    "mtp_depth": 4,
+    "policy": "hybrid_pin_lru",
+    "budget_gib": 6.75,
+    "vram_reclaimed_mib": 2774,
+    "pool_slots": 1536,
+    "per_layer_reserved": 34,
+    "streams_4_g4096_tok_s": 270.4,
+    "streams_4_per_agent_tok_s": 67.7,
+    "streams_4_decode_hit_rate": 0.9403,
+    "streams_4_miss_reduction_vs_unreserved_pct": -55.8,
+    "streams_6_g4096_tok_s": 245.3,
+    "streams_6_per_agent_tok_s": 40.9,
+    "streams_6_jain_fairness": 1.0,
+    "streams_6_decode_hit_rate": 0.9524,
+    "streams_6_miss_reduction_vs_unreserved_pct": -49.7,
+    "streams_6_itl_p95_ms": 52.1,
+    "streams_6_min_free_vram_mib": 300,
+    "streams_6_gtt_delta_mib": -36,
+    "populated_6x32k": {
+      "live_tokens": 196608,
+      "decode_tok_s": 195.5,
+      "needles": "6/6",
+      "cross_session_leaks": 0,
+      "min_free_vram_mib": 241
+    },
+    "populated_6x48k": {
+      "live_tokens": 294912,
+      "decode_tok_s": 213.4,
+      "needles": "6/6",
+      "cross_session_leaks": 0,
+      "min_free_vram_mib": 236
+    },
+    "populated_6x64k": {
+      "live_tokens": 393216,
+      "decode_tok_s": 216.2,
+      "needles": "6/6",
+      "cross_session_leaks": 0,
+      "min_free_vram_mib": 42,
+      "gtt_delta_mib": -109
+    }
+  },
+  "cache_restoration": {
+    "ram_22kx2_branch_switch_ms": 75.4,
+    "ram_128k_host_restore_ms": 509.2,
+    "disk_16k_cross_restart_ms": 278.7,
+    "disk_32k_cross_restart_ms": 324.0
+  },
+  "zero_sync_gpu_residency_and_split_overlap_0010_0012": {
+    "m1_gfx1201_zerocopy_vs_sdma_gbps": {
+      "expert_payload_bytes": 998400,
+      "sdma_b1": 11.891,
+      "zerocopy_int4_b1": 12.505,
+      "sdma_b4": 13.811,
+      "zerocopy_int4_b4": 13.882,
+      "sdma_b16": 14.348,
+      "zerocopy_int4_b16": 14.337,
+      "exact_sha256": true
+    },
+    "gate1_parity_10of10_exact": {
+      "mtp4_resident_dec_tok_s": 212.3,
+      "mtp4_hybrid_8_0g_dec_tok_s": 197.2,
+      "mtp4_hybrid_8_0g_pre4k_tok_s": 2664.2,
+      "mtp4_hybrid_7_0g_dec_tok_s": 167.9,
+      "mtp0_resident_dec_tok_s": 89.5,
+      "mtp0_hybrid_8_0g_dec_tok_s": 84.5,
+      "mtp0_hybrid_7_0g_dec_tok_s": 78.6
+    },
+    "swarm6_448k_q2_6_75g_pool1536_res34": {
+      "path3b_zero_sync_g4096_s1_tok_s": 205.2,
+      "path3b_zero_sync_g4096_s2_tok_s": 278.9,
+      "path3b_zero_sync_g4096_s4_tok_s": 329.8,
+      "path3b_zero_sync_g4096_s6_tok_s": 295.5,
+      "path3b_populated_6x64k_tok_s": 259.9,
+      "path3b_populated_6x64k_per_agent_tok_s": 44.2,
+      "path3b_populated_6x64k_itl_p95_ms": 38.7,
+      "path3b_populated_6x64k_dec_hit_rate": 0.983,
+      "path3b_populated_6x64k_needles": "6/6",
+      "m5_same_window_split0_s4_tok_s": 304.9,
+      "m5_same_window_split1_s4_tok_s": 336.2,
+      "m5_same_window_split0_s6_tok_s": 287.5,
+      "m5_same_window_split1_b16_s6_tok_s": 303.6,
+      "m5_same_window_split1_b16_s6_per_agent_tok_s": 50.6,
+      "m5_same_window_split1_b16_s6_itl_p95_ms": 41.4,
+      "m5_same_window_split1_b16_s6_min_free_vram_mib": 635,
+      "m5_baked_defaults_s6_tok_s": 300.9,
+      "m5_baked_defaults_s4_tok_s": 320.4
+    },
+    "m6_ram_tier_8x64k_overflow": {
+      "sessions": 8,
+      "prompt_len": 65536,
+      "vram_ctx_pool": 458752,
+      "cpu_cache_mib": 2048,
+      "state_cache_mib": 2048,
+      "checkpoint_interval": 32768,
+      "gdn_async_fence": true,
+      "ram_evicted_s0_ttft_s": 0.348,
+      "ram_evicted_s0_restore_ms": 204.9,
+      "ram_evicted_s0_kv_ram_ms": 53.4,
+      "ram_evicted_s0_gdn_ms": 56.3,
+      "ram_evicted_s1_ttft_s": 0.299,
+      "ram_evicted_s1_restore_ms": 196.5,
+      "vram_resident_s7_ttft_s": 0.107,
+      "vram_resident_s7_restore_ms": 8.1,
+      "alloc_tier_pages": 512,
+      "ram_hit_rate": 0.1823,
+      "needles": "3/3",
+      "cross_session_leaks": 0,
+      "disk_used_bytes": 0,
+      "gtt_delta_mib": -144.7
+    }
+  }
+}

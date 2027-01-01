@@ -27,6 +27,20 @@ def run_git(cwd: Path | None, *args: str, check: bool = True) -> subprocess.Comp
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True, check=check)
 
 
+def apply_patch(repo_dir: Path, patch: Path) -> None:
+    lf_bytes = patch.read_bytes().replace(b"\r\n", b"\n")
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "apply", "--check", "-"],
+        input=lf_bytes,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "apply", "-"],
+        input=lf_bytes,
+        check=True,
+    )
+
+
 def ensure_checkout(dest: Path, upstream_repo: str, pin: str) -> None:
     fresh = False
     if not dest.exists():
@@ -84,15 +98,13 @@ def main() -> int:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["git", "-C", str(tmp), "-c", "core.autocrlf=false", "checkout", "--quiet", args.pin], check=True)
             for patch in patches:
-                subprocess.run(["git", "-C", str(tmp), "apply", "--check", str(patch)], check=True)
-                subprocess.run(["git", "-C", str(tmp), "apply", str(patch)], check=True)
+                apply_patch(tmp, patch)
                 print(f"[apply_patches] CHECK OK: {patch.name}", flush=True)
         print(f"[apply_patches] All {len(patches)} patches apply cleanly on {args.pin[:12]}.")
         return 0
 
     for patch in patches:
-        subprocess.run(["git", "-C", str(dest), "apply", "--check", str(patch)], check=True)
-        subprocess.run(["git", "-C", str(dest), "apply", str(patch)], check=True)
+        apply_patch(dest, patch)
         print(f"[apply_patches] APPLIED: {patch.name}", flush=True)
 
     print(f"[apply_patches] Successfully applied {len(patches)} patches to {dest} (base {args.pin[:12]}).")

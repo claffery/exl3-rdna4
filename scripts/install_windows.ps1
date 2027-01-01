@@ -166,7 +166,9 @@ $CommonDeps = @(
     "pyyaml",
     "marisa_trie",
     "pydantic",
-    "llguidance>=1.7.0"
+    "llguidance>=1.7.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.28.1"
 )
 
 if ($Gpu -eq "4070ti") {
@@ -342,15 +344,24 @@ Write-Host "  1. Activate the environment:"
 Write-Host "       $ResolvedVenv\Scripts\Activate.ps1"
 Write-Host "  2. Recommended profile for this GPU:"
 Write-Host "       $RecommendedProfile"
+Write-Host "  3. Option A - Built-in exl3_rdna4.serve (Recommended for 12 GiB RTX 4070 Ti MoE offload"
+Write-Host "     & 16 GiB RX 9070 XT swarm6 / async GDN / adaptive spec):"
+Write-Host "       python -m exl3_rdna4.serve --model-dir C:\models\YourModel --profile auto --port 5000"
+Write-Host "       (Exposes OpenAI /v1/chat/completions, /v1/models, /health with full"
+Write-Host "        MoEExpertResidencyManager, gdn_restore, and AdaptiveSpeculativeController active!)"
 if (-not $NoTabbyApi) {
-    Write-Host "  3. Start the OpenAI-compatible API server (TabbyAPI, http://127.0.0.1:5000/v1):"
+    Write-Host "  4. Option B - TabbyAPI (http://127.0.0.1:5000/v1, installed at $TabbyDir):"
+    Write-Host "       OpenAI server with vision/LoRA/grammar support using patched C++/HIP/CUDA kernels (0001..0008),"
+    Write-Host "       best for resident models that fit in VRAM without Python MoE offloading."
     Write-Host "       Place an EXL3 model folder in $TabbyDir\models\ and edit $TabbyDir\config.yml, then run:"
     Write-Host "       powershell -ExecutionPolicy Bypass -File $TabbyLauncher"
-    Write-Host "  4. Run CPU unit tests:"
+    Write-Host "  5. Run CPU unit tests:"
     Write-Host "       python -B -m unittest discover -s tests -p `"test_*.py`" -v"
-    Write-Host "  5. See docs/windows.md for caveats, source-build tips, and profile details."
+    Write-Host "  6. See docs/windows.md for caveats, source-build tips, and profile details."
 } else {
-    Write-Host "  3. Run CPU unit tests:"
+    Write-Host "  4. Option B - TabbyAPI was skipped (-NoTabbyApi). Re-run without -NoTabbyApi to install it"
+    Write-Host "     if you want vision/LoRA/grammar support for resident models."
+    Write-Host "  5. Run CPU unit tests:"
     Write-Host "       python -B -m unittest discover -s tests -p `"test_*.py`" -v"
-    Write-Host "  4. See docs/windows.md for caveats, source-build tips, and profile details."
+    Write-Host "  6. See docs/windows.md for caveats, source-build tips, and profile details."
 }

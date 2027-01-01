@@ -36,6 +36,10 @@ runtime = [
 dev = [
     "pytest>=8.0",
 ]
+server = ["fastapi>=0.115", "uvicorn>=0.28.1", "pydantic>=2.0"]
+
+[project.scripts]
+exl3-serve = "exl3_rdna4.serve:main"
 
 [project.urls]
 Homepage = "https://github.com/claffery/exl3-rdna4"

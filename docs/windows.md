@@ -35,7 +35,7 @@ The installer will automatically:
 2. Auto-detect your GPU via `Win32_VideoController` (`RX 9070` / `Radeon RX 90` → `9070xt`, `RTX 4070` / `NVIDIA` → `4070ti`).
 3. Create `.venv` and upgrade `pip`, `wheel`, `setuptools`, and `ninja`.
 4. Install the matching PyTorch build **and all ExLlamaV3 `v1.7.1` Python runtime dependencies** automatically:
-   - `tokenizers>=0.21.1`, `numpy>=2.1.0`, `rich`, `typing_extensions`, `safetensors>=0.3.2`, `ninja`, `pillow`, `pyyaml`, `marisa_trie`, `pydantic`, `llguidance>=1.7.0`
+   - `tokenizers>=0.21.1`, `numpy>=2.1.0`, `rich`, `typing_extensions`, `safetensors>=0.3.2`, `ninja`, `pillow`, `pyyaml`, `marisa_trie`, `pydantic`, `llguidance>=1.7.0`, `fastapi>=0.115`, `uvicorn>=0.28.1`
    - On **RTX 4070 Ti (`cu128`)**: also installs `triton-windows`.
    - On **RX 9070 XT (`rocm10.0.0`)**: installs from AMD's `whl-next` index (`torch[device-gfx1201]==2.13.0+rocm10.0.0`, `rocm[libraries,devel,device-gfx1201]==10.0.0`), runs `python -m rocm_sdk init`, and intentionally **skips** CUDA-only PyPI `triton-windows` to avoid conflicts with ROCm.
 5. Download and install the matching prebuilt patched `exllamav3` wheel from the release tag (`--no-deps`, so it never overwrites your PyTorch/Triton stack). If no matching wheel is published or you pass `-BuildFromSource`, it falls back to building from source.
@@ -62,7 +62,31 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -BuildFromS
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -SkipVerify
 ```
 
-### Launching TabbyAPI (OpenAI-Compatible Server)
+## Choosing Your OpenAI Server (`exl3_rdna4.serve` vs. TabbyAPI)
+
+The Windows installer equips you with **both** OpenAI-compatible servers out of the box (pass `-NoTabbyApi` to install only the built-in server):
+
+| Feature | Option A: `python -m exl3_rdna4.serve` | Option B: TabbyAPI (`third_party\tabbyAPI`) |
+|---|---|---|
+| **Installed by default?** | Yes (including with `-NoTabbyApi`) | Yes (skip with `-NoTabbyApi`) |
+| **Patched C++/HIP/CUDA kernels** | Yes (`0001..0008`, `0010`) | Yes (`0001..0008`, `0010`) |
+| **`MoEExpertResidencyManager`** | Yes (native) | No (uses upstream `model.load()`) |
+| **Async `gdn_restore`** | Yes (native) | No |
+| **`AdaptiveSpeculativeController`** | Yes (native) | No |
+| **Vision / LoRA / grammar** | Minimal OpenAI API | Full TabbyAPI feature set |
+| **Best for** | 12 GiB RTX 4070 Ti 35B MoE offloading; 16 GiB RX 9070 XT 320K–512K / 448K `swarm6` | Resident models that fit completely in VRAM |
+
+### Option A — Built-in `exl3_rdna4.serve` (Recommended for Offload & `swarm6`)
+
+`python -m exl3_rdna4.serve` natively attaches `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes OpenAI `/v1/chat/completions`, `/v1/models`, and `/health`:
+
+```powershell
+python -m exl3_rdna4.serve --model-dir C:\models\YourModel --profile auto --port 5000
+```
+
+### Option B — TabbyAPI (Vision / LoRA / Grammar for Resident Models)
+
+TabbyAPI is installed by default into `third_party\tabbyAPI` (skip with `-NoTabbyApi`). It inherits all C++/HIP/CUDA kernel patches (`0001..0008`, `0010`) and adds vision/LoRA/grammar features, but uses upstream `model.load()` without `exl3_rdna4`'s Python MoE residency, async GDN restore, or adaptive speculative hooks.
 
 1. Place an EXL3 model folder inside `third_party\tabbyAPI\models\` and set `model_name:` in `third_party\tabbyAPI\config.yml`.
 2. Start the server (uses `main.py` directly so TabbyAPI never overwrites the patched `exllamav3` wheel):

@@ -30,10 +30,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: "x64"
 
       - name: Initialize VS 2022 x64 Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@v1
@@ -91,8 +92,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv pip install --system --no-cache torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-          uv pip install --system --no-cache build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+          python -m pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install PyTorch 2.11.0+cu128" }
+          python -m pip install --no-cache-dir build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install build dependencies" }
           nvcc --version
 
       - name: Checkout and patch ExLlamaV3 v1.7.1
@@ -147,7 +150,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv pip install --system --no-build-isolation --no-deps .
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install exl3-rdna4" }
           python -B -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Upload CUDA sm_89 wheel artifact
@@ -167,10 +171,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: "x64"
 
       - name: Initialize VS 2022 x64 Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@v1
@@ -181,12 +186,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv pip install --system --no-cache --index-strategy unsafe-best-match `
+          python -m pip install --no-cache-dir `
             --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ `
             "torch[device-gfx1201]==2.13.0+rocm10.0.0" "rocm[libraries,devel,device-gfx1201]==10.0.0"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install PyTorch/ROCm wheels" }
           python -m rocm_sdk init
+          if ($LASTEXITCODE -ne 0) { throw "Failed to initialize rocm_sdk" }
 
           $rocmBin = (python -m rocm_sdk path --bin).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Failed to query rocm_sdk bin path" }
           Write-Host "ROCm bin: $rocmBin"
           $rocmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           $rocmRoot = Split-Path $rocmBin -Parent
@@ -201,7 +209,8 @@ jobs:
             $envLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
 
-          uv pip install --system --no-cache build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+          python -m pip install --no-cache-dir build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install build dependencies" }
 
       - name: Checkout and patch ExLlamaV3 v1.7.1
         shell: pwsh
@@ -248,7 +257,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv pip install --system --no-build-isolation --no-deps .
+          python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install exl3-rdna4" }
           python -B -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Upload ROCm gfx1201 wheel artifact
@@ -267,16 +277,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: "x64"
 
       - name: Install build dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          uv pip install --system --no-cache build wheel setuptools
+          python -m pip install --no-cache-dir build wheel setuptools
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install build dependencies" }
 
       - name: Build exl3-rdna4 wheel
         shell: pwsh

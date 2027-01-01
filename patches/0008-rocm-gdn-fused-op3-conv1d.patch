@@ -2,7 +2,7 @@ diff --git a/exllamav3/exllamav3_ext/gdn.cu b/exllamav3/exllamav3_ext/gdn.cu
 index c9cec00..d0250d7 100644
 --- a/exllamav3/exllamav3_ext/gdn.cu
 +++ b/exllamav3/exllamav3_ext/gdn.cu
-@@ -2233,6 +2233,207 @@ void gated_delta_net_fused_op_3_gr
+@@ -2233,6 +2233,221 @@ void gated_delta_net_fused_op_3_gr
      cuda_check(cudaPeekAtLastError());
  }
  
@@ -185,23 +185,37 @@ index c9cec00..d0250d7 100644
 +        (float*) g.data_ptr(),                      \
 +        F, S, H, state_size, K, beta_scale
 +
++    // conv_state is kernel param 4 and slots is param 5, patched when running in a graph
++    #define LAUNCH_FUSED_CONV(a_log_T, HIST)                                        \
++    {                                                                               \
++        auto kernel = &gated_delta_net_fused_op_3_conv1d_kernel<a_log_T, HIST>;     \
++        kernel<<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(FUSED_CONV_ARGS(a_log_T));\
++        if (graph)                                                                  \
++        {                                                                           \
++            graph->record_param((void*) kernel, GP_conv1d_state, 4);                \
++            graph->record_param((void*) kernel, GP_conv1d_slots, 5);                \
++            graph->record_param((void*) kernel, GP_end, 0);                         \
++        }                                                                           \
++    }
++
 +    if (history)
 +    {
 +        if (a_log_fp32)
-+            gated_delta_net_fused_op_3_conv1d_kernel<float, true><<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(FUSED_CONV_ARGS(float));
++            LAUNCH_FUSED_CONV(float, true)
 +        else if (a_log_bf16)
-+            gated_delta_net_fused_op_3_conv1d_kernel<bfloat16, true><<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(FUSED_CONV_ARGS(bfloat16));
++            LAUNCH_FUSED_CONV(bfloat16, true)
 +        else TORCH_CHECK(false, "gated_delta_net_fused_op_3_conv1d: unsupported a_log dtype");
 +    }
 +    else
 +    {
 +        if (a_log_fp32)
-+            gated_delta_net_fused_op_3_conv1d_kernel<float, false><<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(FUSED_CONV_ARGS(float));
++            LAUNCH_FUSED_CONV(float, false)
 +        else if (a_log_bf16)
-+            gated_delta_net_fused_op_3_conv1d_kernel<bfloat16, false><<<blocks, CONV1D_NUM_THREADS, 0, stream>>>(FUSED_CONV_ARGS(bfloat16));
++            LAUNCH_FUSED_CONV(bfloat16, false)
 +        else TORCH_CHECK(false, "gated_delta_net_fused_op_3_conv1d: unsupported a_log dtype");
 +    }
 +
++    #undef LAUNCH_FUSED_CONV
 +    #undef FUSED_CONV_ARGS
 +
 +    cuda_check(cudaPeekAtLastError());

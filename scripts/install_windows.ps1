@@ -44,9 +44,18 @@ function Invoke-Checked {
         [string[]]$Arguments
     )
     Write-Host "    > $FilePath $($Arguments -join ' ')" -ForegroundColor DarkGray
-    & $FilePath @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "Command failed with exit code $LASTEXITCODE`: $FilePath $($Arguments -join ' ')"
+    # PowerShell 5.1 turns benign native stderr (e.g. git clone, pip notices) into a
+    # terminating NativeCommandError when $ErrorActionPreference is "Stop".
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($exitCode -ne 0) {
+        throw "Command failed with exit code $exitCode`: $FilePath $($Arguments -join ' ')"
     }
 }
 
@@ -72,17 +81,33 @@ if ($ResolvedVenv -match '\s') {
 $PythonCmd = $null
 $PythonBaseArgs = @()
 
+$PyProbeCode = "import sys, struct; print(f'{sys.version_info.major}.{sys.version_info.minor}:{struct.calcsize(chr(80))*8}')"
+
 if (Get-Command "py" -ErrorAction SilentlyContinue) {
-    $pyCheck = & py -3.12 -c "import sys, struct; print(f'{sys.version_info.major}.{sys.version_info.minor}:{struct.calcsize(\"P\")*8}')" 2>$null
-    if ($LASTEXITCODE -eq 0 -and $pyCheck -and $pyCheck.Trim() -eq "3.12:64") {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $pyCheck = & py -3.12 -c $PyProbeCode 2>$null
+        $pyExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pyExit -eq 0 -and $pyCheck -and $pyCheck.Trim() -eq "3.12:64") {
         $PythonCmd = "py"
         $PythonBaseArgs = @("-3.12")
     }
 }
 
 if (-not $PythonCmd -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
-    $pyCheck = & python -c "import sys, struct; print(f'{sys.version_info.major}.{sys.version_info.minor}:{struct.calcsize(\"P\")*8}')" 2>$null
-    if ($LASTEXITCODE -eq 0 -and $pyCheck -and $pyCheck.Trim() -eq "3.12:64") {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $pyCheck = & python -c $PyProbeCode 2>$null
+        $pyExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pyExit -eq 0 -and $pyCheck -and $pyCheck.Trim() -eq "3.12:64") {
         $PythonCmd = "python"
         $PythonBaseArgs = @()
     }

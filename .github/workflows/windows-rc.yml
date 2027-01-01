@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - windows-rc
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       target:

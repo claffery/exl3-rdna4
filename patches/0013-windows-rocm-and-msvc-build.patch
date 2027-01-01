@@ -19,6 +19,32 @@ index 783abe7b..36cfc348 100644
          if (!(probe_env && probe_env[0] == '0') && moe_half_pipe_enabled())
          {
              bps = MAX(bps, moe_blocks_per_sm(exl3_moe_kernel_instances_pipe_half[2 * 1 + 1], device, moe_pipe_smem(256)));
+diff --git a/exllamav3/exllamav3_ext/rocm/compat.h b/exllamav3/exllamav3_ext/rocm/compat.h
+index 00000000..11111111 100644
+--- a/exllamav3/exllamav3_ext/rocm/compat.h
++++ b/exllamav3/exllamav3_ext/rocm/compat.h
+@@ -34,9 +34,18 @@
+ // declarations; give them the CUDA qualifiers hipcc would otherwise supply
+ 
+ #if !defined(__HIPCC__)
+-    #if !defined(__align__)
+-        #define __align__(x) __attribute__((aligned(x)))
+-    #endif
++    #if defined(_MSC_VER) && !defined(__clang__)
++        #if !defined(__restrict__)
++            #define __restrict__ __restrict
++        #endif
++        #if !defined(__align__)
++            #define __align__(x) __declspec(align(x))
++        #endif
++    #else
++        #if !defined(__align__)
++            #define __align__(x) __attribute__((aligned(x)))
++        #endif
++    #endif
+     #if !defined(__forceinline__)
+         #define __forceinline__ inline
+     #endif
 diff --git a/exllamav3/util/cuda_flags.py b/exllamav3/util/cuda_flags.py
 index 23760135..678725a1 100644
 --- a/exllamav3/util/cuda_flags.py

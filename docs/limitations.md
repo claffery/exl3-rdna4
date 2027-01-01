@@ -8,7 +8,7 @@ Many of the largest measured gains in `exl3-rdna4` target the specific architect
   - Patch `0002` (`GatedResidual` decode folding), Patch `0003` (`R=16` multi-row decode), Patch `0004` (half-rate `H2` prefill occupancy probe), Patch `0006` (passive router trace), Patches `0009`, `0011`, `0012` + `moe_residency.py` (adaptive MoE residency with compacted pinned slabs, per-layer reservations, pure GPU-autonomous zero-sync resolution + zero-copy fills, and split hit/miss overlap), Patch `0010` (7-phase cache restoration timings), `cache_persistence.py`, `adaptive_spec.py`.
 - **Architecture-specific (Qwen4 / GDN / QSA / Shared-Expert MoE):**
   - Patch `0001` (`shared_gate` merge), Patch `0003` (fused shared-expert MLP), Patch `0005` & `0007` (QSA compact `raw_k` ring and shared single-request QSA kernels), Patch `0008` & `gdn_restore.py` (GatedDeltaNet decode fusion and single-fence state upload).
-- **Hardware scope:** Tested exclusively on **AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB VRAM, Linux ROCm 10.0)**. Other RDNA 4 SKUs (e.g., RX 9070) share `gfx1201`, while RDNA 3 (`gfx1100`) and CDNA GPUs have not been tested and may have different VGPR/LDS occupancy characteristics.
+- **Hardware & OS scope:** Verified on hardware **exclusively on Linux 7.4 with AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB VRAM, ROCm 10.0)**. Windows 11 release-candidate builds (RX 9070 XT `gfx1201` ROCm and RTX 4070 Ti `sm_89` CUDA) are **untested experimental previews** compiled on headless CI runners without physical Windows GPU validation. Other RDNA 4 SKUs (e.g., RX 9070) share `gfx1201`, while RDNA 3 (`gfx1100`) and CDNA GPUs have not been tested and may have different VGPR/LDS occupancy characteristics.
 
 ## 2. Known Performance & Resource Limitations
 

@@ -44,7 +44,7 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 # 1. Install exl3-rdna4 Python engine modules (inside your ROCm PyTorch venv)
 pip install --no-build-isolation --no-deps -e .
 
-# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0012
+# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0013
 python3 scripts/apply_patches.py --dest ./third_party/exllamav3
 
 # 3. Build & install patched ExLlamaV3 for RDNA 4 (gfx1201)
@@ -57,9 +57,37 @@ python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 
 Full environment details are in [docs/installation.md](docs/installation.md).
 
-### Windows 11 Release Candidate (RX 9070 XT & RTX 4070 Ti)
+## OpenAI / Open WebUI-Compatible Server
 
-An experimental one-command PowerShell installer and `windows-2022` CI wheel builds are available for **AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB)** and **NVIDIA GeForce RTX 4070 Ti (`sm_89`, 12 GiB)** — installing PyTorch, all ExLlamaV3 `v1.7.1` dependencies, and patched `exllamav3` automatically:
+`exl3-rdna4` includes a loopback-only continuous-batching HTTP server (`exl3-rdna4-server`, `src/exl3_rdna4/server.py`) with Qwen4 native tool calling and reasoning controls (`src/exl3_rdna4/tool_parser.py`), structured JSON outputs (`response_format` via `llguidance`), `logprobs`/`top_logprobs`, base64 data-URI vision (`--vision-pinned`, SSRF-guarded), legacy `/v1/completions`, `streaming_load` MoE offloading, RFC 6761 loopback CORS (`localhost`, `127.0.0.1`, `::1`, `*.localhost`), and telemetry endpoints (`/health`, `/slots`, `/props`, `/metrics`, `/v1/exl3/telemetry`):
+
+```bash
+# Install optional runtime deps (including pillow and llguidance)
+pip install --no-build-isolation --no-deps -e ".[runtime]"
+
+# Start the server on loopback (default port 8081)
+exl3-rdna4-server \
+  --model-dir /path/to/qwen4-35b-a3b-exl3 \
+  --port 8081 \
+  --ctx 49152 \
+  --kv 4 \
+  --mtp 4 \
+  --max-batch 4
+```
+
+Point Open WebUI (or any OpenAI-compatible client) at:
+
+- **Base URL:** `http://127.0.0.1:8081/v1`
+- **API Key:** any non-empty placeholder string (e.g. `sk-local`; server binds strictly to `127.0.0.1`)
+- **Models:** `qwen4-35b-a3b-exl3` (thinking off), `qwen4-35b-a3b-exl3-low`, `qwen4-35b-a3b-exl3-think` (or custom `--model-alias` values)
+
+`GET /` returns a JSON status document listing available endpoints; no custom HTML dashboard is served by `exl3-rdna4-server`.
+
+### Windows 11 Experimental Preview (Untested on Physical Windows GPUs)
+
+> **⚠️ Experimental Preview — Untested on Hardware:** Windows 11 support (for **AMD Radeon RX 9070 XT `gfx1201`** and **NVIDIA GeForce RTX 4070 Ti `sm_89`**) is an **early preview built on headless `windows-2022` CI runners and has NOT yet been tested on physical Windows GPUs**. All verified benchmark numbers above are from Linux 7.4 on RX 9070 XT.
+
+A one-command PowerShell installer (installing PyTorch, all ExLlamaV3 `v1.7.1` dependencies, patched `exllamav3`, the built-in `exl3-ctl` CLI/OpenAI server, and optional TabbyAPI) is available on the `windows-rc` preview branch:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
@@ -103,7 +131,7 @@ exl3-rdna4/
 ├── CHANGELOG.md
 ├── pyproject.toml
 ├── patches/          # Verified patches 0001..0012 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
-├── src/exl3_rdna4/   # Portable MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
+├── src/exl3_rdna4/   # Continuous-batching server, tool parser, MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary
 ├── tests/            # CPU unit tests for engine modules & patch integrity

@@ -6,6 +6,7 @@ serialized page/state file bytes, not SQLite metadata or SSD write amplification
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -95,20 +96,27 @@ def _lock_file_nonblocking(lockfile):
     if fcntl is not None:
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     elif msvcrt is not None:
-        lockfile.seek(0)
-        if lockfile.tell() == 0 and os.path.getsize(lockfile.name) == 0:
+        if os.fstat(lockfile.fileno()).st_size == 0:
             lockfile.write(" ")
             lockfile.flush()
         lockfile.seek(0)
-        msvcrt.locking(lockfile.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(lockfile.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                raise BlockingIOError(errno.EAGAIN, "daily ledger lock is already held") from exc
+            raise
 
 
 def _unlock_file(lockfile):
     if fcntl is not None:
         fcntl.flock(lockfile, fcntl.LOCK_UN)
     elif msvcrt is not None:
-        lockfile.seek(0)
-        msvcrt.locking(lockfile.fileno(), msvcrt.LK_UNLCK, 1)
+        try:
+            lockfile.seek(0)
+            msvcrt.locking(lockfile.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
 
 
 def _atomic_json(path, obj):

@@ -5,7 +5,7 @@
 - **AMD Radeon RX 9070 XT** (`gfx1201`, 16 GiB VRAM) — ROCm `10.0.0` / PyTorch `2.13.0+rocm10.0.0`
 - **NVIDIA GeForce RTX 4070 Ti** (`sm_89`, 12 GiB VRAM) — CUDA `12.8` / PyTorch `2.11.0+cu128`
 
-> **Experimental notice:** The Windows RC packages and installer are built and unit-tested on `windows-2022` CI runners, but have **not yet been validated on physical Windows 11 GPUs**. Please report hardware test results via issues or pull requests.
+> **⚠️ UNTESTED EXPERIMENTAL PREVIEW:** Windows 11 support (both RX 9070 XT `gfx1201` ROCm and RTX 4070 Ti `sm_89` CUDA) is an **experimental preview that has NOT been tested on physical Windows GPUs**. Wheels and CPU unit tests are built/verified on headless `windows-2022` CI runners only. All measured benchmark numbers in this repository are from Linux 7.4 on RX 9070 XT. Use at your own risk and please report hardware test results via GitHub Issues.
 
 ---
 

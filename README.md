@@ -14,10 +14,10 @@ It contains **only** reusable inference engine improvements, build/patch tooling
   - Fused `shared_gate` merge, `GatedResidual` decode folding, fused routed + shared-expert MLP decode up to `R=16` rows, fused GatedDeltaNet `op3 + conv1d` decode (removing 30 launches and 30 global round-trips per step), and half-rate `H2` MoE prefill occupancy probing (`C=4 -> 8`, `+12–20%` prefill).
 - **8× QSA `raw_k` Ring Compaction & Kernel Sharing (`patches/0005, 0007`):**
   - Compacts QSA `raw_k` from `(num_pages, 256, D)` to a 32-row intra-page ring (`800 -> 100 MiB` at 320K, `1,280 -> 160 MiB` at 512K) with bit-exact pooled keys, and cuts cold single-request MTP Triton compile stalls (`2,999 -> 1,266 ms`).
-- **Zero-Sync GPU-Autonomous MoE Expert Residency & Split Hit/Miss Overlap (`patches/0006, 0009, 0011, 0012` + `src/exl3_rdna4/moe_residency.py`):**
-  - Zero-pruning dynamic expert offloading (`EXL3_MOE_OFFLOAD=0` default kill-switch) with compacted per-layer pinned GPU slabs (reclaiming `+1.49 to +2.77 GiB` real VRAM), **per-layer cache reservations**, **prefill transient-slot isolation (`EXL3_MOE_PREFILL_ISOLATE=1`)**, **pure GPU-autonomous C++/HIP clock-LRU + multi-WGP `int4` zero-copy PCIe fills (`12.5–14.34 GB/s`, completely eliminating `selected_experts.cpu()`)**, and **bit-exact split hit/miss compute–copy overlap** (`zc_copy_stream` overlapped with Full Shared MLP + Hit-Only Routed Gate|Up+Act, followed by unmasked Down GEMV).
-- **RAM-First Context Caching, Async Event-Fenced GDN Restore & 7-Phase Telemetry (`patches/0010` + `src/exl3_rdna4/`):**
-  - Fine-grained 7-phase cache restoration telemetry (`prefix_lookup`, `kv_ram_restore`, `kv_ssd_restore`, `gdn_unstash`), non-blocking 2-slot pinned staging ring + `torch.cuda.Event` GDN unstash (`gdn_restore.py`, `EXL3_GDN_ASYNC_FENCE=1`), budgeted checkpoint-only disk persistence (`cache_persistence.py`), strictly observational shadow-mode MoE predictor (`moe_shadow.py`), and batch-adaptive `draft_max_rows` controller (`adaptive_spec.py`).
+- **Zero-Sync GPU-Autonomous MoE Expert Residency, Split Hit/Miss Overlap & Hardware SDMA Prefill Prefetch (`patches/0006, 0009, 0011, 0012, 0013` + `src/exl3_rdna4/moe_residency.py`):**
+  - Zero-pruning dynamic expert offloading (`EXL3_MOE_OFFLOAD=0` default kill-switch) with compacted per-layer pinned GPU slabs (reclaiming `+1.49 to +2.77 GiB` real VRAM), **per-layer cache reservations**, **prefill transient-slot isolation (`EXL3_MOE_PREFILL_ISOLATE=1`)**, **pure GPU-autonomous C++/HIP clock-LRU + multi-WGP `int4` zero-copy PCIe fills (`12.5–14.34 GB/s`, completely eliminating `selected_experts.cpu()`)**, **bit-exact split hit/miss decode overlap (`0012`)**, and **Hardware SDMA contiguous double-buffered layer-ahead MoE prefill prefetching (`0013`, `EXL3_MOE_PREFILL_SDMA=1`)** — streaming Layer `L+1`'s entire offloaded expert slab via `0`-WGP hardware SDMA while Layer `L` runs uncontended 32-WGP `exl3_moe` + Layer `L+1` Attention/GDN (cutting exposed 42K prefill PCIe stall by **99.75%**, `10,828 ms -> 26.8 ms`, lifting 42K prefill from `1,608 -> 3,683 tok/s`, **2.29× faster** with 100% bit-exact parity).
+- **Adaptive Capacity, Multi-Agent Slots, Shared-Prefix Queue Promotion & RAM-First Caching (`patches/0010` + `src/exl3_rdna4/`):**
+  - Hardware-agnostic `AdaptiveCapacityManager` (`adaptive_capacity.py`) with exact target+draft KV/GDN cache geometry (`4,576 B/tok` VRAM / `4,224 B/tok` RAM for Q2 QSA), auto-sized host RAM caches, configurable `--gpu-batch-oversubscription` for low-batch 1M+ RAM-context swarms (`deep2`), persistent `AgentSlotTracker` (`agent_slots.py`), loopback-only OpenAI-compatible `exl3-rdna4-server` (`server.py`, `tool_parser.py`) with warm-priority prefill-capped admission and live **shared-prefix KV/GDN queue promotion**, fine-grained 7-phase cache restoration telemetry (`0010`), non-blocking 2-slot pinned staging ring + `torch.cuda.Event` GDN unstash (`gdn_restore.py`, `EXL3_GDN_ASYNC_FENCE=1`), budgeted checkpoint-only disk persistence (`cache_persistence.py`), strictly observational shadow-mode MoE predictor (`moe_shadow.py`), and batch-adaptive `draft_max_rows` controller (`adaptive_spec.py`).
 
 ---
 
@@ -31,10 +31,13 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 | Prefill throughput | 4K / 16K, Q8 KV, MTP0 (`C=8`) | **4,734.1 / 4,466.4 tok/s** (**4,406.2 / 4,226.5** with MTP4) |
 | Multi-stream resident (49K Q4, MTP4) | 2 / 4 / 8 streams (4,096 tok sustained) | **243.9** / **311.2** (`350.3` @ 280) / **377.3 tok/s** (`417.9` @ 280) |
 | 320K Q4 & 512K Q2 single-stream unlock | `hybrid_pin_lru` (`7.0G` / `7.5G`), QSA compact | **327,424 pop** (`971 MiB` free, `106.2 tok/s`) & **524,032 pop** (`336 MiB` free, `65.7 tok/s`), 90% needle **PASS** |
-| **6-stream 448K Q2 (`swarm6`)** | 6 slots, `hybrid_pin_lru @ 6.75G`, `pool=1536, res=34`, MTP4 (`0011..0012`) | **300.9–303.6 tok/s** sustained (**`50.2–50.6`/agent**, `320.4–336.2` 4s, Jain `1.0000`, P95 `41.4 ms`, 0 GTT spillover) |
+| **42K prefill with MoE offload (`0013` SDMA)** | `262K` Q2 (`7.25G`), `chunk=2048`, `fused_rows=2048`, MTP4 | **3,675–3,683 tok/s** (`11.41 s`, **2.29×** vs `1,608` baseline; exposed DMA `10.83 s -> 26.8 ms`, `452 MiB` free VRAM, exact SHA-256) |
+| **4-batch 416K VRAM / 1.19M warm (`swarm4`)** | `425,984` VRAM + `762K` RAM, `6.8–7.0G`, `c=2048, f=2048` (`0013`) | **3,140–3,543 tok/s** live HTTP 52.8K prefill (`104K × 4` VRAM, `100%` prefill hit, `0` GTT spillover) |
+| **2-batch 320K VRAM / 1.34M warm (`deep2`)** | `327,680` VRAM + `4 GiB` RAM (~1.01M tok), `7.1G`, `oversub=6` (`0013`) | **3,634 tok/s** 42K prefill (`492 MiB` free VRAM, 12 RAM-backed agent slots, exact SHA-256) |
+| **6-stream 448K Q2 (`swarm6`)** | 6 slots, `hybrid_pin_lru @ 6.75–7.25G`, `pool=1536`, MTP4 (`0011..0013`) | **300.9–312.6 tok/s** sustained (**`50.2–52.7`/agent**, `320.4–336.2` 4s, Jain `0.9999–1.0000`, P95 `39.2–41.4 ms`, 0 GTT spillover) |
 | **6 × 64K independent populated contexts** | `393,216` live tokens across 6 slots, Q2 KV (`0011`) | **259.9 tok/s** (`44.2`/agent, P95 `38.7 ms`, `98.30%` dec hit), **6/6** deep needles PASS, **0** leaks |
 | **8 × 64K RAM-tier overflow (`524K > 458.7K`)** | `2,048 MiB` `CPUPageCache`, `ckpt=32768`, `EXL3_GDN_ASYNC_FENCE=1` | **0.299–0.348 s TTFT** (`196.5–204.9 ms` RAM restore, `512` RAM pages, `0.107 s` VRAM, **0** SSD bytes) (measured vs uncached 64K prefill baseline; see docs/benchmarking.md) |
-| Zero-sync + split-overlap greedy parity | 10/10 arms (`MTP=0,4`, `8.0G & 7.0G`) | **100% bit-exact SHA-256** (`8.0G` = **197.2 tok/s**, `92.9%` of resident!) |
+| Zero-sync + split-overlap + SDMA parity | 10/10 single-stream arms + 6/6 multi-stream `6×32K` SDMA A/B | **100% bit-exact SHA-256** (`8.0G` = **197.2 tok/s**, `92.9%` of resident; `6×32K` SDMA = **6/6 exact stream match**) |
 
 ---
 
@@ -44,7 +47,7 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 # 1. Install exl3-rdna4 Python engine modules (inside your ROCm PyTorch venv)
 pip install --no-build-isolation --no-deps -e .
 
-# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0012
+# 2. Checkout pinned ExLlamaV3 v1.7.1 (0ae901ba) and apply patches 0001..0013
 python3 scripts/apply_patches.py --dest ./third_party/exllamav3
 
 # 3. Build & install patched ExLlamaV3 for RDNA 4 (gfx1201)
@@ -79,6 +82,13 @@ Every behavior-changing patch preserves the original upstream ExLlamaV3 path beh
 | `EXL3_MOE_SPLIT_OVERLAP` | `1` | Bit-exact split hit/miss overlap on `zc_copy_stream` (`0` = sequential Path 3B) |
 | `EXL3_MOE_ZC_BLOCKS` | `16` | GPU block count for `zc_copy_stream` zero-copy miss fills (`1..128`) |
 | `EXL3_MOE_SPLIT_MIN_BSZ` | `2` | Minimum batch size for split overlap (`bsz=1` uses sequential Path 3B) |
+| `EXL3_MOE_PREFILL_PREFETCH` | `1` | Layer-ahead double-buffered MoE prefill prefetching (`0` = sequential) |
+| `EXL3_MOE_PREFILL_SDMA` | `1` | Hardware SDMA contiguous double-buffered prefill (`0` WGPs; `0` = shader ZC fallback) |
+| `EXL3_MOE_PREFILL_PREFETCH_WRAP` | `0` | Set `1` to wrap Layer `N-1 -> 0` prefetch across multi-chunk prefills |
+| `EXL3_MOE_PREFILL_PREFETCH_MIN_BSZ` | `64` | Minimum chunk size to trigger layer-ahead prefill prefetching |
+| `EXL3_MOE_PREFILL_ZC_BLOCKS` | `16` | Shader ZC block count when `EXL3_MOE_PREFILL_SDMA=0` (`1..128`) |
+| `EXL3_MOE_FUSED_ROWS` | `512` | Set `>= chunk_size` (e.g. `2048` for `chunk=2048`) to eliminate 40 GPU→CPU syncs/chunk |
+| `EXL3_GPU_BATCH_OVERSUBSCRIPTION` | `4` | Adaptive agent-slot multiplier over `max_batch` (e.g. `6` for 12 RAM agents on `max_batch=2`) |
 | `EXL3_GDN_ASYNC_FENCE` | `1` | Event-fenced 2-slot pinned staging ring for GDN unstash (`0` = blocking sync) |
 
 ---
@@ -92,8 +102,8 @@ exl3-rdna4/
 ├── THIRD_PARTY_NOTICES.md
 ├── CHANGELOG.md
 ├── pyproject.toml
-├── patches/          # Verified patches 0001..0012 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
-├── src/exl3_rdna4/   # Portable MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
+├── patches/          # Verified patches 0001..0013 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
+├── src/exl3_rdna4/   # Continuous-batching server, tool parser, adaptive capacity, agent slots, MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary
 ├── tests/            # CPU unit tests for engine modules & patch integrity

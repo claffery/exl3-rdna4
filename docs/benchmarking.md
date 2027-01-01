@@ -109,7 +109,27 @@ Totals: `alloc_tier_pages = 512`, `ram_hit_rate = 18.23%`, `3/3` needles PASS, `
 
 ---
 
-## 5. Context Cache Restoration
+## 5. Layer-Ahead Hardware SDMA Prefill Optimization (`0013`) & Right-Sized Profiles
+
+Verified 42K-token prefill progression on RX 9070 XT (`gfx1201`) comparing baseline `swarm6`, shader zero-copy prefetch, and Patch `0013` hardware SDMA double-buffered prefetch (all rows verified with exact greedy SHA-256 `dbfd9e7bab1da13c` unless noted):
+
+| Configuration | Prefill Time | Throughput | Speedup | Exposed DMA | MoE Compute | Min Free VRAM | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Baseline `swarm6` (`458K, 6.75G, c=1024, f=512`) | `26.12 s` | **`1,608 tok/s`** | `1.00×` | `10,828 ms` (41.5%) | `7,383 ms` (28.3%) | `169 MiB` | Q2 Attn `3,309 ms` (12.7%), GDN `1,503 ms` (5.8%) |
+| Original `swarm6` + Patch `0013` SDMA (`458K, 6.75G, c=1024, f=512`) | `18.23 s` | **`2,304 tok/s`** | **1.43×** | `445 ms` (2.4%) | — | — | `100%` hit, `169.8 tok/s` decode, exact SHA-256 |
+| Tuned `262K, 7.25G, c=2048, f=2048` (Patch `0013` OFF) | `15.71 s` | **`2,673 tok/s`** | **1.66×** | `5,156 ms` | `3,732 ms` | `167 MiB` | Exact SHA-256 |
+| Tuned `262K, 7.25G, c=2048, f=2048` + Patch `0013` v1 shader ZC (`16` blocks) | `14.59 s` | **`2,878 tok/s`** | **1.79×** | `31.5 ms` | `7,750 ms` | — | WGP contention with 64-block `exl3_moe`, exact SHA-256 |
+| **Tuned `262K, 7.25G, c=2048, f=2048` + Patch `0013` Hardware SDMA** | **`11.58 s`** (HIP) / **`11.41 s`** (wall) | **`3,627 tok/s`** (HIP) / **`3,683 tok/s`** (wall) | **2.29×** | **`26.8 ms`** (0.2%) | `4,102 ms` | **`452 MiB`** | `0` evictions, `0` borrows, exact SHA-256 |
+| **`deep2` (`slots=2, 327K, 7.10G, c=2048, f=2048`) + Patch `0013` SDMA** | **`11.56 s`** | **`3,634 tok/s`** | — | `32.5 ms` | — | **`492 MiB`** | Exact SHA-256 |
+| **`swarm4` (`slots=4, 416K VRAM + 762K RAM = 1.19M warm, c=2048, f=2048`)** | — | **`3,543 tok/s`** (`7.0G`) / **`3,140 tok/s`** (`6.8G`) | — | — | — | `330 MiB` idle / `89 MiB` peak | Live HTTP `52,804`-token prefill, `0` GTT spillover, `100%` prefill hit |
+
+**Multi-stream decode & parity verification under Patch `0013` SDMA:**
+- `scale_g280_s6`: **312.6 tok/s**, Jain `0.9999`, P95 `39.2 ms`, `dec_hr=97.1%`, `gtt_d=0`.
+- `indep_32k_s6`: **3,733 tok/s** sustained prefill across 6 streams, **6/6 exact stream SHA-256 parity** (`PREFETCH=0` vs `PREFETCH=1`).
+
+---
+
+## 6. Context Cache Restoration
 
 - **RAM-first branch switching (22K × 2, 32K pool):** `75.4–77.1 ms` steady-state, 0 SSD writes.
 - **RAM host restore (128K context, 468 pages):** `509.2 ms` (`76.8×` faster than cold prefill, exact parity).

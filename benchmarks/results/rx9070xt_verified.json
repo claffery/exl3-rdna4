@@ -17,7 +17,8 @@
       "0009-rocm-adaptive-moe-residency-hooks.patch",
       "0010-job-restore-phase-timings.patch",
       "0011-rocm-zero-sync-gpu-moe-residency.patch",
-      "0012-rocm-moe-split-hit-miss-overlap.patch"
+      "0012-rocm-moe-split-hit-miss-overlap.patch",
+      "0013-rocm-moe-prefill-layer-ahead-prefetch.patch"
     ]
   },
   "testbed": {
@@ -221,6 +222,86 @@
       "cross_session_leaks": 0,
       "disk_used_bytes": 0,
       "gtt_delta_mib": -144.7
+    }
+  },
+  "prefill_sdma_layer_ahead_0013": {
+    "prompt_tokens": 42000,
+    "kv_bits": 2,
+    "mtp": 4,
+    "golden_greedy_sha256": "dbfd9e7bab1da13c",
+    "baseline_swarm6_458k_6_75g_c1024_f512": {
+      "prefill_s": 26.115,
+      "prefill_tok_s": 1608.3,
+      "moe_dma_ms": 10828.3,
+      "moe_routed_compute_ms": 7382.6,
+      "attn_ms": 3308.8,
+      "gdn_ms": 1502.8,
+      "demand_miss_gib": 98.51,
+      "min_free_vram_mib": 169.0,
+      "exact_sha256": true
+    },
+    "original_swarm6_plus_0013_sdma": {
+      "prefill_s": 18.226,
+      "prefill_tok_s": 2304.4,
+      "speedup_vs_baseline": 1.43,
+      "moe_dma_ms": 444.6,
+      "moe_routed_compute_ms": 8985.4,
+      "prefill_hit_rate": 1.0,
+      "decode_tok_s": 169.8,
+      "min_free_vram_mib": 93.5,
+      "exact_sha256": true
+    },
+    "tuned_262k_7_25g_c2048_f2048_no_prefetch": {
+      "prefill_s": 15.712,
+      "prefill_tok_s": 2673.2,
+      "speedup_vs_baseline": 1.66,
+      "moe_dma_ms": 5156.4,
+      "moe_routed_compute_ms": 3732.4,
+      "min_free_vram_mib": 166.9,
+      "exact_sha256": true
+    },
+    "tuned_262k_7_25g_c2048_f2048_0013_sdma": {
+      "prefill_s_events": 11.58,
+      "prefill_tok_s_events": 3626.9,
+      "prefill_s_wall": 11.405,
+      "prefill_tok_s_wall": 3682.5,
+      "speedup_vs_baseline": 2.29,
+      "moe_dma_ms": 26.8,
+      "moe_routed_compute_ms": 4102.0,
+      "attn_ms": 2950.8,
+      "gdn_ms": 1556.7,
+      "prefill_hit_rate": 1.0,
+      "evictions": 0,
+      "reservation_borrows": 0,
+      "min_free_vram_mib": 452.0,
+      "decode_tok_s": 146.3,
+      "exact_sha256": true
+    },
+    "deep2_slots2_327k_7_10g_c2048_f2048_0013_sdma": {
+      "prefill_s": 11.559,
+      "prefill_tok_s": 3633.7,
+      "moe_dma_ms": 32.5,
+      "min_free_vram_mib": 491.6,
+      "exact_sha256": true
+    },
+    "swarm4_slots4_416k_live_http_52804_tok": {
+      "vram_ctx": 425984,
+      "host_ram_kv_tokens": 762368,
+      "prompt_tokens": 52804,
+      "prefill_tok_s_7_0g": 3542.6,
+      "prefill_tok_s_6_8g": 3139.9,
+      "vram_free_idle_6_8g_mib": 330.0,
+      "vram_free_peak_6_8g_mib": 89.0,
+      "prefill_hit_rate": 1.0
+    },
+    "multi_stream_regression_262k_7_25g_0013_sdma": {
+      "scale_g280_s6_agg_tok_s": 312.6,
+      "scale_g280_s6_jain": 0.99993,
+      "scale_g280_s6_itl_p95_ms": 39.2,
+      "scale_g280_s6_decode_hit_rate": 0.971,
+      "indep_32k_s6_prefill_tok_s": 3733.0,
+      "indep_32k_s6_decode_tok_s": 232.9,
+      "indep_32k_s6_ab_exact_6of6_stream_sha256": true
     }
   }
 }

@@ -56,6 +56,14 @@ EXL3_MOE_OFFLOAD=1 EXL3_ROCM_DECODE_MAX_BSZ=16 EXL3_QSA_COMPACT_RAW_K=1 \
   `python3 benchmarks/microbench_moe_handoff_rocm.py`
 - **Swarm6 RAM-Tier (`CPUPageCache`) `8 × 64K` Overflow & Async GDN Restoration:**
   `EXL3_MOE_OFFLOAD=1 EXL3_GDN_ASYNC_FENCE=1 python3 benchmarks/bench_swarm6_ram_tier.py --model-dir "$EXL3_MODEL_DIR" --sessions 8 --prompt-len 65536`
+- **Adaptive Capacity, Warm-Priority Scheduling & Heterogeneous Growth (live server):**
+  `python3 benchmarks/bench_adaptive_capacity.py --mode scaling` (also supports `--mode unequal-growing` and `--mode cold-storm`)
+- **12-Agent Steady-State (6 VRAM-Resident vs 12 RAM-Switching, live server):**
+  `python3 benchmarks/bench_12_agent_steady_state.py`
+- **12-Agent Parallel Tool-Call Swarm with RAM Switching (live server):**
+  `python3 benchmarks/bench_12_agent_swarm.py`
+- **Patch `0013` Hardware SDMA Layer-Ahead Prefill Prefetch Flags:**
+  `EXL3_MOE_PREFILL_PREFETCH=1 EXL3_MOE_PREFILL_SDMA=1 EXL3_MOE_PREFILL_PREFETCH_WRAP=1 EXL3_MOE_FUSED_ROWS=2048` paired with `--chunk 2048` (e.g., on `bench_swarm_concurrency.py` or server launches).
 - **QSA Compact Ring Bit-Exact Plane Check:**
   `python3 benchmarks/check_qsa_ring_planes.py`
 - **PCIe H2D Expert Transfer Microbenchmark (no model weights required):**

@@ -41,7 +41,6 @@ The installer will automatically:
    - On **RX 9070 XT (`rocm10.0.0`)**: installs from AMD's `whl-next` index (`torch[device-gfx1201]==2.13.0+rocm10.0.0`, `rocm[libraries,devel,device-gfx1201]==10.0.0`), runs `python -m rocm_sdk init`, and intentionally **skips** CUDA-only PyPI `triton-windows` to avoid conflicts with ROCm.
 5. Download and install the matching prebuilt patched `exllamav3` wheel from the release tag (`--no-deps`, so it never overwrites your PyTorch/Triton stack). If no matching wheel is published or you pass `-BuildFromSource`, it falls back to building from source.
 6. Install `exl3-rdna4` in editable mode (`--no-build-isolation --no-deps -e .`) and run `scripts/verify_install.py --check-gpu`.
-7. **Drop in TabbyAPI (enabled by default; pass `-NoTabbyApi` to skip):** clones [TabbyAPI](https://github.com/theroyallab/tabbyAPI) into `third_party\tabbyAPI`, installs its pure-Python FastAPI/Uvicorn dependencies into the same `.venv` (without touching your patched `exllamav3` or PyTorch), copies `config_sample.yml` to `config.yml`, and creates `third_party\tabbyAPI\start_exl3_rdna4.ps1` so you can launch an OpenAI-compatible API server (`http://127.0.0.1:5000/v1`) directly via `main.py` with the recommended `EXL3_*` flags pre-set.
 
 ### Common Installer Flags
 
@@ -53,9 +52,6 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -Gpu 4070ti
 # Use a custom venv path (must not contain spaces)
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -VenvDir C:\venvs\exl3-rdna4
 
-# Skip TabbyAPI (install engine + modules only)
-powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -NoTabbyApi
-
 # Force building patched ExLlamaV3 from source
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -BuildFromSource
 
@@ -63,22 +59,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -BuildFromS
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -SkipVerify
 ```
 
-## Choosing Your OpenAI Server (`exl3-rdna4-server` vs. TabbyAPI)
-
-The Windows installer equips you with **both** OpenAI-compatible servers out of the box (pass `-NoTabbyApi` to install only the built-in server):
-
-| Feature | Option A: `exl3-rdna4-server` (`exl3_rdna4.server`) | Option B: TabbyAPI (`third_party\tabbyAPI`) |
-|---|---|---|
-| **Installed by default?** | Yes (including with `-NoTabbyApi`, zero extra deps) | Yes (skip with `-NoTabbyApi`) |
-| **Default port** | `8081` | `5000` |
-| **Patched C++/HIP/CUDA kernels** | Yes (`0001..0013`) | Yes (`0001..0013`) |
-| **`MoEExpertResidencyManager`** | Yes (native) | No (uses upstream `model.load()`) |
-| **Async `gdn_restore`** | Yes (native) | No |
-| **`AdaptiveSpeculativeController`** | Yes (native) | No |
-| **Tool calling / reasoning / vision / grammar** | Full Qwen4 tool calling, reasoning, `--vision-pinned`, JSON schema grammar, `streaming_load` | Full TabbyAPI feature set (incl. LoRA) |
-| **Best for** | Production OpenAI/Open WebUI server, 12 GiB RTX 4070 Ti 35B MoE offloading, 16 GiB RX 9070 XT 320K–512K / 448K `swarm6` | Resident models needing TabbyAPI-specific workflows (e.g., LoRA) |
-
-### Option A — Built-in `exl3-rdna4-server` (Recommended)
+## Built-in OpenAI-Compatible Server (`exl3-rdna4-server` & `exl3-ctl`)
 
 `exl3-rdna4-server` (`python -m exl3_rdna4.server`, zero extra dependencies) is a full production-grade, OpenAI/Open WebUI-compatible continuous-batching server using Python stdlib HTTP. It supports Qwen4 tool calling, reasoning, `--vision-pinned`, JSON schema grammar, and `streaming_load`, and natively integrates `MoEExpertResidencyManager` (required for 35B MoE offloading on 12 GiB RTX 4070 Ti or 320K–512K / 448K `swarm6` on 16 GiB RX 9070 XT), async `gdn_restore`, and `AdaptiveSpeculativeController`. It exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/slots`, `/props`, `/metrics`, and `/v1/exl3/telemetry`.
 
@@ -127,17 +108,6 @@ You can also invoke the server directly:
 exl3-rdna4-server --model-dir C:\models\YourModel --port 8081 --ctx 32768 --kv 4 --max-batch 4
 # or:
 python -m exl3_rdna4.server --model-dir C:\models\YourModel --port 8081
-```
-
-### Option B — TabbyAPI (Vision / LoRA / Grammar for Resident Models)
-
-TabbyAPI is installed by default into `third_party\tabbyAPI` (skip with `-NoTabbyApi`). It inherits all C++/HIP/CUDA kernel patches (`0001..0008`, `0010`) and adds vision/LoRA/grammar features, but uses upstream `model.load()` without `exl3_rdna4`'s Python MoE residency, async GDN restore, or adaptive speculative hooks.
-
-1. Place an EXL3 model folder inside `third_party\tabbyAPI\models\` and set `model_name:` in `third_party\tabbyAPI\config.yml`.
-2. Start the server (uses `main.py` directly so TabbyAPI never overwrites the patched `exllamav3` wheel):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File third_party\tabbyAPI\start_exl3_rdna4.ps1
 ```
 
 ---

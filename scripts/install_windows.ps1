@@ -16,7 +16,6 @@
     powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
     powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -Gpu 9070xt
     powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -Gpu 4070ti -BuildFromSource
-    powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -NoTabbyApi
 #>
 [CmdletBinding()]
 param(
@@ -28,8 +27,6 @@ param(
     [string]$ReleaseTag = "v0.1.0-win-rc1",
 
     [switch]$BuildFromSource,
-
-    [switch]$NoTabbyApi,
 
     [switch]$SkipVerify
 )
@@ -259,7 +256,7 @@ if (-not $InstalledPrebuilt) {
 # ---------------------------------------------------------------------------
 # Step 6: Install exl3-rdna4 editable package and verify installation
 # ---------------------------------------------------------------------------
-Write-Step "Step 6/7: Installing exl3-rdna4 and verifying runtime"
+Write-Step "Step 6/6: Installing exl3-rdna4 and verifying runtime"
 
 Push-Location $RepoRoot
 try {
@@ -273,94 +270,19 @@ try {
     Pop-Location
 }
 
-# ---------------------------------------------------------------------------
-# Step 7: Optional TabbyAPI drop-in (enabled by default; pass -NoTabbyApi to skip)
-# ---------------------------------------------------------------------------
-$TabbyDir = Join-Path $RepoRoot "third_party\tabbyAPI"
-$TabbyLauncher = Join-Path $TabbyDir "start_exl3_rdna4.ps1"
-
-if (-not $NoTabbyApi) {
-    Write-Step "Step 7/7: Installing TabbyAPI (OpenAI-compatible API server) into $TabbyDir"
-    New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "third_party") | Out-Null
-    if (-not (Test-Path (Join-Path $TabbyDir ".git"))) {
-        Invoke-Checked -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/theroyallab/tabbyAPI.git", $TabbyDir)
-    } else {
-        Write-Host "    Reusing existing TabbyAPI checkout at $TabbyDir."
-    }
-
-    # Install TabbyAPI's pure-Python FastAPI/Uvicorn dependencies into the same venv
-    # without touching our patched exllamav3 or PyTorch runtime.
-    Invoke-Checked -FilePath $VenvPython -Arguments @("-m", "pip", "install", "--no-cache-dir", "--no-build-isolation", $TabbyDir)
-
-    $ConfigSample = Join-Path $TabbyDir "config_sample.yml"
-    $ConfigFile = Join-Path $TabbyDir "config.yml"
-    if ((Test-Path $ConfigSample) -and -not (Test-Path $ConfigFile)) {
-        Copy-Item -Path $ConfigSample -Destination $ConfigFile
-        Write-Host "    Created default TabbyAPI config at $ConfigFile"
-    }
-
-    # Write a launcher that runs main.py directly so TabbyAPI's start.py does not
-    # overwrite our patched exllamav3 wheel.
-    if ($Gpu -eq "9070xt") {
-        $EnvLines = @(
-            '$env:EXL3_ROCM_FUSED_SHGATE = "1"',
-            '$env:EXL3_ROCM_GR_FOLD = "1"',
-            '$env:EXL3_ROCM_FUSED_SHMLP = "1"',
-            '$env:EXL3_ROCM_DECODE_MAX_BSZ = "16"',
-            '$env:EXL3_ROCM_MOE_CONC_PROBE = "1"',
-            '$env:EXL3_ROCM_GDN_FUSE_OP3 = "1"',
-            '$env:EXL3_QSA_COMPACT_RAW_K = "1"',
-            '$env:EXL3_QSA_SHARED_SINGLE_SEQ = "1"'
-        )
-    } else {
-        $EnvLines = @(
-            '$env:EXL3_ROCM_GDN_FUSE_OP3 = "1"',
-            '$env:EXL3_QSA_COMPACT_RAW_K = "1"',
-            '$env:EXL3_QSA_SHARED_SINGLE_SEQ = "1"'
-        )
-    }
-
-    $LauncherBody = @(
-        '$ErrorActionPreference = "Stop"',
-        ($EnvLines -join "`r`n"),
-        "Push-Location `"$TabbyDir`"",
-        'try {',
-        "    & `"$VenvPython`" main.py @args",
-        '} finally {',
-        '    Pop-Location',
-        '}'
-    ) -join "`r`n"
-    Set-Content -Path $TabbyLauncher -Value $LauncherBody -Encoding UTF8
-    Write-Host "    Created TabbyAPI launcher: $TabbyLauncher"
-} else {
-    Write-Step "Step 7/7: Skipping TabbyAPI installation (-NoTabbyApi)"
-}
-
 Write-Host "`nDone! exl3-rdna4 Windows RC install completed for $Gpu ($Backend / $Arch)." -ForegroundColor Green
 Write-Host "Next steps:" -ForegroundColor Green
 Write-Host "  1. Activate the environment:"
 Write-Host "       $ResolvedVenv\Scripts\Activate.ps1"
 Write-Host "  2. Recommended profile for this GPU:"
 Write-Host "       $RecommendedProfile"
-Write-Host "  3. Easiest way to start/stop/inspect the built-in zero-extra-dep OpenAI server (exl3-rdna4-server, CLI-only by default):"
-Write-Host "       exl3-ctl start --model-dir C:\models\YourModel --profile auto --swarm-size 4 --ctx 32768 --port 8081"
+Write-Host "  3. Start/stop/inspect the built-in zero-extra-dep OpenAI server (exl3-rdna4-server, CLI-only by default):"
+Write-Host "       exl3-ctl start --model-dir C:\models\YourModel --profile auto --port 8081"
 Write-Host "       (Supports Qwen4 tool calling, reasoning, --vision-pinned, JSON schema grammar, streaming_load,"
 Write-Host "        MoEExpertResidencyManager, gdn_restore, and AdaptiveSpeculativeController using Python stdlib.)"
+Write-Host "       exl3-ctl chat    # built-in streaming terminal chat (no extra UI needed)"
 Write-Host "       exl3-ctl status / exl3-ctl stop / exl3-ctl logs"
-Write-Host "       Optional local control panel: exl3-ctl gui (opens at http://127.0.0.1:5050)"
-if (-not $NoTabbyApi) {
-    Write-Host "  4. Option B - TabbyAPI (http://127.0.0.1:5000/v1, installed at $TabbyDir):"
-    Write-Host "       OpenAI server with vision/LoRA/grammar support using patched C++/HIP/CUDA kernels (0001..0008),"
-    Write-Host "       best for resident models that fit in VRAM without Python MoE offloading."
-    Write-Host "       Place an EXL3 model folder in $TabbyDir\models\ and edit $TabbyDir\config.yml, then run:"
-    Write-Host "       powershell -ExecutionPolicy Bypass -File $TabbyLauncher"
-    Write-Host "  5. Run CPU unit tests:"
-    Write-Host "       python -B -m unittest discover -s tests -p `"test_*.py`" -v"
-    Write-Host "  6. See docs/windows.md for caveats, source-build tips, and profile details."
-} else {
-    Write-Host "  4. Option B - TabbyAPI was skipped (-NoTabbyApi). Re-run without -NoTabbyApi to install it"
-    Write-Host "     if you want vision/LoRA/grammar support for resident models."
-    Write-Host "  5. Run CPU unit tests:"
-    Write-Host "       python -B -m unittest discover -s tests -p `"test_*.py`" -v"
-    Write-Host "  6. See docs/windows.md for caveats, source-build tips, and profile details."
-}
+Write-Host "       exl3-ctl gui     # optional local web dashboard + browser chat box (http://127.0.0.1:5050)"
+Write-Host "  4. Run CPU unit tests:"
+Write-Host "       python -B -m unittest discover -s tests -p `"test_*.py`" -v"
+Write-Host "  5. See docs/windows.md for caveats, source-build tips, and profile details."

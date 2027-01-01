@@ -87,7 +87,7 @@ Point Open WebUI (or any OpenAI-compatible client) at:
 
 > **⚠️ Experimental Preview — Untested on Hardware:** Windows 11 support (for **AMD Radeon RX 9070 XT `gfx1201`** and **NVIDIA GeForce RTX 4070 Ti `sm_89`**) is an **early preview built on headless `windows-2022` CI runners and has NOT yet been tested on physical Windows GPUs**. All verified benchmark numbers above are from Linux 7.4 on RX 9070 XT.
 
-A one-command PowerShell installer (installing PyTorch, all ExLlamaV3 `v1.7.1` dependencies, patched `exllamav3`, the built-in `exl3-ctl` CLI/OpenAI server, and optional TabbyAPI) is available on the `windows-rc` preview branch:
+A one-command PowerShell installer (installing PyTorch, all ExLlamaV3 `v1.7.1` dependencies, patched `exllamav3`, and the built-in `exl3-ctl` CLI + `exl3-rdna4-server` OpenAI server) is available on the `windows-rc` preview branch:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1

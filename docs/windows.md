@@ -3,9 +3,11 @@
 `exl3-rdna4` provides an experimental Windows 11 Release Candidate installer and GitHub Actions wheel builds for both:
 
 - **AMD Radeon RX 9070 XT** (`gfx1201`, 16 GiB VRAM) — ROCm `10.0.0` / PyTorch `2.13.0+rocm10.0.0`
-- **NVIDIA GeForce RTX 4070 Ti** (`sm_89`, 12 GiB VRAM) — CUDA `12.8` / PyTorch `2.11.0+cu128`
+- **NVIDIA GeForce RTX 4070 Ti / RTX 4070 Ti SUPER** (`sm_89`, 12–16 GiB VRAM) — CUDA `12.8` / PyTorch `2.11.0+cu128`
 
-> **⚠️ UNTESTED EXPERIMENTAL PREVIEW:** Windows 11 support (both RX 9070 XT `gfx1201` ROCm and RTX 4070 Ti `sm_89` CUDA) is an **experimental preview that has NOT been tested on physical Windows GPUs**. Wheels and CPU unit tests are built/verified on headless `windows-2022` CI runners only. All measured benchmark numbers in this repository are from Linux 7.4 on RX 9070 XT. Use at your own risk and please report hardware test results via GitHub Issues.
+> **⚠️ EXPERIMENTAL PREVIEW:** Windows 11 support is an early preview:
+> - **NVIDIA RTX 4070 Ti SUPER (`sm_89`, 16 GiB):** Smoke-tested on physical Windows 11 hardware (driver 595.79, `Qwen4-35B-A3B-EXL3-v3-16GB` loaded in 22s, `/health` OK, live `/v1/chat/completions` verified).
+> - **AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB) on Windows 11:** Built on headless `windows-2022` CI runners and **not yet validated on physical Windows GPUs**. All measured benchmark numbers in this repository are from Linux 7.4 on RX 9070 XT.
 
 ---
 
@@ -134,6 +136,7 @@ python scripts/build_engine.py --src third_party/exllamav3 --backend rocm --arch
 | GPU | VRAM | Recommended Profile | Notes |
 |---|---|---|---|
 | **RTX 4070 Ti** (`sm_89`) | 12 GiB | `rtx4070ti-12g` | Tuned for 12 GiB VRAM headroom with CUDA 12.8. |
+| **RTX 4070 Ti SUPER** (`sm_89`) | 16 GiB | `balanced` (or `swarm6`) | Smoke-tested on Windows 11 (`Qwen4-35B-A3B-EXL3-v3-16GB`, 49K Q4 resident). |
 | **RX 9070 XT** (`gfx1201`) | 16 GiB | `balanced` (or `swarm6`) | `swarm6` targets 6-stream 448K Q2 context workloads. |
 
 ---
@@ -152,6 +155,8 @@ Each job validates that the built `exllamav3` wheel contains a `.pyd` extension 
 
 ## Known Caveats
 
-- **Untested on physical Windows GPUs:** All verified benchmark numbers in the main [README](../README.md) are from Linux 7.4 / RX 9070 XT. Physical Windows 11 GPU validation is pending community/hardware feedback.
+- **PowerShell `ExecutionPolicy`:** Default Windows PowerShell policies block `.venv\Scripts\Activate.ps1`. You can invoke `.\.venv\Scripts\exl3-ctl.exe` directly without activating, or allow local scripts once via `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+- **Windows `pagefile.sys` & Commit Charge:** `PinnedArena` (`mmap.mmap(-1, size)`) commits against the Windows OS commit limit (RAM + pagefile). On systems with a small fixed `pagefile.sys`, `exl3-rdna4-server` automatically clamps `cpu_cache_mib` and `state_mib` when free commit charge is low instead of failing with `WinError 1450`. Set `pagefile.sys` to **System managed** if you want the full CPU page cache and recurrent state cache active for multi-turn / long-context workloads.
+- **Hardware validation status:** All verified throughput/latency benchmark numbers in the main [README](../README.md) are from Linux 7.4 / RX 9070 XT. Windows 11 CUDA `sm_89` has been smoke-tested on an RTX 4070 Ti SUPER; Windows 11 ROCm `gfx1201` has not yet been validated on physical Windows GPUs.
 - **Windows ROCm Triton:** Do not install PyPI `triton-windows` inside an AMD ROCm environment. Some Triton-based fast paths may behave differently or fall back on Windows ROCm; keep an eye on the release notes as upstream ROCm Windows support matures.
 - **MSVC version:** Stick to VS 2022 (`17.x`) when building CUDA 12.8 extensions from source to avoid compiler incompatibility errors.

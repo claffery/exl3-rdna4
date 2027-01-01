@@ -297,8 +297,9 @@ try {
 
 Write-Host "`nDone! exl3-rdna4 Windows RC install completed for $Gpu ($Backend / $Arch)." -ForegroundColor Green
 Write-Host "Next steps:" -ForegroundColor Green
-Write-Host "  1. Activate the environment:"
+Write-Host "  1. Activate the environment (or call .\.venv\Scripts\exl3-ctl.exe directly if ExecutionPolicy blocks Activate.ps1):"
 Write-Host "       $ResolvedVenv\Scripts\Activate.ps1"
+Write-Host "       (To allow Activate.ps1 once: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned)"
 Write-Host "  2. Recommended profile for this GPU:"
 Write-Host "       $RecommendedProfile"
 Write-Host "  3. Start/stop/inspect the built-in zero-extra-dep OpenAI server (exl3-rdna4-server, CLI-only by default):"

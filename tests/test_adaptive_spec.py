@@ -63,6 +63,7 @@ class AdaptiveSpecTests(unittest.TestCase):
         self.assertEqual(PROFILES["swarm6"].max_batch, 6)
         self.assertEqual(PROFILES["swarm6"].shared_chunk_size, 1024)
         self.assertEqual(PROFILES["swarm6"].prefill_cooldown, 6)
+        self.assertEqual(PROFILES["swarm6"].cpu_cache_mib, 3072)
         self.assertEqual(PROFILES["swarm6"].state_cache_mib, 2048)
         self.assertEqual(PROFILES["swarm6"].checkpoint_interval, 32768)
         self.assertEqual(PROFILES["swarm6"].moe_offload_per_layer_reserved, 34)

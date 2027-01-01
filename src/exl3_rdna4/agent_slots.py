@@ -231,7 +231,71 @@ class AgentSlotTracker:
 
     @property
     def max_slots(self) -> int:
-        return self._max_slots
+        with self._lock:
+            return self._max_slots
+
+    def set_max_slots(self, max_slots: int) -> None:
+        """Dynamically update max agent slots (clamped >= 1) without altering existing records."""
+        with self._lock:
+            self._max_slots = max(1, int(max_slots))
+
+    def _find_implicit_match_locked(
+        self,
+        prefix_hashes: list[str] | None,
+        min_prefix_len: int,
+    ) -> AgentSlotRecord | None:
+        """Return the best matching warm implicit record without mutating state."""
+        best_match: AgentSlotRecord | None = None
+        best_k = 0
+        if prefix_hashes and len(prefix_hashes) > 0:
+            for r in self._records.values():
+                if r.explicit_lease or r.in_flight > 0:
+                    continue  # Skip explicit or busy slots
+
+                # Find longest prefix match starting from minimum required length
+                min_k = max(min_prefix_len, r.min_prefix_len)
+                best_k_for_record = 0
+
+                # Try all possible k values >= min_k
+                for k in range(min_k, min(len(prefix_hashes), len(r.prefix_hashes)) + 1):
+                    # Check if first k elements match
+                    if all(prefix_hashes[i] == r.prefix_hashes[i] for i in range(k)):
+                        best_k_for_record = k
+
+                if best_k_for_record > 0 and (
+                    best_k_for_record > best_k
+                    or (
+                        best_k_for_record == best_k
+                        and best_match is not None
+                        and r.last_active_at > best_match.last_active_at
+                    )
+                ):
+                    best_match = r
+                    best_k = best_k_for_record
+        return best_match
+
+    def is_known_agent(
+        self,
+        *,
+        explicit_id: str | None = None,
+        prefix_hashes: list[str] | None = None,
+        min_prefix_len: int = 1,
+    ) -> bool:
+        """Check read-only whether an explicit ID or implicit prefix matches an active/warm agent."""
+        with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            if explicit_id:
+                return explicit_id in self._records
+            return self._find_implicit_match_locked(prefix_hashes, min_prefix_len) is not None
+
+    def get_agent_turns(self, agent_id: str | None) -> int:
+        """Return the recorded turn count for an agent (0 if unknown)."""
+        if not agent_id:
+            return 0
+        with self._lock:
+            r = self._records.get(agent_id)
+            return int(r.turns) if r is not None else 0
 
     @property
     def idle_ttl_s(self) -> float:
@@ -446,28 +510,8 @@ class AgentSlotTracker:
             
             else:
                 # Implicit matching via prefix hashes
-                best_match = None
-                best_k = 0
-                
-                if prefix_hashes and len(prefix_hashes) > 0:
-                    for r in self._records.values():
-                        if r.explicit_lease or r.in_flight > 0:
-                            continue  # Skip explicit or busy slots
-                        
-                        # Find longest prefix match starting from minimum required length
-                        min_k = max(min_prefix_len, r.min_prefix_len)
-                        best_k_for_record = 0
-                        
-                        # Try all possible k values >= min_k
-                        for k in range(min_k, min(len(prefix_hashes), len(r.prefix_hashes)) + 1):
-                            # Check if first k elements match
-                            if all(prefix_hashes[i] == r.prefix_hashes[i] for i in range(k)):
-                                best_k_for_record = k
-                        
-                        if best_k_for_record > 0 and (best_k_for_record > best_k or (best_k_for_record == best_k and best_match and r.last_active_at > best_match.last_active_at)):
-                            best_match = r
-                            best_k = best_k_for_record
-                
+                best_match = self._find_implicit_match_locked(prefix_hashes, min_prefix_len)
+
                 if best_match:
                     r = best_match
                     
@@ -529,6 +573,14 @@ class AgentSlotTracker:
                 r = self._records[agent_id]
                 if slot_id not in r.active_slot_ids:
                     r.active_slot_ids.append(slot_id)
+
+    def get_agent_context_tokens(self, agent_id: str | None) -> int:
+        """Return the last recorded context token count for an agent (0 if unknown/cold)."""
+        if not agent_id:
+            return 0
+        with self._lock:
+            r = self._records.get(agent_id)
+            return int(r.context_tokens) if r is not None else 0
 
     def finish_request(
         self,
@@ -614,6 +666,10 @@ class AgentSlotTracker:
             now = self._clock()
             self._prune_expired_locked(now)
             return self._summary_locked(now)
+
+    def records_snapshot(self) -> list[dict[str, Any]]:
+        """Return serialized records for all active and warm agents."""
+        return self.snapshot()["agents"]
 
     def snapshot(self) -> dict[str, Any]:
         """Get complete snapshot of all agent slots and their state."""

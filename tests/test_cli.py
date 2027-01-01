@@ -434,17 +434,31 @@ class ChatAndProxyTests(unittest.TestCase):
 
 class AgentSlotsTests(unittest.TestCase):
     def test_build_serve_command_with_agent_slots(self):
-        # Test default profile max_agent_slots
+        # Test adaptive capacity default (--max-agent-slots 0)
         cmd = cli.build_serve_command("/models/qwen", profile="swarm6")
         prof = PROFILES["swarm6"]
         self.assertIn("--max-agent-slots", cmd)
-        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], str(prof.max_agent_slots))
+        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], "0")
+        self.assertNotIn("--no-adaptive-capacity", cmd)
         self.assertNotIn("--agent-idle-ttl", cmd)
         self.assertNotIn("--enforce-agent-slots", cmd)
 
-        # Test explicit max_agent_slots
-        cmd = cli.build_serve_command("/models/qwen", profile="swarm6", max_agent_slots=20)
-        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], "20")
+        # Test --no-adaptive-capacity falls back to profile max_agent_slots
+        cmd_no_adapt = cli.build_serve_command("/models/qwen", profile="swarm6", adaptive_capacity=False)
+        self.assertEqual(cmd_no_adapt[cmd_no_adapt.index("--max-agent-slots") + 1], str(prof.max_agent_slots))
+        self.assertIn("--no-adaptive-capacity", cmd_no_adapt)
+
+        # Test explicit max_agent_slots and host cache overrides
+        cmd = cli.build_serve_command(
+            "/models/qwen",
+            profile="swarm6",
+            max_agent_slots=16,
+            cpu_cache_mib=0,
+            state_cache_mib=0,
+        )
+        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], "16")
+        self.assertEqual(cmd[cmd.index("--cpu-cache-mib") + 1], "0")
+        self.assertEqual(cmd[cmd.index("--state-mib") + 1], "0")
 
         # Test agent_idle_ttl
         cmd = cli.build_serve_command("/models/qwen", profile="swarm6", agent_idle_ttl=300.0)
@@ -500,6 +514,43 @@ class AgentSlotsTests(unittest.TestCase):
         info["agent_slots"]["oversubscribed"] = 2
         summary = cli.format_status_summary(info)
         self.assertIn("Agent slots: 9/12 occupied (2 processing, 7 warm, 3 free) [OVERSUBSCRIBED +2]", summary)
+
+    def test_format_status_summary_with_capacity_and_deferral(self):
+        info = {
+            "state": "RUNNING",
+            "url": "http://127.0.0.1:8081/v1",
+            "pid": 1234,
+            "uptime_s": 50.0,
+            "model": "test-model",
+            "profile": "swarm6",
+            "vram": {"vram_used_mib": 15000, "vram_total_mib": 16304},
+            "log_file": "/tmp/test.log",
+            "queued_requests": 2,
+            "capacity": {
+                "mode": "adaptive",
+                "recommended_agent_slots": 14,
+                "available_agent_slots": 3,
+                "limiting_resource": "host_kv_cache",
+                "pressure_level": "elevated",
+                "current_context_tokens": 380000,
+                "current_context_mib": 5120.0,
+                "projected_context_tokens": 475000,
+                "projected_context_mib": 6400.0,
+                "ram_resident_agents": 4,
+                "queued_requests": 2,
+                "deferral_reason": "host_kv_cache_exhausted",
+            },
+        }
+        summary = cli.format_status_summary(info)
+        self.assertIn(
+            "Capacity:   adaptive | recommended=14, available=3, limiting=host_kv_cache, pressure=elevated",
+            summary,
+        )
+        self.assertIn(
+            "Contexts:   380,000 tok (5120 MiB) -> projected 475,000 tok (6400 MiB) | RAM-resident=4, queued=2",
+            summary,
+        )
+        self.assertIn("Deferral:   host_kv_cache_exhausted", summary)
 
     def test_gui_endpoints_with_agent_slots(self):
         server = gui.create_server(host="127.0.0.1", port=0)
@@ -621,6 +672,67 @@ class AgentSlotsTests(unittest.TestCase):
 
         self.assertEqual(st["vram"]["vram_free_mib"], 582.0)
         self.assertEqual(st["vram"]["vram_used_mib"], 15794.0)
+
+    def test_gui_capacity_status_and_start_payload(self) -> None:
+        server = gui.create_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            mock_status = {
+                "state": "RUNNING",
+                "running": True,
+                "healthy": True,
+                "pid": 4321,
+                "host": "127.0.0.1",
+                "port": 8081,
+                "url": "http://127.0.0.1:8081/v1",
+                "queued_requests": 1,
+                "capacity": {
+                    "mode": "adaptive",
+                    "recommended_agent_slots": 14,
+                    "available_agent_slots": 3,
+                    "limiting_resource": "host_kv_cache",
+                    "pressure_level": "nominal",
+                    "deferral_reason": None,
+                },
+            }
+            with patch("exl3_rdna4.cli.get_status", return_value=mock_status):
+                with urlopen(f"{base}/api/status", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(data["capacity"]["limiting_resource"], "host_kv_cache")
+                    self.assertEqual(data["queued_requests"], 1)
+
+                with urlopen(f"{base}/", timeout=3) as resp:
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("cap-limiting", html)
+                    self.assertIn("cap-deferral", html)
+                    self.assertIn("f-cpu-cache", html)
+                    self.assertIn("f-state-cache", html)
+
+            with patch("exl3_rdna4.cli.start_server", return_value={"ok": True, "state": "RUNNING"}) as mock_start:
+                req = Request(
+                    f"{base}/api/start",
+                    data=json.dumps(
+                        {
+                            "model_dir": "/models/qwen",
+                            "cpu_cache_mib": 0,
+                            "state_cache_mib": 2048,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(mock_start.call_args.kwargs["cpu_cache_mib"], 0)
+                self.assertEqual(mock_start.call_args.kwargs["state_cache_mib"], 2048)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

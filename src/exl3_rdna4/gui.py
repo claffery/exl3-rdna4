@@ -135,10 +135,15 @@ _INDEX_HTML = """<!doctype html>
     </div>
     <div style="margin-top:12px">
       <div class="row" style="font-size:12px;color:var(--muted)">
-        <span>Agent Slots</span>
+        <span>Agent Slots &amp; Capacity <span id="cap-mode" class="badge" style="margin-left:6px">-</span> <span id="cap-limiting" class="badge" style="margin-left:4px">-</span></span>
         <span id="agent-slots-text">-</span>
       </div>
       <div class="bar" id="agent-slots-bar-wrap"><div id="agent-slots-bar"></div></div>
+      <div class="row" style="font-size:11px;color:var(--muted);margin-top:6px">
+        <span id="cap-context-text">-</span>
+        <span id="cap-ram-text">-</span>
+      </div>
+      <div id="cap-deferral" style="display:none;margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.15);color:#fbbf24;font-size:12px"></div>
     </div>
   </div>
 
@@ -153,9 +158,11 @@ _INDEX_HTML = """<!doctype html>
       <label>KV Bits<select id="f-kv"><option value="">default</option><option value="2">Q2</option><option value="3">Q3</option><option value="4">Q4</option><option value="8">Q8</option><option value="16">FP16</option></select></label>
       <label>MoE Policy<input id="f-moe-policy" placeholder="none / hybrid_pin_lru"></label>
       <label>MoE VRAM Budget (GiB)<input id="f-moe-budget" type="number" step="0.25" placeholder="default" min="0"></label>
-      <label>Max Agent Slots<input id="f-agent-slots" type="number" placeholder="profile default" min="1"></label>
+      <label>Max Agent Slots<input id="f-agent-slots" type="number" placeholder="auto (adaptive)" min="0"></label>
       <label>Agent Idle TTL (s)<input id="f-agent-ttl" type="number" placeholder="180" min="1"></label>
       <label>Enforce Agent Cap<select id="f-enforce-agents"><option value="false">report-only</option><option value="true">enforce (429)</option></select></label>
+      <label>Host KV Cache (MiB)<input id="f-cpu-cache" type="number" placeholder="profile / 0=auto" min="0"></label>
+      <label>Host State Cache (MiB)<input id="f-state-cache" type="number" placeholder="profile / 0=auto" min="0"></label>
     </div>
     <div class="row" style="margin-top:12px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -215,6 +222,8 @@ function payloadFromForm() {
     max_agent_slots: num($("f-agent-slots").value),
     agent_idle_ttl: num($("f-agent-ttl").value),
     enforce_agent_slots: $("f-enforce-agents").value === "true",
+    cpu_cache_mib: num($("f-cpu-cache").value),
+    state_cache_mib: num($("f-state-cache").value),
   };
 }
 
@@ -275,9 +284,13 @@ async function refreshStatus() {
   }
 
   const a = s.agent_slots;
+  const cap = s.capacity;
   if (a && a.total) {
     const pct = Math.min(100, Math.max(0, (a.occupied / a.total) * 100));
     let status = `${a.occupied} / ${a.total} occupied (${a.processing} processing, ${a.warm} warm, ${a.available} free)`;
+    if (cap && cap.recommended_agent_slots != null) {
+      status += ` | rec=${cap.recommended_agent_slots}`;
+    }
     if (a.oversubscribed > 0) status += ` [OVERSUBSCRIBED +${a.oversubscribed}]`;
     else if (a.is_full) status += ` [FULL]`;
     $("agent-slots-text").textContent = status;
@@ -287,6 +300,42 @@ async function refreshStatus() {
     $("agent-slots-text").textContent = "-";
     $("agent-slots-bar").style.width = "0%";
     $("agent-slots-bar-wrap").className = "bar";
+  }
+
+  if (cap) {
+    $("cap-mode").textContent = cap.mode || "adaptive";
+    $("cap-mode").className = "badge " + (cap.mode === "adaptive" ? "on" : "off");
+    $("cap-limiting").textContent = cap.limiting_resource ? `limit: ${cap.limiting_resource}` : "-";
+    const curMib = cap.current_context_mib != null ? cap.current_context_mib.toFixed(0) : "-";
+    const projMib = cap.projected_context_mib != null ? cap.projected_context_mib.toFixed(0) : "-";
+    const ramRes = cap.ram_resident_agents ?? 0;
+    const queued = cap.queued_requests ?? s.queued_requests ?? 0;
+    $("cap-context-text").textContent = `Context: ${curMib} -> ${projMib} MiB | RAM-resident: ${ramRes}, queued: ${queued}`;
+    const hw = cap.hardware || {};
+    if (hw.ram_available_mib != null && hw.ram_total_mib != null) {
+      $("cap-ram-text").textContent = `System RAM free: ${hw.ram_available_mib.toFixed(0)} / ${hw.ram_total_mib.toFixed(0)} MiB`;
+    } else {
+      $("cap-ram-text").textContent = "";
+    }
+    const defEl = $("cap-deferral");
+    if (cap.deferral_reason || (cap.pressure_level && cap.pressure_level !== "nominal")) {
+      const parts = [];
+      if (cap.pressure_level && cap.pressure_level !== "nominal") parts.push(`Pressure: ${cap.pressure_level}`);
+      if (cap.deferral_reason) parts.push(`Deferral: ${cap.deferral_reason}`);
+      defEl.textContent = parts.join(" | ");
+      defEl.style.display = "block";
+    } else {
+      defEl.style.display = "none";
+      defEl.textContent = "";
+    }
+  } else {
+    $("cap-mode").textContent = "-";
+    $("cap-mode").className = "badge";
+    $("cap-limiting").textContent = "-";
+    $("cap-context-text").textContent = "-";
+    $("cap-ram-text").textContent = "";
+    $("cap-deferral").style.display = "none";
+    $("cap-deferral").textContent = "";
   }
 
   if (!$("f-model").value && s.model_dir) $("f-model").value = s.model_dir;
@@ -565,6 +614,8 @@ class GuiHandler(BaseHTTPRequestHandler):
                 max_agent_slots = _opt_int(body.get("max_agent_slots"), "max_agent_slots")
                 agent_idle_ttl = _opt_float(body.get("agent_idle_ttl"), "agent_idle_ttl")
                 enforce_agent_slots = bool(body.get("enforce_agent_slots", False))
+                cpu_cache_mib = _opt_int(body.get("cpu_cache_mib"), "cpu_cache_mib")
+                state_cache_mib = _opt_int(body.get("state_cache_mib"), "state_cache_mib")
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -584,6 +635,8 @@ class GuiHandler(BaseHTTPRequestHandler):
                 max_agent_slots=max_agent_slots,
                 agent_idle_ttl=agent_idle_ttl,
                 enforce_agent_slots=enforce_agent_slots,
+                cpu_cache_mib=cpu_cache_mib,
+                state_cache_mib=state_cache_mib,
                 foreground=False,
                 wait=False,
             )

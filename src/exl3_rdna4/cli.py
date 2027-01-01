@@ -582,6 +582,11 @@ def build_serve_command(
     max_agent_slots: int | None = None,
     agent_idle_ttl: float | None = None,
     enforce_agent_slots: bool = False,
+    max_concurrent_prefills: int | None = None,
+    heavy_prefill_tokens: int | None = None,
+    cpu_cache_mib: int | None = None,
+    state_cache_mib: int | None = None,
+    adaptive_capacity: bool | None = None,
 ) -> list[str]:
     """Build the subprocess argv list for `python -m exl3_rdna4.server`."""
     del host, backend
@@ -607,7 +612,22 @@ def build_serve_command(
         if moe_budget_gib is not None
         else float(prof.moe_offload_budget_gib)
     )
-    eff_agent_slots = max(1, int(max_agent_slots if max_agent_slots is not None else prof.max_agent_slots))
+    eff_cpu_cache_mib = (
+        max(0, int(cpu_cache_mib))
+        if cpu_cache_mib is not None
+        else int(prof.cpu_cache_mib)
+    )
+    eff_state_cache_mib = (
+        max(0, int(state_cache_mib))
+        if state_cache_mib is not None
+        else int(prof.state_cache_mib)
+    )
+    if max_agent_slots is not None:
+        eff_agent_slots = max(0, int(max_agent_slots))
+    elif adaptive_capacity is False:
+        eff_agent_slots = int(prof.max_agent_slots)
+    else:
+        eff_agent_slots = 0
 
     cmd = [
         sys.executable,
@@ -636,9 +656,9 @@ def build_serve_command(
         "--prefill-cooldown",
         str(prof.prefill_cooldown),
         "--cpu-cache-mib",
-        str(prof.cpu_cache_mib),
+        str(eff_cpu_cache_mib),
         "--state-mib",
-        str(prof.state_cache_mib),
+        str(eff_state_cache_mib),
         "--checkpoint-interval",
         str(prof.checkpoint_interval),
         "--moe-offload-policy",
@@ -651,10 +671,16 @@ def build_serve_command(
         str(prof.spec_disable_at_batch),
     ]
     cmd.extend(["--max-agent-slots", str(eff_agent_slots)])
+    if adaptive_capacity is False:
+        cmd.append("--no-adaptive-capacity")
     if agent_idle_ttl is not None:
         cmd.extend(["--agent-idle-ttl", str(float(agent_idle_ttl))])
     if enforce_agent_slots:
         cmd.append("--enforce-agent-slots")
+    if max_concurrent_prefills is not None:
+        cmd.extend(["--max-concurrent-prefills", str(max(0, int(max_concurrent_prefills)))])
+    if heavy_prefill_tokens is not None:
+        cmd.extend(["--heavy-prefill-tokens", str(max(1, int(heavy_prefill_tokens)))])
     if prof.gdn_single_fence:
         cmd.append("--gdn-single-fence")
     if prof.moe_offload_pool_slots is not None:
@@ -689,6 +715,10 @@ def get_status() -> dict[str, Any]:
     agent_slots = (health or {}).get("agent_slots")
     if not isinstance(agent_slots, dict):
         agent_slots = None
+    capacity = (health or {}).get("capacity")
+    if not isinstance(capacity, dict):
+        capacity = None
+    queued_requests = (health or {}).get("queued_requests")
     slots_processing = (health or {}).get("slots_processing")
     max_batch = (health or {}).get("max_batch")
     started_at = saved.get("started_at")
@@ -728,6 +758,8 @@ def get_status() -> dict[str, Any]:
         "moe_budget_gib": (health or {}).get("moe_budget_gib", saved.get("moe_budget_gib")),
         "backend": saved.get("backend"),
         "agent_slots": agent_slots if isinstance(agent_slots, dict) else None,
+        "capacity": capacity,
+        "queued_requests": queued_requests,
         "slots_processing": slots_processing,
         "max_batch": max_batch,
         "max_agent_slots": (agent_slots or {}).get("total", saved.get("max_agent_slots")),
@@ -756,6 +788,11 @@ def start_server(
     max_agent_slots: int | None = None,
     agent_idle_ttl: float | None = None,
     enforce_agent_slots: bool = False,
+    max_concurrent_prefills: int | None = None,
+    heavy_prefill_tokens: int | None = None,
+    cpu_cache_mib: int | None = None,
+    state_cache_mib: int | None = None,
+    adaptive_capacity: bool | None = None,
     foreground: bool = False,
     wait: bool = True,
     wait_timeout: float = 120.0,
@@ -802,6 +839,11 @@ def start_server(
         max_agent_slots=max_agent_slots,
         agent_idle_ttl=agent_idle_ttl,
         enforce_agent_slots=enforce_agent_slots,
+        max_concurrent_prefills=max_concurrent_prefills,
+        heavy_prefill_tokens=heavy_prefill_tokens,
+        cpu_cache_mib=cpu_cache_mib,
+        state_cache_mib=state_cache_mib,
+        adaptive_capacity=adaptive_capacity,
     )
     env = _build_serve_env(
         profile=profile,
@@ -856,6 +898,11 @@ def start_server(
         "max_agent_slots": int(max_agent_slots) if max_agent_slots is not None else None,
         "agent_idle_ttl": float(agent_idle_ttl) if agent_idle_ttl is not None else None,
         "enforce_agent_slots": enforce_agent_slots,
+        "cpu_cache_mib": int(cpu_cache_mib) if cpu_cache_mib is not None else None,
+        "state_cache_mib": int(state_cache_mib) if state_cache_mib is not None else None,
+        "adaptive_capacity": adaptive_capacity,
+        "max_concurrent_prefills": int(max_concurrent_prefills) if max_concurrent_prefills is not None else None,
+        "heavy_prefill_tokens": int(heavy_prefill_tokens) if heavy_prefill_tokens is not None else None,
         "started_at": started_at,
         "log_file": str(log_path),
         "cmd": cmd,
@@ -1052,6 +1099,34 @@ def format_status_summary(info: dict[str, Any]) -> str:
         lines.append(gpu_batch_str)
     if agent_slots_str:
         lines.append(agent_slots_str)
+
+    capacity = info.get("capacity")
+    if isinstance(capacity, dict):
+        cap_mode = capacity.get("mode", "adaptive")
+        cap_rec = capacity.get("recommended_agent_slots", "-")
+        cap_avail = capacity.get("available_agent_slots", "-")
+        cap_lim = capacity.get("limiting_resource", "-")
+        cap_press = capacity.get("pressure_level", "-")
+        lines.append(
+            f"Capacity:   {cap_mode} | recommended={cap_rec}, available={cap_avail}, "
+            f"limiting={cap_lim}, pressure={cap_press}"
+        )
+        cur_tok = int(capacity.get("current_context_tokens") or 0)
+        cur_mib = float(capacity.get("current_context_mib") or 0.0)
+        proj_tok = int(capacity.get("projected_context_tokens") or 0)
+        proj_mib = float(capacity.get("projected_context_mib") or 0.0)
+        ram_res = capacity.get("ram_resident_agents", 0)
+        queued = capacity.get("queued_requests")
+        if queued is None:
+            queued = info.get("queued_requests")
+        queued_val = queued if queued is not None else 0
+        lines.append(
+            f"Contexts:   {cur_tok:,} tok ({cur_mib:.0f} MiB) -> projected {proj_tok:,} tok "
+            f"({proj_mib:.0f} MiB) | RAM-resident={ram_res}, queued={queued_val}"
+        )
+        deferral_reason = capacity.get("deferral_reason")
+        if deferral_reason:
+            lines.append(f"Deferral:   {deferral_reason}")
     return "\n".join(lines)
 
 
@@ -1088,6 +1163,36 @@ def _add_server_options(parser: argparse.ArgumentParser, *, model_required: bool
     parser.add_argument("--max-agent-slots", type=int, default=None, help="Max concurrent agent slots")
     parser.add_argument("--agent-idle-ttl", type=float, default=None, help="Agent idle TTL in seconds")
     parser.add_argument("--enforce-agent-slots", action="store_true", default=False, help="Enforce agent slot limits")
+    parser.add_argument(
+        "--max-concurrent-prefills",
+        type=int,
+        default=None,
+        help="Max concurrent heavy cold prefills admitted to GPU slots (default: 1; 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--heavy-prefill-tokens",
+        type=int,
+        default=None,
+        help="Uncached token threshold for heavy cold prefill classification (default: 4096)",
+    )
+    parser.add_argument(
+        "--cpu-cache-mib",
+        type=int,
+        default=None,
+        help="Host KV cache MiB (0 = auto-size from system RAM)",
+    )
+    parser.add_argument(
+        "--state-mib",
+        type=int,
+        default=None,
+        help="Host state cache MiB (0 = auto-size from system RAM)",
+    )
+    parser.add_argument(
+        "--adaptive-capacity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable hardware-aware adaptive capacity (default: enabled)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1209,6 +1314,11 @@ def main(argv: list[str] | None = None) -> int:
             max_agent_slots=args.max_agent_slots,
             agent_idle_ttl=args.agent_idle_ttl,
             enforce_agent_slots=args.enforce_agent_slots,
+            max_concurrent_prefills=args.max_concurrent_prefills,
+            heavy_prefill_tokens=args.heavy_prefill_tokens,
+            cpu_cache_mib=args.cpu_cache_mib,
+            state_cache_mib=args.state_mib,
+            adaptive_capacity=args.adaptive_capacity,
             foreground=args.foreground,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,
@@ -1252,6 +1362,19 @@ def main(argv: list[str] | None = None) -> int:
             "max_agent_slots": args.max_agent_slots if args.max_agent_slots is not None else saved.get("max_agent_slots"),
             "agent_idle_ttl": args.agent_idle_ttl if args.agent_idle_ttl is not None else saved.get("agent_idle_ttl"),
             "enforce_agent_slots": args.enforce_agent_slots if args.enforce_agent_slots else saved.get("enforce_agent_slots", False),
+            "cpu_cache_mib": args.cpu_cache_mib if args.cpu_cache_mib is not None else saved.get("cpu_cache_mib"),
+            "state_cache_mib": args.state_mib if args.state_mib is not None else saved.get("state_cache_mib"),
+            "adaptive_capacity": args.adaptive_capacity if args.adaptive_capacity is not None else saved.get("adaptive_capacity"),
+            "max_concurrent_prefills": (
+                args.max_concurrent_prefills
+                if args.max_concurrent_prefills is not None
+                else saved.get("max_concurrent_prefills")
+            ),
+            "heavy_prefill_tokens": (
+                args.heavy_prefill_tokens
+                if args.heavy_prefill_tokens is not None
+                else saved.get("heavy_prefill_tokens")
+            ),
         }
         stop_res = stop_server(force=args.force)
         if not stop_res.get("ok"):
@@ -1276,6 +1399,11 @@ def main(argv: list[str] | None = None) -> int:
             max_agent_slots=cfg["max_agent_slots"],
             agent_idle_ttl=cfg["agent_idle_ttl"],
             enforce_agent_slots=cfg["enforce_agent_slots"],
+            cpu_cache_mib=cfg["cpu_cache_mib"],
+            state_cache_mib=cfg["state_cache_mib"],
+            adaptive_capacity=cfg["adaptive_capacity"],
+            max_concurrent_prefills=cfg["max_concurrent_prefills"],
+            heavy_prefill_tokens=cfg["heavy_prefill_tokens"],
             foreground=False,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,

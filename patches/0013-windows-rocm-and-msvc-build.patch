@@ -23,7 +23,7 @@ diff --git a/exllamav3/exllamav3_ext/rocm/compat.h b/exllamav3/exllamav3_ext/roc
 index 00000000..11111111 100644
 --- a/exllamav3/exllamav3_ext/rocm/compat.h
 +++ b/exllamav3/exllamav3_ext/rocm/compat.h
-@@ -34,9 +34,18 @@
+@@ -34,9 +34,24 @@
  // declarations; give them the CUDA qualifiers hipcc would otherwise supply
  
  #if !defined(__HIPCC__)
@@ -33,6 +33,12 @@ index 00000000..11111111 100644
 +    #if defined(_MSC_VER) && !defined(__clang__)
 +        #if !defined(__restrict__)
 +            #define __restrict__ __restrict
++        #endif
++        #if !defined(__inline__)
++            #define __inline__ inline
++        #endif
++        #if !defined(__extension__)
++            #define __extension__
 +        #endif
 +        #if !defined(__align__)
 +            #define __align__(x) __declspec(align(x))

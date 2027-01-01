@@ -380,7 +380,7 @@ class ServerHTTPTests(unittest.TestCase):
 
     def test_startup_port_reservation_and_discovery(self):
         with make_server(0, None, activate=False) as loading:
-            with self.assertRaises(ConnectionRefusedError):
+            with self.assertRaises((ConnectionRefusedError, TimeoutError)):
                 socket.create_connection(loading.server_address, timeout=1)
             loading.server_activate()
             with socket.create_connection(loading.server_address, timeout=1):

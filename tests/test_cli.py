@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -272,6 +273,159 @@ class GuiServerTests(unittest.TestCase):
                         with self.assertRaises(HTTPError) as ctx:
                             urlopen(req, timeout=3)
                         self.assertEqual(ctx.exception.code, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+class _FakeOpenAIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_GET(self):  # noqa: N802
+        if self.path == "/v1/models":
+            raw = json.dumps({"data": [{"id": "fake-qwen"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):  # noqa: N802
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        if body.get("stream"):
+            events = [
+                {"choices": [{"delta": {"reasoning_content": "Let me "}}]},
+                {"choices": [{"delta": {"reasoning_content": "think."}}]},
+                {"choices": [{"delta": {"content": "Hello "}}]},
+                {"choices": [{"delta": {"content": "world!"}}]},
+            ]
+            chunks = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+            raw = chunks.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        payload = {
+            "model": body.get("model") or "fake-qwen",
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Brief thought.",
+                        "content": "Hi from fake server!",
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11},
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class ChatAndProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
+        self.fake_port = self.fake.server_address[1]
+        self.fake_thread = threading.Thread(target=self.fake.serve_forever, daemon=True)
+        self.fake_thread.start()
+
+    def tearDown(self):
+        self.fake.shutdown()
+        self.fake.server_close()
+        self.fake_thread.join(timeout=2)
+
+    def test_stream_chat_events_sse(self):
+        events = list(
+            cli.stream_chat_events(
+                [{"role": "user", "content": "hi"}],
+                host="127.0.0.1",
+                port=self.fake_port,
+                stream=True,
+            )
+        )
+        self.assertEqual(
+            events,
+            [
+                ("reasoning", "Let me "),
+                ("reasoning", "think."),
+                ("content", "Hello "),
+                ("content", "world!"),
+            ],
+        )
+
+    def test_chat_completion_streaming_and_non_streaming(self):
+        streamed = cli.chat_completion(
+            [{"role": "user", "content": "hi"}],
+            port=self.fake_port,
+            stream=True,
+        )
+        self.assertEqual(streamed["model"], "fake-qwen")
+        self.assertEqual(streamed["reasoning_content"], "Let me think.")
+        self.assertEqual(streamed["content"], "Hello world!")
+
+        plain = cli.chat_completion(
+            [{"role": "user", "content": "hi"}],
+            port=self.fake_port,
+            stream=False,
+        )
+        self.assertEqual(plain["model"], "fake-qwen")
+        self.assertEqual(plain["reasoning_content"], "Brief thought.")
+        self.assertEqual(plain["content"], "Hi from fake server!")
+        self.assertEqual(plain["usage"]["total_tokens"], 11)
+
+    def test_gui_chat_proxy_endpoint(self):
+        server = gui.create_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "server.json").write_text(
+                    json.dumps({"host": "127.0.0.1", "port": self.fake_port}),
+                    encoding="utf-8",
+                )
+                with patch.dict(os.environ, {"EXL3_STATE_DIR": tmp}):
+                    with urlopen(f"{base}/", timeout=3) as resp:
+                        html = resp.read().decode("utf-8")
+                        self.assertIn("chat-input", html)
+                        self.assertIn("btn-chat-send", html)
+
+                    req = Request(
+                        f"{base}/api/chat",
+                        data=json.dumps(
+                            {
+                                "messages": [{"role": "user", "content": "hello"}],
+                                "temperature": 0.5,
+                                "max_tokens": 128,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(data["content"], "Hi from fake server!")
+                        self.assertEqual(data["reasoning_content"], "Brief thought.")
+                        self.assertEqual(data["model"], "fake-qwen")
+                        self.assertEqual(data["usage"]["total_tokens"], 11)
         finally:
             server.shutdown()
             server.server_close()

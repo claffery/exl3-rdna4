@@ -88,6 +88,9 @@ The easiest way to run the server is via the `exl3-ctl` workflow CLI, which wrap
 # Start the server with a named profile
 exl3-ctl start --profile auto --swarm-size 6 --ctx 320000
 
+# Interactive streaming chat REPL (no extra tools required)
+exl3-ctl chat
+
 # Check server status
 exl3-ctl status
 
@@ -103,7 +106,7 @@ exl3-ctl stop
 # List available profiles
 exl3-ctl profiles
 
-# Opt-in GUI mode (not the default)
+# Opt-in web GUI with built-in browser chat box (no Open WebUI required)
 exl3-ctl gui --profile swarm6
 ```
 

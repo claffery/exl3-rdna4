@@ -9,12 +9,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from . import cli
 
-_MAX_BODY_BYTES = 64 * 1024
+_MAX_BODY_BYTES = 1024 * 1024
 
 _INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -83,6 +84,29 @@ _INDEX_HTML = """<!doctype html>
     color: #c6d0e0; white-space: pre-wrap;
   }
   .msg { font-size: 12px; color: var(--warn); min-height: 16px; }
+  .chat-log {
+    background: #0b0d11; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; min-height: 200px; max-height: 360px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .chat-empty { color: var(--muted); font-size: 12px; }
+  .chat-msg { padding: 8px 11px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+  .chat-msg.user { background: #1e2a3f; align-self: flex-end; max-width: 85%; }
+  .chat-msg.assistant { background: #141923; border: 1px solid var(--border); align-self: flex-start; max-width: 92%; }
+  .chat-msg.error { background: rgba(231,76,60,.12); border: 1px solid rgba(231,76,60,.4); color: #ff9c92; }
+  .chat-role { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 4px; }
+  .chat-think { margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+  .chat-think summary { cursor: pointer; user-select: none; }
+  .chat-think pre { margin-top: 4px; max-height: 160px; font-size: 11px; }
+  textarea {
+    width: 100%; min-height: 58px; resize: vertical;
+    background: #0d1015; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px 10px; font: inherit;
+  }
+  .chat-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .chat-params { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .chat-params label { flex-direction: row; align-items: center; gap: 5px; }
+  .chat-params input { width: 78px; padding: 4px 6px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -128,6 +152,29 @@ _INDEX_HTML = """<!doctype html>
         <button id="btn-stop" class="danger" onclick="stopServer()">Stop</button>
       </div>
       <div id="action-msg" class="msg"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <h2 style="margin:0">Chat</h2>
+      <span id="chat-status" class="msg"></span>
+    </div>
+    <div id="chat-log" class="chat-log">
+      <div class="chat-empty">Send a message to chat with the running local server.</div>
+    </div>
+    <div style="margin-top:10px">
+      <textarea id="chat-input" placeholder="Type a message... (Enter to send, Shift+Enter for newline)"></textarea>
+      <div class="chat-controls">
+        <div class="chat-params">
+          <label>Temp<input id="chat-temp" type="number" step="0.1" min="0" max="2" value="0.7"></label>
+          <label>Max tokens<input id="chat-max-tokens" type="number" step="64" min="1" max="32768" value="1024"></label>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button id="btn-chat-clear" class="secondary" onclick="clearChat()">Clear</button>
+          <button id="btn-chat-send" onclick="sendChat()">Send</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -252,6 +299,101 @@ async function restartServer() {
   await fetch("/api/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
   await startServer();
 }
+
+const chatHistory = [];
+let chatBusy = false;
+
+function appendChatBubble(role, text, reasoning) {
+  const log = $("chat-log");
+  const empty = log.querySelector(".chat-empty");
+  if (empty) empty.remove();
+  const wrap = document.createElement("div");
+  wrap.className = "chat-msg " + role;
+  const label = document.createElement("div");
+  label.className = "chat-role";
+  label.textContent = role === "user" ? "You" : (role === "assistant" ? "Assistant" : "Error");
+  wrap.appendChild(label);
+  if (reasoning) {
+    const det = document.createElement("details");
+    det.className = "chat-think";
+    const sum = document.createElement("summary");
+    sum.textContent = "Reasoning";
+    const pre = document.createElement("pre");
+    pre.textContent = reasoning;
+    det.appendChild(sum);
+    det.appendChild(pre);
+    wrap.appendChild(det);
+  }
+  const body = document.createElement("div");
+  body.textContent = text;
+  wrap.appendChild(body);
+  log.appendChild(wrap);
+  log.scrollTop = log.scrollHeight;
+}
+
+function clearChat() {
+  chatHistory.length = 0;
+  const log = $("chat-log");
+  log.innerHTML = "";
+  const empty = document.createElement("div");
+  empty.className = "chat-empty";
+  empty.textContent = "Send a message to chat with the running local server.";
+  log.appendChild(empty);
+  $("chat-status").textContent = "";
+}
+
+async function sendChat() {
+  if (chatBusy) return;
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  const temp = Number($("chat-temp").value);
+  const maxTokens = Number($("chat-max-tokens").value);
+  chatHistory.push({role: "user", content: text});
+  appendChatBubble("user", text, "");
+  input.value = "";
+  chatBusy = true;
+  $("btn-chat-send").disabled = true;
+  $("chat-status").textContent = "Generating...";
+  try {
+    const r = await fetch("/api/chat", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        messages: chatHistory,
+        temperature: Number.isFinite(temp) ? temp : 0.7,
+        max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.round(maxTokens) : 1024,
+      }),
+    });
+    const data = await r.json();
+    if (!r.ok || data.error) {
+      chatHistory.pop();
+      appendChatBubble("error", data.error || ("HTTP " + r.status), "");
+      $("chat-status").textContent = "Error";
+    } else {
+      const reply = data.content || "";
+      const reasoning = data.reasoning_content || "";
+      chatHistory.push({role: "assistant", content: reply || reasoning});
+      appendChatBubble("assistant", reply, reasoning);
+      $("chat-status").textContent = data.model ? `Model: ${data.model}` : "";
+    }
+  } catch (err) {
+    chatHistory.pop();
+    appendChatBubble("error", String(err), "");
+    $("chat-status").textContent = "Request failed";
+  } finally {
+    chatBusy = false;
+    $("btn-chat-send").disabled = false;
+    input.focus();
+  }
+}
+
+$("chat-input").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    sendChat();
+  }
+});
 
 loadProfiles().then(() => {
   refreshStatus();
@@ -417,6 +559,66 @@ class GuiHandler(BaseHTTPRequestHandler):
             force = bool(body.get("force", False))
             result = cli.stop_server(force=force)
             self._send_json(result, status=HTTPStatus.OK if result.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        if path == "/api/chat":
+            try:
+                messages = body.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    raise ValueError("messages must be a non-empty list")
+                for idx, msg in enumerate(messages):
+                    if not isinstance(msg, dict) or not isinstance(msg.get("role"), str):
+                        raise ValueError(f"messages[{idx}] must be an object with a string role")
+                model = _opt_str(body.get("model"), "model")
+                temperature = _opt_float(body.get("temperature"), "temperature")
+                if temperature is None:
+                    temperature = 0.7
+                max_tokens = _opt_int(body.get("max_tokens"), "max_tokens")
+                if max_tokens is None:
+                    max_tokens = 1024
+                if max_tokens < 1:
+                    raise ValueError("max_tokens must be >= 1")
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            port = cli._resolve_chat_port(None)
+            try:
+                result = cli.chat_completion(
+                    messages,
+                    host="127.0.0.1",
+                    port=port,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=False,
+                    timeout=300.0,
+                )
+            except HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                self._send_json(
+                    {"error": detail or f"Upstream server returned HTTP {exc.code}"},
+                    status=HTTPStatus.BAD_GATEWAY,
+                )
+                return
+            except (URLError, OSError, TimeoutError):
+                self._send_json(
+                    {"error": f"Server is not running or unreachable at http://127.0.0.1:{port}/v1"},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                return
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(
+                    {"error": f"Invalid response from server: {exc}"},
+                    status=HTTPStatus.BAD_GATEWAY,
+                )
+                return
+
+            self._send_json(result, status=HTTPStatus.OK)
             return
 
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)

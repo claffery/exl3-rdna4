@@ -15,9 +15,9 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
-from urllib.error import URLError
-from urllib.request import urlopen
+from typing import Any, Iterator
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from .adaptive_spec import EngineProfile, PROFILES, read_gpu_memory_mib
 
@@ -195,6 +195,327 @@ def terminate_pid(pid: int, force: bool = False, timeout: float = 8.0) -> bool:
                 return True
             time.sleep(0.1)
     return not is_pid_running(pid_int)
+
+
+def _resolve_chat_port(port: int | None = None) -> int:
+    """Resolve the OpenAI server port from an explicit value, saved state, or default."""
+    if port is not None:
+        return int(port)
+    saved = _load_state()
+    saved_port = saved.get("port")
+    if saved_port is not None:
+        try:
+            return int(saved_port)
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_PORT
+
+
+def _discover_model_id(host: str, port: int, timeout: float = 3.0) -> str:
+    """Discover the served model ID from GET /v1/models, falling back to 'default'."""
+    url = f"http://{_probe_host(host)}:{int(port)}/v1/models"
+    try:
+        with urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                model_id = data[0].get("id")
+                if isinstance(model_id, str) and model_id.strip():
+                    return model_id.strip()
+    except (OSError, URLError, ValueError, json.JSONDecodeError):
+        pass
+    return "default"
+
+
+def _iter_chat_response_events(resp: Any, *, expect_sse: bool) -> Iterator[tuple[str, str]]:
+    """Yield ('reasoning'|'content', text) tuples from an SSE or JSON chat response."""
+    content_type = ""
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        content_type = str(headers.get("Content-Type") or "").lower()
+
+    is_sse = expect_sse and ("text/event-stream" in content_type or content_type == "")
+    if not is_sse:
+        raw = resp.read().decode("utf-8")
+        payload = json.loads(raw)
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or choices[0].get("delta") or {}
+            if isinstance(msg, dict):
+                reasoning = msg.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    yield ("reasoning", reasoning)
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    yield ("content", content)
+        return
+
+    for raw_line in resp:
+        if isinstance(raw_line, bytes):
+            line = raw_line.decode("utf-8", errors="replace").strip()
+        else:
+            line = str(raw_line).strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        if not isinstance(delta, dict):
+            continue
+        reasoning = delta.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            yield ("reasoning", reasoning)
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            yield ("content", content)
+
+
+def stream_chat_events(
+    messages: list[dict[str, Any]],
+    *,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    model: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+    stream: bool = True,
+    timeout: float = 300.0,
+) -> Iterator[tuple[str, str]]:
+    """Yield ('reasoning'|'content', text) events from POST /v1/chat/completions."""
+    target_host = _probe_host(host)
+    target_port = _resolve_chat_port(port)
+    target_model = (
+        model.strip()
+        if isinstance(model, str) and model.strip()
+        else _discover_model_id(target_host, target_port, timeout=min(timeout, 3.0))
+    )
+    body: dict[str, Any] = {
+        "model": target_model,
+        "messages": messages,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "stream": bool(stream),
+    }
+    req = Request(
+        f"http://{target_host}:{target_port}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        yield from _iter_chat_response_events(resp, expect_sse=bool(stream))
+
+
+def chat_completion(
+    messages: list[dict[str, Any]],
+    *,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    model: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+    stream: bool = True,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    """Send a chat completion request via stdlib urllib and return parsed content/reasoning."""
+    target_host = _probe_host(host)
+    target_port = _resolve_chat_port(port)
+    target_model = (
+        model.strip()
+        if isinstance(model, str) and model.strip()
+        else _discover_model_id(target_host, target_port, timeout=min(timeout, 3.0))
+    )
+
+    if not stream:
+        body: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+            "stream": False,
+        }
+        req = Request(
+            f"http://{target_host}:{target_port}/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        content = ""
+        reasoning = ""
+        usage: dict[str, Any] | None = None
+        resp_model = target_model
+        if isinstance(payload, dict):
+            if isinstance(payload.get("model"), str) and payload["model"]:
+                resp_model = payload["model"]
+            if isinstance(payload.get("usage"), dict):
+                usage = payload["usage"]
+            choices = payload.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or choices[0].get("delta") or {}
+                if isinstance(msg, dict):
+                    if isinstance(msg.get("content"), str):
+                        content = msg["content"]
+                    if isinstance(msg.get("reasoning_content"), str):
+                        reasoning = msg["reasoning_content"]
+        return {
+            "content": content,
+            "reasoning_content": reasoning,
+            "model": resp_model,
+            "usage": usage,
+        }
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    for kind, text in stream_chat_events(
+        messages,
+        host=target_host,
+        port=target_port,
+        model=target_model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        stream=True,
+        timeout=timeout,
+    ):
+        if kind == "reasoning":
+            reasoning_parts.append(text)
+        elif kind == "content":
+            content_parts.append(text)
+    return {
+        "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts),
+        "model": target_model,
+        "usage": None,
+    }
+
+
+def run_chat_repl(
+    *,
+    host: str = "127.0.0.1",
+    port: int | None = None,
+    model: str | None = None,
+    system: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 1024,
+    stream: bool = True,
+) -> int:
+    """Run an interactive multi-turn CLI chat REPL against the local OpenAI server."""
+    target_host = _probe_host(host)
+    target_port = _resolve_chat_port(port)
+    target_model = (
+        model.strip()
+        if isinstance(model, str) and model.strip()
+        else _discover_model_id(target_host, target_port)
+    )
+    print(
+        f"Connected to http://{target_host}:{target_port}/v1 (model: {target_model}). "
+        "Commands: /clear, /status, /exit",
+        flush=True,
+    )
+
+    history: list[dict[str, str]] = []
+    if system and system.strip():
+        history.append({"role": "system", "content": system.strip()})
+
+    while True:
+        try:
+            prompt = input("you> ")
+        except (EOFError, KeyboardInterrupt):
+            print("", flush=True)
+            return 0
+
+        text = prompt.strip()
+        if not text:
+            continue
+        if text in ("/exit", "/quit"):
+            return 0
+        if text == "/clear":
+            history = (
+                [{"role": "system", "content": system.strip()}]
+                if system and system.strip()
+                else []
+            )
+            print("(cleared)", flush=True)
+            continue
+        if text == "/status":
+            print(format_status_summary(get_status()), flush=True)
+            continue
+
+        history.append({"role": "user", "content": text})
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        saw_reasoning = False
+        saw_content = False
+
+        try:
+            for kind, chunk in stream_chat_events(
+                history,
+                host=target_host,
+                port=target_port,
+                model=target_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=stream,
+            ):
+                if kind == "reasoning":
+                    if not saw_reasoning:
+                        sys.stdout.write("[think] ")
+                        saw_reasoning = True
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                    reasoning_parts.append(chunk)
+                elif kind == "content":
+                    if saw_reasoning and not saw_content:
+                        sys.stdout.write("\n")
+                    saw_content = True
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                    content_parts.append(chunk)
+            if saw_reasoning or saw_content:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            sys.stdout.write("\n(interrupted)\n")
+            sys.stdout.flush()
+        except HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            print(f"\nError: HTTP {exc.code} {detail or exc.reason}", file=sys.stderr, flush=True)
+            history.pop()
+            continue
+        except (URLError, OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"\nError: {exc}", file=sys.stderr, flush=True)
+            history.pop()
+            continue
+
+        reply = "".join(content_parts)
+        if not reply and reasoning_parts:
+            reply = "".join(reasoning_parts)
+        if reply:
+            history.append({"role": "assistant", "content": reply})
 
 
 def _probe_host(host: str) -> str:
@@ -723,6 +1044,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--port", type=int, default=5050, help="Listen port (default: 5050)")
     p_gui.add_argument("--open", action="store_true", help="Open GUI URL in default browser")
 
+    p_chat = sub.add_parser("chat", help="Interactive streaming chat REPL against the local server")
+    p_chat.add_argument("--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)")
+    p_chat.add_argument("--port", type=int, default=None, help=f"Server port (default: saved or {DEFAULT_PORT})")
+    p_chat.add_argument("--model", default=None, help="Model ID (default: auto-discover from /v1/models)")
+    p_chat.add_argument("--system", default=None, help="Optional system prompt")
+    p_chat.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7)")
+    p_chat.add_argument("--max-tokens", type=int, default=1024, help="Max tokens per reply (default: 1024)")
+    p_chat.add_argument("--no-stream", action="store_true", help="Disable SSE streaming and wait for full JSON")
+
     return ap
 
 
@@ -865,6 +1195,17 @@ def main(argv: list[str] | None = None) -> int:
         from .gui import run_gui
 
         return run_gui(host=args.host, port=args.port, open_browser=args.open)
+
+    if args.command == "chat":
+        return run_chat_repl(
+            host=args.host,
+            port=args.port,
+            model=args.model,
+            system=args.system,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            stream=not args.no_stream,
+        )
 
     return 1
 

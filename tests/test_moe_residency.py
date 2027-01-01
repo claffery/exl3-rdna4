@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+from typing import Any
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -129,6 +130,138 @@ class MockModel:
             MockBlockSparseMLP(f"model.layers.{i}.mlp", num_experts, seed_base=1000 * (i + 1))
             for i in range(num_layers)
         ]
+
+
+class MockStreamInner:
+    def __init__(self) -> None:
+        self.trellis: torch.Tensor | None = None
+        self.suh: torch.Tensor | None = None
+        self.svh: torch.Tensor | None = None
+        self.bc: object | None = None
+
+
+class MockStreamLinear:
+    def __init__(self, seed: int) -> None:
+        self.seed = seed
+        self.inner = MockStreamInner()
+
+    def alloc_empty(self) -> None:
+        self.inner.trellis = torch.empty((8, 16, 16), dtype=torch.int16)
+        self.inner.suh = torch.empty((128,), dtype=torch.float16)
+        self.inner.svh = torch.empty((64,), dtype=torch.float16)
+        self.inner.bc = object()
+
+    def fill_seeded(self) -> None:
+        g = torch.Generator().manual_seed(self.seed)
+        assert self.inner.trellis is not None
+        assert self.inner.suh is not None
+        assert self.inner.svh is not None
+        self.inner.trellis.copy_(torch.randint(-32768, 32767, (8, 16, 16), dtype=torch.int16, generator=g))
+        self.inner.suh.copy_(torch.randn((128,), dtype=torch.float16, generator=g))
+        self.inner.svh.copy_(torch.randn((64,), dtype=torch.float16, generator=g))
+
+
+class MockDeferredSTC:
+    def __init__(self) -> None:
+        self.deferred_mode = False
+        self._pending_fills: list[Any] = []
+
+    def begin_deferred_load(self, arena: bool = True) -> None:
+        self.deferred_mode = True
+        self._pending_fills.clear()
+
+    def end_deferred_load(self) -> None:
+        for fn in self._pending_fills:
+            fn()
+        self._pending_fills.clear()
+        self.deferred_mode = False
+
+
+class MockStreamConfig:
+    def __init__(self, with_stc: bool = True) -> None:
+        self.stc = MockDeferredSTC() if with_stc else None
+
+
+class MockStreamBlockSparseMLP:
+    def __init__(
+        self,
+        key: str,
+        num_experts: int,
+        seed_base: int,
+        config: MockStreamConfig | None = None,
+    ) -> None:
+        self.key = key
+        self.num_experts = num_experts
+        self.gated = True
+        self.config = config
+        self.gates = [MockStreamLinear(seed_base + i * 3 + 0) for i in range(num_experts)]
+        self.ups = [MockStreamLinear(seed_base + i * 3 + 1) for i in range(num_experts)]
+        self.downs = [MockStreamLinear(seed_base + i * 3 + 2) for i in range(num_experts)]
+        self.multi_gate: MockMultiLinear | None = None
+        self.multi_up: MockMultiLinear | None = None
+        self.multi_down: MockMultiLinear | None = None
+        self.bc: MockBC | None = None
+        self.batch_recon = None
+        self._residency_mgr = None
+
+    def load(self, device: torch.device | str = "cpu") -> None:
+        stc = self.config.stc if self.config is not None else None
+        all_lins = self.gates + self.ups + self.downs
+        for lin in all_lins:
+            lin.alloc_empty()
+            if stc is not None and stc.deferred_mode:
+                stc._pending_fills.append(lin.fill_seeded)
+            else:
+                lin.fill_seeded()
+        self.multi_gate = MockMultiLinear(self.gates)
+        self.multi_up = MockMultiLinear(self.ups)
+        self.multi_down = MockMultiLinear(self.downs)
+        self.bc = MockBC(self.multi_gate, self.multi_up, self.multi_down)
+
+
+class MockStreamModel:
+    def __init__(self, num_layers: int, num_experts: int, with_stc: bool = True) -> None:
+        self.config = MockStreamConfig(with_stc=with_stc)
+        self.modules = [
+            MockStreamBlockSparseMLP(
+                f"model.layers.{i}.mlp",
+                num_experts,
+                seed_base=1000 * (i + 1),
+                config=self.config,
+            )
+            for i in range(num_layers)
+        ]
+
+    def live_raw_layer_count(self) -> int:
+        count = 0
+        for layer in self.modules:
+            if any(
+                lin.inner.trellis is not None
+                for lin in (layer.gates + layer.ups + layer.downs)
+            ):
+                count += 1
+        return count
+
+    def load(
+        self,
+        device: torch.device | str = "cpu",
+        deferred: bool = True,
+        fail_at_layer: int | None = None,
+    ) -> list[int]:
+        live_samples: list[int] = []
+        for l_idx, layer in enumerate(self.modules):
+            live_samples.append(self.live_raw_layer_count())
+            use_defer = deferred and self.config.stc is not None
+            if use_defer:
+                self.config.stc.begin_deferred_load(arena=True)
+            if fail_at_layer is not None and l_idx == fail_at_layer:
+                raise RuntimeError(f"Simulated load failure at layer {l_idx}")
+            layer.load(device)
+            live_samples.append(self.live_raw_layer_count())
+            if use_defer:
+                self.config.stc.end_deferred_load()
+            live_samples.append(self.live_raw_layer_count())
+        return live_samples
 
 
 def _read_raw_bytes(ptr: int, nbytes: int) -> bytes:
@@ -477,6 +610,144 @@ class TestMoEExpertResidency(unittest.TestCase):
         self.assertEqual(st_off["prefill_evictions_isolated"], 0)
         self.assertGreater(st_off["decode_misses"], 0)
         self.assertGreater(st_off["reservation_borrows"], 0)
+
+
+    def test_streaming_load_parity_deferred_and_non_deferred(self) -> None:
+        """streaming_load (deferred & non-deferred) must match post-load attach() bit-for-bit."""
+        cfg_kwargs = dict(
+            policy="hybrid_pin_lru",
+            pinned_per_layer=3,
+            pool_slots=5,
+            min_pool_slots=5,
+            pin_memory=False,
+        )
+
+        # 1. Baseline post-load attach()
+        model_post = MockStreamModel(num_layers=3, num_experts=8, with_stc=False)
+        model_post.load(device="cpu", deferred=False)
+        mgr_post = MoEExpertResidencyManager(ResidencyConfig(**cfg_kwargs))
+        info_post = mgr_post.attach(model_post)
+
+        # 2. Streaming load with deferred fills (begin_deferred_load -> load -> end_deferred_load)
+        model_def = MockStreamModel(num_layers=3, num_experts=8, with_stc=True)
+        mgr_def = MoEExpertResidencyManager(ResidencyConfig(**cfg_kwargs))
+        with mgr_def.streaming_load(model_def, "cpu"):
+            model_def.load(device="cpu", deferred=True)
+        info_def = mgr_def.attach_or_finalize(model_def)
+
+        # 3. Streaming load without deferred fills (non-deferred direct load)
+        model_nondef = MockStreamModel(num_layers=3, num_experts=8, with_stc=False)
+        mgr_nondef = MoEExpertResidencyManager(ResidencyConfig(**cfg_kwargs))
+        with mgr_nondef.streaming_load(model_nondef, "cpu"):
+            model_nondef.load(device="cpu", deferred=False)
+        info_nondef = mgr_nondef.attach_or_finalize(model_nondef)
+
+        for label, mgr, info in (
+            ("deferred", mgr_def, info_def),
+            ("non_deferred", mgr_nondef, info_nondef),
+        ):
+            self.assertTrue(mgr.attached, label)
+            self.assertIsNotNone(mgr.streaming_attach_info, label)
+            self.assertEqual(info, mgr.attach_info, label)
+            for key in ("packed_bytes", "pinned_experts", "offloaded_experts", "pool_slots", "pinned_ram_mib"):
+                self.assertEqual(info[key], info_post[key], f"{label}: {key}")
+            self.assertEqual(mgr.is_pinned, mgr_post.is_pinned, label)
+
+            for l_idx in range(3):
+                self.assertIsNotNone(mgr.pinned_slabs[l_idx], label)
+                pinned_ids = [e for e in range(8) if mgr.is_pinned[l_idx][e]]
+                for idx_p in range(len(pinned_ids)):
+                    for j, (off, nb) in enumerate(zip(mgr.offsets9, mgr.tensor_nbytes9)):
+                        self.assertTrue(
+                            torch.equal(
+                                mgr.pinned_slabs[l_idx][idx_p, off : off + nb],
+                                mgr_post.pinned_slabs[l_idx][idx_p, off : off + nb],
+                            ),
+                            f"{label}: pinned_slabs[{l_idx}][{idx_p}] tensor {j} mismatch",
+                        )
+                for e in range(8):
+                    if not mgr.is_pinned[l_idx][e]:
+                        for j, (off, nb) in enumerate(zip(mgr.offsets9, mgr.tensor_nbytes9)):
+                            self.assertTrue(
+                                torch.equal(
+                                    mgr.host_packed[(l_idx, e)][off : off + nb],
+                                    mgr_post.host_packed[(l_idx, e)][off : off + nb],
+                                ),
+                                f"{label}: host_packed[({l_idx}, {e})] tensor {j} mismatch",
+                            )
+
+        # Verify identical prepare_layer hit/miss stats & patched raw bytes across all 3 managers
+        for mgr, mdl in ((mgr_post, model_post), (mgr_def, model_def), (mgr_nondef, model_nondef)):
+            mgr.reset_stats()
+            for l_idx in range(3):
+                off = [e for e in range(8) if not mgr.is_pinned[l_idx][e]]
+                pin = [e for e in range(8) if mgr.is_pinned[l_idx][e]]
+                mgr.prepare_layer(mdl.modules[l_idx], torch.tensor([[pin[0], off[0], off[1]]], dtype=torch.int64), bsz=1)
+                mgr.prepare_layer(mdl.modules[l_idx], torch.tensor([[pin[0], off[0], off[1]]], dtype=torch.int64), bsz=1)
+
+        st_post = mgr_post.stats()
+        for label, mgr, mdl in (("deferred", mgr_def, model_def), ("non_deferred", mgr_nondef, model_nondef)):
+            st = mgr.stats()
+            for k in ("decode_hits", "decode_pinned_hits", "decode_pool_hits", "decode_misses", "evictions"):
+                self.assertEqual(st[k], st_post[k], f"{label}: stats[{k}]")
+            # Check patched pointers resolve to identical raw bytes
+            for l_idx in range(3):
+                for e in range(8):
+                    if mgr.is_pinned[l_idx][e]:
+                        p_a = int(mdl.modules[l_idx].bc.gate_ptrs_trellis[e])
+                        p_b = int(model_post.modules[l_idx].bc.gate_ptrs_trellis[e])
+                        nb = mgr.tensor_nbytes9[0]
+                        self.assertEqual(_read_raw_bytes(p_a, nb), _read_raw_bytes(p_b, nb))
+
+    def test_streaming_load_peak_live_raw_experts_never_exceeds_one_layer(self) -> None:
+        """Earlier layers' raw expert tensors must be released BEFORE subsequent layers load."""
+        model = MockStreamModel(num_layers=4, num_experts=8, with_stc=True)
+        cfg = ResidencyConfig(
+            policy="hybrid_pin_lru",
+            pinned_per_layer=2,
+            pool_slots=6,
+            min_pool_slots=6,
+            pin_memory=False,
+        )
+        mgr = MoEExpertResidencyManager(cfg)
+        with mgr.streaming_load(model, "cpu"):
+            live_samples = model.load(device="cpu", deferred=True)
+
+        # Before each layer loads and after each end_deferred_load, 0 layers have raw tensors;
+        # between layer.load() and end_deferred_load(), at most 1 layer has raw tensors.
+        self.assertEqual(max(live_samples), 1)
+        self.assertEqual(model.live_raw_layer_count(), 0)
+        for l_idx, layer in enumerate(model.modules):
+            self.assertEqual(layer.bc.released_experts, set(range(8)), f"layer {l_idx}")
+
+    def test_streaming_load_restores_wrapped_methods_on_exception(self) -> None:
+        """Wrapped layer.load and stc hooks must be restored even if model.load() raises."""
+        model = MockStreamModel(num_layers=3, num_experts=8, with_stc=True)
+        orig_layer_loads = [layer.load for layer in model.modules]
+        orig_begin = model.config.stc.begin_deferred_load
+        orig_end = model.config.stc.end_deferred_load
+
+        cfg = ResidencyConfig(
+            policy="hybrid_pin_lru",
+            pinned_per_layer=2,
+            pool_slots=6,
+            min_pool_slots=6,
+            pin_memory=False,
+        )
+        mgr = MoEExpertResidencyManager(cfg)
+        with self.assertRaisesRegex(RuntimeError, "Simulated load failure at layer 1"):
+            with mgr.streaming_load(model, "cpu"):
+                model.load(device="cpu", deferred=True, fail_at_layer=1)
+
+        self.assertFalse(mgr.attached)
+        self.assertFalse(mgr._stream_active)
+        for l_idx, layer in enumerate(model.modules):
+            self.assertEqual(layer.load, orig_layer_loads[l_idx])
+            self.assertNotIn("load", layer.__dict__)
+        self.assertEqual(model.config.stc.begin_deferred_load, orig_begin)
+        self.assertEqual(model.config.stc.end_deferred_load, orig_end)
+        self.assertNotIn("begin_deferred_load", model.config.stc.__dict__)
+        self.assertNotIn("end_deferred_load", model.config.stc.__dict__)
 
 
 if __name__ == "__main__":

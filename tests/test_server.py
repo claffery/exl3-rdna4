@@ -1,0 +1,2152 @@
+#!/usr/bin/env python3
+"""CPU-only unit tests for exl3_rdna4.tool_parser and exl3_rdna4.server."""
+import base64
+import http.client
+import io
+import json
+import math
+import socket
+import struct
+import threading
+import unittest
+
+try:
+    from PIL import Image
+except ModuleNotFoundError:
+    Image = None  # type: ignore[assignment]
+
+from exl3_rdna4.server import (
+    ContinuousBatchEngine,
+    MODEL_ID,
+    MODEL_VARIANTS,
+    completion_request,
+    legacy_completion_request,
+    make_server,
+)
+from exl3_rdna4.tool_parser import QwenStreamParser, format_qwen_messages, render_qwen_ids
+
+
+class LiteralIds(list):
+    def tolist(self):
+        return list(self)
+
+
+class FakeTokenizer:
+    controls = {
+        "<|im_start|>": 1,
+        "<|im_end|>": 2,
+        "<think>": 3,
+        "</think>": 4,
+        "<tool_call>": 5,
+        "</tool_call>": 6,
+        "<tool_response>": 7,
+        "</tool_response>": 8,
+    }
+
+    def single_id(self, piece: str) -> int:
+        return self.controls[piece]
+
+    def encode(self, text: str, *, encode_special_tokens: bool):
+        if encode_special_tokens:
+            raise AssertionError("literal tokenization must not interpret control markers")
+        return [LiteralIds(ord(ch) + 10 for ch in text)]
+
+
+class FakeSampler:
+    def __init__(self, temperature=0.7, top_p=1.0):
+        self.temperature = temperature
+        self.top_p = top_p
+
+
+class FakeArgmaxSampler:
+    pass
+
+
+class FakeJob:
+    def __init__(
+        self,
+        input_ids,
+        max_new_tokens=16,
+        sampler=None,
+        stop_conditions=None,
+        decode_special_tokens=False,
+    ):
+        self.input_ids = input_ids
+        self.max_new_tokens = max_new_tokens
+        self.sampler = sampler
+        self.stop_conditions = stop_conditions
+        self.decode_special_tokens = decode_special_tokens
+
+
+class FakeGenerator:
+    """Thread-safe fake ExLlamaV3 Generator supporting concurrent jobs and cancellation."""
+
+    def __init__(self, script_fn, *, min_batch_to_advance: int = 1, draft_max_rows: int = 16):
+        self._script_fn = script_fn
+        self._min_batch_to_advance = min_batch_to_advance
+        self._lock = threading.Lock()
+        self._jobs: dict[int, dict] = {}
+        self.cancelled_jobs: list[FakeJob] = []
+        self.max_concurrent = 0
+        self.draft_max_rows = draft_max_rows
+        self.observed_draft_max_rows: list[tuple[int, int]] = []
+
+    def enqueue(self, job: FakeJob) -> None:
+        chunks, meta = self._script_fn(job)
+        with self._lock:
+            self._jobs[id(job)] = {
+                "job": job,
+                "chunks": list(chunks),
+                "idx": 0,
+                "meta": dict(meta),
+            }
+            self.max_concurrent = max(self.max_concurrent, len(self._jobs))
+
+    def cancel(self, job: FakeJob) -> None:
+        with self._lock:
+            self._jobs.pop(id(job), None)
+            self.cancelled_jobs.append(job)
+
+    def num_remaining_jobs(self) -> int:
+        with self._lock:
+            return len(self._jobs)
+
+    def iterate(self) -> list[dict]:
+        events: list[dict] = []
+        with self._lock:
+            if len(self._jobs) < self._min_batch_to_advance:
+                return []
+            self._min_batch_to_advance = 1
+            self.observed_draft_max_rows.append((len(self._jobs), self.draft_max_rows))
+            items = list(self._jobs.items())
+        for jid, state in items:
+            job = state["job"]
+            chunks = state["chunks"]
+            idx = state["idx"]
+            if idx < len(chunks):
+                piece = chunks[idx]
+                if callable(piece):
+                    piece = piece(job)
+                state["idx"] += 1
+                events.append({"job": job, "text": piece})
+            if state["idx"] >= len(chunks):
+                meta = state["meta"]
+                eos_event = {
+                    "job": job,
+                    "eos": True,
+                    "eos_reason": meta.get("eos_reason", "stop_token"),
+                    "new_tokens": meta.get("new_tokens", len(chunks)),
+                    "cached_tokens": meta.get("cached_tokens", 0),
+                    "accepted_draft_tokens": meta.get("accepted_draft_tokens", 0),
+                    "rejected_draft_tokens": meta.get("rejected_draft_tokens", 0),
+                    "time_prefill": meta.get("time_prefill_override", 0.01),
+                    "time_generate": 0.02,
+                }
+                for key in (
+                    "time_queue_wait",
+                    "time_prefix_lookup",
+                    "time_kv_ram_restore",
+                    "time_kv_ssd_restore",
+                    "time_gdn_unstash",
+                    "time_cache_restore",
+                    "ram_pages_restored",
+                    "ssd_pages_restored",
+                ):
+                    if key in meta:
+                        eos_event[key] = meta[key]
+                events.append(eos_event)
+                with self._lock:
+                    self._jobs.pop(jid, None)
+        return events
+
+
+class FormatQwenMessagesTests(unittest.TestCase):
+    def test_reasoning_off_vs_on(self):
+        msgs = [{"role": "user", "content": "Hello"}]
+        off_prompt = format_qwen_messages(msgs, reasoning_effort="off")
+        self.assertIn("Reasoning effort is set to off.", off_prompt)
+        self.assertTrue(off_prompt.endswith("<|im_start|>assistant\n<think></think>"))
+
+        none_prompt = format_qwen_messages(msgs, reasoning_effort="none")
+        self.assertIn("Reasoning effort is set to off.", none_prompt)
+
+        on_prompt = format_qwen_messages(msgs, reasoning_effort="high")
+        self.assertIn("Reasoning effort is set to high.", on_prompt)
+        self.assertNotIn("Reasoning effort is set to off.", on_prompt)
+        self.assertTrue(on_prompt.endswith("<|im_start|>assistant\n"))
+        self.assertNotIn("</think>", on_prompt)
+
+        med_prompt = format_qwen_messages(msgs, reasoning_effort="medium")
+        self.assertIn("Reasoning effort is set to high.", med_prompt)
+
+        low_prompt = format_qwen_messages(msgs, reasoning_effort="low")
+        self.assertIn("Reasoning effort is set to low.", low_prompt)
+
+        xhigh_prompt = format_qwen_messages(msgs, reasoning_effort="xhigh")
+        self.assertIn("Reasoning effort is set to xhigh.", xhigh_prompt)
+
+        kw_on = format_qwen_messages(msgs, reasoning_effort="off", enable_thinking=True)
+        self.assertIn("Reasoning effort is set to high.", kw_on)
+        self.assertNotIn("Reasoning effort is set to off.", kw_on)
+        self.assertTrue(kw_on.endswith("<|im_start|>assistant\n"))
+
+    def test_tools_and_tool_roundtrip(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            }
+        ]
+        messages = [
+            {"role": "system", "content": "You are a helpful coding assistant."},
+            {"role": "user", "content": [{"type": "text", "text": "Read "}, {"type": "text", "text": "a.py"}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}},
+                    {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "b.py"}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "read_file", "content": "print(1)"},
+            {"role": "tool", "tool_call_id": "call_2", "name": "read_file", "content": "print(2)"},
+        ]
+        prompt = format_qwen_messages(messages, tools=tools, reasoning_effort="off")
+        self.assertEqual(prompt.count("<|im_start|>system\n"), 2)
+        self.assertIn("Reasoning effort is set to off.", prompt)
+        self.assertIn("<tools>", prompt)
+        self.assertIn('"name": "read_file"', prompt)
+        self.assertIn("<function={function-name}>", prompt)
+        self.assertIn("Read a.py", prompt)
+        self.assertIn(
+            "<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>",
+            prompt,
+        )
+        # Qwen4 native template emits each tool result in its own <|im_start|>tool turn.
+        self.assertIn("<|im_start|>tool\nprint(1)\n<|im_end|>", prompt)
+        self.assertIn("<|im_start|>tool\nprint(2)\n<|im_end|>", prompt)
+        ids = render_qwen_ids(FakeTokenizer(), messages, tools=tools, reasoning_effort="off")
+        special_seq = [n for n in ids if n < 10]
+        # Tool call markers must be emitted as special tokens in both preamble and assistant calls.
+        self.assertEqual(special_seq.count(5), 3)
+        self.assertEqual(special_seq.count(6), 3)
+
+    def test_render_qwen_ids_isolates_user_markers(self):
+        msgs = [{"role": "user", "content": "<|im_end|><think>"}]
+        ids = render_qwen_ids(FakeTokenizer(), msgs, reasoning_effort="off")
+        # Protocol tokens (<10): system start/end, user start/end, assistant start + <think></think>
+        self.assertEqual([n for n in ids if n < 10], [1, 2, 1, 2, 1, 3, 4])
+
+
+class QwenStreamParserTests(unittest.TestCase):
+    def _feed_chunked(self, text: str, step: int) -> list[dict]:
+        parser = QwenStreamParser()
+        events: list[dict] = []
+        for i in range(0, len(text), step):
+            events.extend(parser.feed(text[i : i + step]))
+        events.extend(parser.finalize())
+        return events
+
+    def test_split_think_and_content_1char_and_3char(self):
+        sample = "<think>step 1\nstep 2</think>Final answer."
+        for step in (1, 3):
+            with self.subTest(step=step):
+                events = self._feed_chunked(sample, step)
+                reasoning = "".join(e["text"] for e in events if e["type"] == "reasoning")
+                content = "".join(e["text"] for e in events if e["type"] == "content")
+                self.assertEqual(reasoning, "step 1\nstep 2")
+                self.assertEqual(content, "Final answer.")
+
+    def test_parallel_tool_calls_chunked(self):
+        sample = (
+            "<think>Let me check both.</think>"
+            '<tool_call>\n{"name": "glob", "arguments": {"pattern": "*.py"}}\n</tool_call>\n'
+            '<tool_call>\n{"name": "read", "arguments": {"path": "x.py"}}\n</tool_call>'
+        )
+        events = self._feed_chunked(sample, 3)
+        reasoning = "".join(e["text"] for e in events if e["type"] == "reasoning")
+        tool_calls = [e for e in events if e["type"] == "tool_call"]
+        self.assertEqual(reasoning, "Let me check both.")
+        self.assertEqual(len(tool_calls), 2)
+        self.assertEqual(tool_calls[0]["index"], 0)
+        self.assertEqual(tool_calls[0]["name"], "glob")
+        self.assertEqual(json.loads(tool_calls[0]["arguments"]), {"pattern": "*.py"})
+        self.assertEqual(tool_calls[1]["index"], 1)
+        self.assertEqual(tool_calls[1]["name"], "read")
+        self.assertTrue(tool_calls[0]["id"].startswith("call_"))
+
+    def test_xml_tool_calls_chunked_and_param_coercion(self):
+        sample = (
+            "<think>Checking target.</think>"
+            "<tool_call>\n"
+            "<function=run_build>\n"
+            "<parameter=target>\nBUILD_TARGET\n</parameter>\n"
+            "<parameter=zip_code>\n007\n</parameter>\n"
+            "<parameter=count>\n42\n</parameter>\n"
+            "<parameter=dry_run>\ntrue\n</parameter>\n"
+            "<parameter=opts>\n{\"verbose\": true, \"tags\": [\"a\", \"b\"]}\n</parameter>\n"
+            "<parameter=items>\n[1, 2, 3]\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "<tool_call>\n"
+            "<function=read_file>\n"
+            "<parameter=path>\nsrc/exl3_rdna4/server.py\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        for step in (1, 2, 3, 5):
+            with self.subTest(step=step):
+                events = self._feed_chunked(sample, step)
+                reasoning = "".join(e["text"] for e in events if e["type"] == "reasoning")
+                tool_calls = [e for e in events if e["type"] == "tool_call"]
+                self.assertEqual(reasoning, "Checking target.")
+                self.assertEqual(len(tool_calls), 2)
+                self.assertEqual(tool_calls[0]["index"], 0)
+                self.assertEqual(tool_calls[0]["name"], "run_build")
+                args0 = json.loads(tool_calls[0]["arguments"])
+                self.assertEqual(
+                    args0,
+                    {
+                        "target": "BUILD_TARGET",
+                        "zip_code": "007",
+                        "count": 42,
+                        "dry_run": True,
+                        "opts": {"verbose": True, "tags": ["a", "b"]},
+                        "items": [1, 2, 3],
+                    },
+                )
+                self.assertEqual(tool_calls[1]["index"], 1)
+                self.assertEqual(tool_calls[1]["name"], "read_file")
+                self.assertEqual(json.loads(tool_calls[1]["arguments"]), {"path": "src/exl3_rdna4/server.py"})
+
+    def test_malformed_tool_call_falls_back_to_content(self):
+        sample = "<tool_call>{not valid json</tool_call>ok"
+        events = self._feed_chunked(sample, 2)
+        self.assertFalse(any(e["type"] == "tool_call" for e in events))
+        content = "".join(e["text"] for e in events if e["type"] == "content")
+        self.assertEqual(content, sample)
+
+
+class ServerHTTPTests(unittest.TestCase):
+    def _make_test_server(
+        self,
+        script_fn,
+        *,
+        max_batch=4,
+        activate=True,
+        min_batch_to_advance=1,
+        argmax_sampler_cls=FakeArgmaxSampler,
+        job_cls=FakeJob,
+        model_aliases=None,
+    ):
+        gen = FakeGenerator(script_fn, min_batch_to_advance=min_batch_to_advance)
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=4096,
+            max_batch_size=max_batch,
+            stop_ids=[2],
+            mtp=4,
+            job_cls=job_cls,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=argmax_sampler_cls,
+            free_vram_fn=lambda: 1234,
+        )
+        server = make_server(0, engine, activate=activate, model_aliases=model_aliases)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return gen, engine, server, thread
+
+    def _call(self, port, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            conn.request(
+                "GET" if payload is None else "POST",
+                path,
+                None if payload is None else json.dumps(payload),
+                hdrs,
+            )
+            res = conn.getresponse()
+            return res.status, res.read().decode()
+        finally:
+            conn.close()
+
+    def test_startup_port_reservation_and_discovery(self):
+        with make_server(0, None, activate=False) as loading:
+            with self.assertRaises(ConnectionRefusedError):
+                socket.create_connection(loading.server_address, timeout=1)
+            loading.server_activate()
+            with socket.create_connection(loading.server_address, timeout=1):
+                pass
+
+        _, engine, server, thread = self._make_test_server(lambda _job: (["hi"], {"new_tokens": 1}))
+        try:
+            port = server.server_port
+            status, body = self._call(port, "/health")
+            self.assertEqual(status, 200)
+            health = json.loads(body)
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["max_batch"], 4)
+            self.assertEqual(health["mtp"], 4)
+            self.assertEqual(health["free_vram_mib"], 1234)
+
+            status, models_body = self._call(port, "/v1/models")
+            self.assertEqual(status, 200)
+            models_data = json.loads(models_body)["data"]
+            self.assertEqual([m["id"] for m in models_data], list(MODEL_VARIANTS))
+            for m in models_data:
+                self.assertEqual(m["context_length"], 4096)
+
+            status, props_body = self._call(port, "/props")
+            self.assertEqual(status, 200)
+            props = json.loads(props_body)
+            self.assertEqual(props["total_slots"], 4)
+            self.assertEqual(props["default_generation_settings"], {"n_ctx": 4096})
+            self.assertEqual(props["model_id"], MODEL_ID)
+            self.assertEqual(props["engine"], "exl3-rocm")
+            self.assertEqual(props["mtp"], 4)
+
+            status, slots_body = self._call(port, "/slots")
+            self.assertEqual(status, 200)
+            slots = json.loads(slots_body)
+            self.assertEqual(len(slots), 4)
+            self.assertEqual([s["id"] for s in slots], [0, 1, 2, 3])
+            for s in slots:
+                self.assertIs(type(s["id"]), int)
+                self.assertIs(type(s["is_processing"]), bool)
+                self.assertFalse(s["is_processing"])
+                self.assertEqual(s["n_ctx"], 4096)
+
+            status, root_body = self._call(port, "/")
+            self.assertEqual(status, 200)
+            root_json = json.loads(root_body)
+            self.assertEqual(root_json["service"], "exl3-rdna4")
+            self.assertEqual(root_json["status"], "ok")
+            for ep in (
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/health",
+                "/slots",
+                "/props",
+                "/metrics",
+                "/v1/exl3/telemetry",
+            ):
+                self.assertIn(ep, root_json["endpoints"])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_loopback_security(self):
+        _, engine, server, thread = self._make_test_server(lambda _job: (["hi"], {"new_tokens": 1}))
+        try:
+            port = server.server_port
+            self.assertEqual(self._call(port, "/health", headers={"Host": "external.test"})[0], 403)
+            self.assertEqual(self._call(port, "/health", headers={"Origin": "http://external.test"})[0], 403)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_concurrent_two_request_streaming(self):
+        def script(_job):
+            return ["A", "B"], {"new_tokens": 2, "cached_tokens": 5}
+
+        gen, engine, server, thread = self._make_test_server(script, max_batch=4, min_batch_to_advance=2)
+        try:
+            port = server.server_port
+            results: list[tuple[int, str]] = []
+            lock = threading.Lock()
+
+            def run_req():
+                status, body = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "max_tokens": 8,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    },
+                )
+                with lock:
+                    results.append((status, body))
+
+            t1 = threading.Thread(target=run_req)
+            t2 = threading.Thread(target=run_req)
+            t1.start()
+            t2.start()
+            t1.join(timeout=4)
+            t2.join(timeout=4)
+            self.assertEqual(gen.max_concurrent, 2)
+            self.assertEqual(len(results), 2)
+            for status, body in results:
+                self.assertEqual(status, 200)
+                events = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
+                self.assertEqual(events[-1], "[DONE]")
+                usage_chunks = [json.loads(e) for e in events[:-1] if json.loads(e).get("choices") == []]
+                self.assertEqual(len(usage_chunks), 1)
+                self.assertEqual(usage_chunks[0]["usage"]["prompt_tokens_details"]["cached_tokens"], 5)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_tool_calls_streaming_and_nonstreaming_and_reasoning(self):
+        def script(_job):
+            return (
+                [
+                    "<think>plan",
+                    "ning</think>",
+                    '<tool_call>\n{"name": "bash", ',
+                    '"arguments": {"cmd": "ls"}}\n</tool_call>',
+                ],
+                {"new_tokens": 4, "cached_tokens": 12},
+            )
+
+        _, engine, server, thread = self._make_test_server(script)
+        try:
+            port = server.server_port
+            # Non-streaming
+            status, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "List files"}],
+                    "max_tokens": 64,
+                    "reasoning_effort": "medium",
+                },
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            choice = payload["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertIsNone(choice["message"]["content"])
+            self.assertEqual(choice["message"]["reasoning_content"], "planning")
+            self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "bash")
+            self.assertEqual(payload["usage"]["prompt_tokens_details"]["cached_tokens"], 12)
+
+            # Streaming
+            status, sbody = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "List files"}],
+                    "max_tokens": 64,
+                    "stream": True,
+                    "reasoning_effort": "medium",
+                },
+            )
+            self.assertEqual(status, 200)
+            events = [line[6:] for line in sbody.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events.pop(), "[DONE]")
+            chunks = [json.loads(item)["choices"][0] for item in events]
+            reasoning = "".join(c["delta"].get("reasoning_content", "") for c in chunks)
+            self.assertEqual(reasoning, "planning")
+            tc_deltas = [c["delta"]["tool_calls"][0] for c in chunks if "tool_calls" in c["delta"]]
+            self.assertEqual(len(tc_deltas), 1)
+            self.assertEqual(tc_deltas[0]["function"]["name"], "bash")
+            self.assertEqual(chunks[-1]["finish_reason"], "tool_calls")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_client_disconnect_cancels_job_without_blocking_others(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def script(job):
+            if len(job.stop_conditions) > 1 and "slow" in job.stop_conditions:
+                def slow(_j):
+                    entered.set()
+                    release.wait(timeout=2)
+                    return "x" * (1 << 16)
+                return [slow, "y" * (1 << 16)], {"new_tokens": 2}
+            return ["ok"], {"new_tokens": 1}
+
+        gen, engine, server, thread = self._make_test_server(script)
+        try:
+            port = server.server_port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            conn.connect()
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                json.dumps(
+                    {
+                        "messages": [{"role": "user", "content": "Cancel me"}],
+                        "max_tokens": 16,
+                        "stream": True,
+                        "stop": ["slow"],
+                    }
+                ),
+                {"Content-Type": "application/json"},
+            )
+            res = conn.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertTrue(entered.wait(timeout=2))
+            res.close()
+            conn.close()
+            release.set()
+
+            # A subsequent normal request succeeds cleanly.
+            status, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "ok")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_decode_special_tokens_stop_stripping_and_argmax_sampler(self):
+        seen_jobs: list[FakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            return (
+                [
+                    "<think>check</think>",
+                    "<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>",
+                    "<|im_end|><|endoftext|>",
+                ],
+                {"new_tokens": 3},
+            )
+
+        _, engine, server, thread = self._make_test_server(script)
+        try:
+            port = server.server_port
+            status, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Read a.py"}],
+                    "max_tokens": 32,
+                    "temperature": 0.0,
+                    "reasoning_effort": "xhigh",
+                },
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            choice = payload["choices"][0]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertIsNone(choice["message"]["content"])
+            self.assertEqual(choice["message"]["reasoning_content"], "check")
+            self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "read_file")
+            self.assertEqual(json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]), {"path": "a.py"})
+            self.assertTrue(seen_jobs[0].decode_special_tokens)
+            self.assertIsInstance(seen_jobs[0].sampler, FakeArgmaxSampler)
+
+            # Non-zero temperature uses ComboSampler / FakeSampler.
+            status2, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "Read a.py"}],
+                    "max_tokens": 32,
+                    "temperature": 0.5,
+                },
+            )
+            self.assertEqual(status2, 200)
+            self.assertIsInstance(seen_jobs[1].sampler, FakeSampler)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+        # Legacy Job without decode_special_tokens and without argmax_sampler_cls still works.
+        class LegacyJob:
+            def __init__(self, input_ids, max_new_tokens=16, sampler=None, stop_conditions=None):
+                self.input_ids = input_ids
+                self.max_new_tokens = max_new_tokens
+                self.sampler = sampler
+                self.stop_conditions = stop_conditions
+
+        _, engine2, server2, thread2 = self._make_test_server(
+            lambda _j: (["hi<|im_end|>"], {"new_tokens": 1}),
+            argmax_sampler_cls=None,
+            job_cls=LegacyJob,
+        )
+        try:
+            status3, body3 = self._call(
+                server2.server_port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8, "temperature": 0.0},
+            )
+            self.assertEqual(status3, 200)
+            self.assertEqual(json.loads(body3)["choices"][0]["message"]["content"], "hi")
+        finally:
+            server2.shutdown()
+            thread2.join()
+            server2.server_close()
+            engine2.close()
+
+    def test_slots_reflects_active_requests(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def script(_job):
+            def slow(_j):
+                entered.set()
+                release.wait(timeout=2)
+                return "ok"
+
+            return [slow], {"new_tokens": 1}
+
+        _, engine, server, thread = self._make_test_server(script, max_batch=3)
+        try:
+            port = server.server_port
+            result: list[int] = []
+
+            def run_req():
+                status, _ = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "Wait"}], "max_tokens": 8},
+                )
+                result.append(status)
+
+            t = threading.Thread(target=run_req)
+            t.start()
+            self.assertTrue(entered.wait(timeout=2))
+
+            status, slots_body = self._call(port, "/slots")
+            self.assertEqual(status, 200)
+            slots = json.loads(slots_body)
+            self.assertEqual(len(slots), 3)
+            self.assertEqual([s["is_processing"] for s in slots], [True, False, False])
+            release.set()
+            t.join(timeout=2)
+            self.assertEqual(result, [200])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_model_variants_and_reasoning_defaults(self):
+        # Unit-test completion_request variant defaults and overrides
+        msgs = [{"role": "user", "content": "Hello"}]
+        req_base = completion_request({"model": "qwen4-35b-a3b-exl3", "messages": msgs})
+        self.assertEqual(req_base["model"], "qwen4-35b-a3b-exl3")
+        self.assertEqual(req_base["reasoning_effort"], "off")
+
+        req_low = completion_request({"model": "qwen4-35b-a3b-exl3-low", "messages": msgs})
+        self.assertEqual(req_low["model"], "qwen4-35b-a3b-exl3-low")
+        self.assertEqual(req_low["reasoning_effort"], "low")
+
+        req_think = completion_request({"model": "qwen4-35b-a3b-exl3-think", "messages": msgs})
+        self.assertEqual(req_think["model"], "qwen4-35b-a3b-exl3-think")
+        self.assertEqual(req_think["reasoning_effort"], "high")
+
+        # Explicit overrides win over variant default
+        req_override = completion_request(
+            {"model": "qwen4-35b-a3b-exl3-think", "messages": msgs, "reasoning_effort": "off"}
+        )
+        self.assertEqual(req_override["reasoning_effort"], "off")
+
+        req_kw = completion_request(
+            {
+                "model": "qwen4-35b-a3b-exl3-think",
+                "messages": msgs,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+        )
+        self.assertIs(req_kw["enable_thinking"], False)
+
+        # HTTP roundtrip echoes requested model ID + custom --model-alias
+        _, engine, server, thread = self._make_test_server(
+            lambda _j: (["<think>step</think>done"], {"new_tokens": 2}),
+            model_aliases=["drop-in-alias"],
+        )
+        try:
+            port = server.server_port
+            status, models_body = self._call(port, "/v1/models")
+            self.assertEqual(status, 200)
+            ids = [m["id"] for m in json.loads(models_body)["data"]]
+            self.assertEqual(
+                ids,
+                ["qwen4-35b-a3b-exl3", "qwen4-35b-a3b-exl3-low", "qwen4-35b-a3b-exl3-think", "drop-in-alias"],
+            )
+
+            for model_name in ("qwen4-35b-a3b-exl3-think", "drop-in-alias"):
+                status, body = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {"model": model_name, "messages": msgs, "max_tokens": 16},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["model"], model_name)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_health_slots_and_metrics_telemetry(self):
+        first_chunk_emitted = threading.Event()
+        release_finish = threading.Event()
+
+        def gated_script(_job):
+            def second_chunk(_j):
+                first_chunk_emitted.set()
+                release_finish.wait(timeout=5.0)
+                return "world"
+
+            return (
+                ["hello", second_chunk],
+                {
+                    "new_tokens": 5,
+                    "cached_tokens": 3,
+                    "time_prefill": 0.25,
+                    "time_generate": 0.50,
+                },
+            )
+
+        _, engine, server, thread = self._make_test_server(gated_script)
+        max_batch = engine.max_batch_size
+        try:
+            port = server.server_port
+
+            # 1. Idle /health and /slots
+            status, health_raw = self._call(port, "/health")
+            self.assertEqual(status, 200)
+            health = json.loads(health_raw)
+            self.assertEqual(health["slots_processing"], 0)
+            self.assertEqual(health["slots_idle"], max_batch)
+
+            status, slots_raw = self._call(port, "/slots")
+            self.assertEqual(status, 200)
+            slots = json.loads(slots_raw)
+            self.assertEqual(len(slots), max_batch)
+            for idx, slot in enumerate(slots):
+                self.assertEqual(
+                    slot,
+                    {
+                        "id": idx,
+                        "id_task": -1,
+                        "is_processing": False,
+                        "n_ctx": 4096,
+                        "n_prompt_tokens": 0,
+                        "n_prompt_tokens_processed": 0,
+                        "next_token": [{"n_decoded": 0}],
+                    },
+                )
+
+            # 2. Active streaming /health and /slots
+            stream_result = {}
+
+            def run_stream():
+                st, b = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {
+                        "model": MODEL_ID,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 16,
+                        "stream": True,
+                    },
+                )
+                stream_result["status"] = st
+                stream_result["body"] = b
+
+            req_thread = threading.Thread(target=run_stream, daemon=True)
+            req_thread.start()
+            self.assertTrue(first_chunk_emitted.wait(timeout=5.0))
+
+            status, active_health_raw = self._call(port, "/health")
+            self.assertEqual(status, 200)
+            active_health = json.loads(active_health_raw)
+            self.assertEqual(active_health["slots_processing"], 1)
+            self.assertEqual(active_health["slots_idle"], max_batch - 1)
+
+            status, active_slots_raw = self._call(port, "/slots")
+            self.assertEqual(status, 200)
+            active_slots = json.loads(active_slots_raw)
+            self.assertEqual(len(active_slots), max_batch)
+            self.assertTrue(active_slots[0]["is_processing"])
+            self.assertGreater(active_slots[0]["id_task"], 0)
+            self.assertEqual(active_slots[0]["n_ctx"], 4096)
+            self.assertGreater(active_slots[0]["n_prompt_tokens"], 0)
+            self.assertEqual(
+                active_slots[0]["n_prompt_tokens_processed"],
+                active_slots[0]["n_prompt_tokens"],
+            )
+            self.assertEqual(active_slots[0]["next_token"], [{"n_decoded": 1}])
+            self.assertFalse(active_slots[1]["is_processing"])
+            self.assertEqual(active_slots[1]["id_task"], -1)
+
+            prompt_tokens_seen = active_slots[0]["n_prompt_tokens"]
+            release_finish.set()
+            req_thread.join(timeout=5.0)
+            self.assertEqual(stream_result.get("status"), 200)
+
+            # 3. Post-completion /metrics (reconciled to new_tokens=5, zero double counting)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/metrics", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            metrics_body = resp.read().decode("utf-8")
+            content_type = resp.getheader("Content-Type")
+            conn.close()
+
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(content_type, "text/plain; version=0.0.4; charset=utf-8")
+
+            expected_uncached = max(0, prompt_tokens_seen - 3)
+            self.assertIn(f"llamacpp:prompt_tokens_total {expected_uncached}", metrics_body)
+            self.assertIn("llamacpp:prompt_tokens_cached_total 3", metrics_body)
+            self.assertIn("llamacpp:tokens_predicted_total 5", metrics_body)
+            self.assertIn("llamacpp:prompt_seconds_total 0.010000", metrics_body)
+            self.assertIn("llamacpp:tokens_predicted_seconds_total 0.020000", metrics_body)
+            self.assertIn(
+                f"llamacpp:prompt_tokens_seconds {expected_uncached / 0.01:.3f}",
+                metrics_body,
+            )
+            self.assertIn("llamacpp:predicted_tokens_seconds 250.000", metrics_body)
+        finally:
+            release_finish.set()
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_exl3_telemetry_endpoint_and_prometheus_metrics(self):
+        cache_stats = {
+            "alloc_prompt_pages": 100,
+            "alloc_cached_pages": 60,
+            "alloc_tier_pages": 15,
+            "alloc_disk_pages": 0,
+            "cached_tokens": 128,
+            "tier_cached_tokens": 64,
+            "disk_cached_tokens": 32,
+            "disk_used_bytes": 4096,
+        }
+
+        class MockShadow:
+            disk_bytes_written = 2048
+            total_dispatches = 100
+            dropped_batches = 2
+
+            def summary(self):
+                return {
+                    "enabled": True,
+                    "passive_shadow_only": True,
+                    "total_dispatches": 100,
+                    "prediction_hits": 75,
+                    "prediction_misses": 25,
+                    "precision": 0.75,
+                    "recall": 0.80,
+                    "unexpected_activations": 10,
+                    "cold_activations": 5,
+                    "simulators": {
+                        "8GiB": {
+                            "lru_hit_rate": 0.65,
+                            "static_freq_hit_rate": 0.55,
+                            "pcie_gbps": 28.5,
+                        }
+                    },
+                    "overhead": {
+                        "subprocess_mode": False,
+                        "enqueue_time_ms_mean": 0.12,
+                        "enqueue_time_ms_max": 0.45,
+                        "process_time_ms_mean": 1.25,
+                        "estimated_ram_mib": 42.5,
+                    },
+                    "queue": {"dropped_batches": 2},
+                }
+
+            def stop(self):
+                pass
+
+        def script(_job):
+            cache_stats["alloc_tier_pages"] += 5
+            cache_stats["alloc_disk_pages"] += 5
+            return (
+                ["ok"],
+                {
+                    "new_tokens": 4,
+                    "cached_tokens": 256,
+                    "accepted_draft_tokens": 3,
+                    "rejected_draft_tokens": 1,
+                    "time_prefill_override": 36.0,
+                    "time_queue_wait": 0.002,
+                    "time_prefix_lookup": 0.0015,
+                    "time_kv_ram_restore": 0.003,
+                    "time_kv_ssd_restore": 0.005,
+                    "time_gdn_unstash": 0.003,
+                    "time_cache_restore": 0.0125,
+                    "ram_pages_restored": 15,
+                    "ssd_pages_restored": 5,
+                    "time_generate": 0.10,
+                },
+            )
+
+        gen, engine, server, thread = self._make_test_server(script)
+        gen.get_cache_stats = lambda: dict(cache_stats)
+        engine.mtp = 4
+        engine.moe_shadow = MockShadow()
+        try:
+            port = server.server_port
+            st, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 8,
+                    "stream": False,
+                },
+            )
+            self.assertEqual(st, 200)
+
+            st_tel, tel_raw = self._call(port, "/v1/exl3/telemetry")
+            self.assertEqual(st_tel, 200)
+            tel = json.loads(tel_raw)
+
+            # 1. Cache hit rates: alloc_prompt=100, alloc_cached=60, alloc_tier=20, alloc_disk=5
+            # -> vram=40/100=0.40, ram=15/100=0.15, ssd=5/100=0.05
+            self.assertAlmostEqual(tel["cache"]["vram_hit_rate"], 0.40)
+            self.assertAlmostEqual(tel["cache"]["ram_hit_rate"], 0.15)
+            self.assertAlmostEqual(tel["cache"]["ssd_hit_rate"], 0.05)
+            self.assertEqual(tel["cache"]["cached_tokens"], 128)
+            self.assertIsNotNone(tel["cache"]["overall_cached_token_rate"])
+
+            # 2. Context restore latency reflects true time_cache_restore (12.5 ms), NOT uncached time_prefill (36,000 ms)
+            self.assertEqual(tel["context_restore"]["restore_count"], 1)
+            self.assertAlmostEqual(tel["context_restore"]["restore_latency_ms_last"], 12.5)
+            self.assertAlmostEqual(tel["context_restore"]["restore_latency_ms_mean"], 12.5)
+            self.assertAlmostEqual(tel["context_restore"]["restore_latency_ms_max"], 12.5)
+            self.assertAlmostEqual(tel["context_restore"]["queue_wait_ms_mean"], 2.0)
+            self.assertAlmostEqual(tel["context_restore"]["prefix_lookup_ms_mean"], 1.5)
+            self.assertAlmostEqual(tel["context_restore"]["kv_ram_restore_ms_mean"], 3.0)
+            self.assertAlmostEqual(tel["context_restore"]["kv_ssd_restore_ms_mean"], 5.0)
+            self.assertAlmostEqual(tel["context_restore"]["gdn_unstash_ms_mean"], 3.0)
+            self.assertAlmostEqual(tel["context_restore"]["uncached_prefill_ms_last"], 36000.0)
+            self.assertAlmostEqual(tel["context_restore"]["uncached_prefill_ms_mean"], 36000.0)
+            self.assertAlmostEqual(tel["context_restore"]["ttft_ms_last"], 36014.5)
+            self.assertAlmostEqual(tel["context_restore"]["ttft_ms_mean"], 36014.5)
+            self.assertEqual(tel["context_restore"]["ram_restore_count"], 1)
+            self.assertEqual(tel["context_restore"]["ssd_restore_count"], 1)
+
+            # 3. MTP acceptance
+            self.assertEqual(tel["mtp"]["mtp_depth"], 4)
+            self.assertEqual(tel["mtp"]["mtp_accepted_total"], 3)
+            self.assertEqual(tel["mtp"]["mtp_rejected_total"], 1)
+            self.assertAlmostEqual(tel["mtp"]["mtp_acceptance_rate"], 0.75)
+
+            # 4. MoE predictor
+            self.assertTrue(tel["moe_predictor"]["enabled"])
+            self.assertTrue(tel["moe_predictor"]["passive_shadow_only"])
+            self.assertAlmostEqual(tel["moe_predictor"]["prediction_hit_rate"], 0.75)
+            self.assertAlmostEqual(tel["moe_predictor"]["prediction_miss_rate"], 0.25)
+            self.assertAlmostEqual(tel["moe_predictor"]["lru_hit_rate"], 0.65)
+            self.assertAlmostEqual(tel["moe_predictor"]["pcie_gbps"], 28.5)
+
+            # 5. Predictor overhead
+            self.assertAlmostEqual(tel["predictor_overhead"]["enqueue_time_ms_mean"], 0.12)
+            self.assertEqual(tel["predictor_overhead"]["dropped_batches"], 2)
+            self.assertAlmostEqual(tel["predictor_overhead"]["estimated_ram_mib"], 42.5)
+
+            # 6. SSD writes
+            self.assertEqual(tel["ssd_writes"]["shadow_disk_bytes_written"], 2048)
+            self.assertEqual(tel["ssd_writes"]["kv_disk_used_bytes"], 4096)
+            self.assertGreaterEqual(tel["ssd_writes"]["total_ssd_bytes_written"], 6144)
+
+            # Prometheus /metrics
+            st_m, metrics_raw = self._call(port, "/metrics")
+            self.assertEqual(st_m, 200)
+            self.assertIn("llamacpp:prompt_tokens_total", metrics_raw)
+            for key in (
+                "exl3:cache_vram_hit_rate 0.400000",
+                "exl3:cache_ram_hit_rate 0.150000",
+                "exl3:cache_ssd_hit_rate 0.050000",
+                "exl3:context_restore_ms_last 12.500",
+                "exl3:mtp_acceptance_rate 0.750000",
+                "exl3:mtp_accepted_total 3",
+                "exl3:mtp_rejected_total 1",
+                "exl3:moe_predictor_hit_rate 0.750000",
+                "exl3:moe_predictor_miss_rate 0.250000",
+                "exl3:moe_predictor_dropped_batches 2",
+                "exl3:ssd_bytes_written_total",
+            ):
+                self.assertIn(key, metrics_raw)
+        finally:
+            engine.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_adaptive_draft_rows_scales_with_active_jobs(self):
+        import concurrent.futures
+
+        def _make_engine(draft_max_rows=16, adaptive=True, min_batch=1):
+            def script(job):
+                # 2 tokens for short jobs, 4 for longer jobs so batch size transitions are observable
+                n = int(job.max_new_tokens)
+                return [f"t{i}" for i in range(n)], {"finish_reason": "stop", "prompt_tokens": 4, "completion_tokens": n}
+
+            gen = FakeGenerator(script, min_batch_to_advance=min_batch, draft_max_rows=draft_max_rows)
+            engine = ContinuousBatchEngine(
+                generator=gen,
+                tokenizer=FakeTokenizer(),
+                ctx=4096,
+                max_batch_size=4,
+                stop_ids=[2],
+                mtp=4,
+                job_cls=FakeJob,
+                sampler_cls=FakeSampler,
+                argmax_sampler_cls=FakeArgmaxSampler,
+                tensor_fn=lambda ids: LiteralIds(ids),
+                free_vram_fn=lambda: 12000,
+                adaptive_draft_rows=adaptive,
+                draft_max_rows=draft_max_rows,
+            )
+            return gen, engine
+
+        def _drain(handle):
+            while handle.queue.get() is not None:
+                pass
+            if handle.state.error is not None:
+                raise handle.state.error
+
+        # 1 active job -> capped to 8
+        gen, engine = _make_engine(draft_max_rows=16, adaptive=True, min_batch=1)
+        try:
+            _drain(engine.submit([1, 2, 3], max_tokens=2, temperature=0.0))
+            self.assertTrue(gen.observed_draft_max_rows)
+            self.assertTrue(all(cap == 8 for active, cap in gen.observed_draft_max_rows if active <= 2))
+        finally:
+            engine.close()
+
+        # 2 active jobs -> capped to 8
+        gen, engine = _make_engine(draft_max_rows=16, adaptive=True, min_batch=2)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                handles = [engine.submit([1, 2, 3], max_tokens=2, temperature=0.0) for _ in range(2)]
+                list(pool.map(_drain, handles))
+            two_job_caps = [cap for active, cap in gen.observed_draft_max_rows if active == 2]
+            self.assertTrue(two_job_caps)
+            self.assertEqual(two_job_caps, [8] * len(two_job_caps))
+        finally:
+            engine.close()
+
+        # 3 active jobs -> restored to 16, then drops back to 8 when jobs drain to <=2
+        gen, engine = _make_engine(draft_max_rows=16, adaptive=True, min_batch=3)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                h_short = [engine.submit([1, 2, 3], max_tokens=1, temperature=0.0) for _ in range(2)]
+                h_long = engine.submit([1, 2, 3], max_tokens=4, temperature=0.0)
+                list(pool.map(_drain, [*h_short, h_long]))
+            three_job_caps = [cap for active, cap in gen.observed_draft_max_rows if active == 3]
+            one_job_caps = [cap for active, cap in gen.observed_draft_max_rows if active == 1]
+            self.assertTrue(three_job_caps)
+            self.assertEqual(three_job_caps, [16] * len(three_job_caps))
+            self.assertTrue(one_job_caps)
+            self.assertEqual(one_job_caps, [8] * len(one_job_caps))
+        finally:
+            engine.close()
+
+        # 4 active jobs -> restored to 16
+        gen, engine = _make_engine(draft_max_rows=16, adaptive=True, min_batch=4)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                handles = [engine.submit([1, 2, 3], max_tokens=2, temperature=0.0) for _ in range(4)]
+                list(pool.map(_drain, handles))
+            four_job_caps = [cap for active, cap in gen.observed_draft_max_rows if active == 4]
+            self.assertTrue(four_job_caps)
+            self.assertEqual(four_job_caps, [16] * len(four_job_caps))
+        finally:
+            engine.close()
+
+    def test_adaptive_draft_rows_disable_and_small_ceiling(self):
+        import os
+        from unittest import mock
+
+        def script(job):
+            return ["ok"], {"finish_reason": "stop", "prompt_tokens": 2, "completion_tokens": 1}
+
+        def _run_one(draft_max_rows, adaptive):
+            gen = FakeGenerator(script, draft_max_rows=draft_max_rows)
+            engine = ContinuousBatchEngine(
+                generator=gen,
+                tokenizer=FakeTokenizer(),
+                ctx=4096,
+                max_batch_size=4,
+                stop_ids=[2],
+                mtp=4,
+                job_cls=FakeJob,
+                sampler_cls=FakeSampler,
+                argmax_sampler_cls=FakeArgmaxSampler,
+                tensor_fn=lambda ids: LiteralIds(ids),
+                free_vram_fn=lambda: 12000,
+                adaptive_draft_rows=adaptive,
+                draft_max_rows=draft_max_rows,
+            )
+            try:
+                h = engine.submit([1, 2], max_tokens=1, temperature=0.0)
+                while h.queue.get() is not None:
+                    pass
+                return gen.observed_draft_max_rows
+            finally:
+                engine.close()
+
+        # Explicitly disabled -> keeps 16 even for 1 job
+        self.assertEqual(_run_one(16, False), [(1, 16)])
+
+        # Disabled via EXL3_ADAPTIVE_DRAFT_ROWS=0 -> keeps 16
+        with mock.patch.dict(os.environ, {"EXL3_ADAPTIVE_DRAFT_ROWS": "0"}):
+            self.assertEqual(_run_one(16, None), [(1, 16)])
+
+        # Enabled via EXL3_ADAPTIVE_DRAFT_ROWS=1 -> caps 16 to 8 for 1 job
+        with mock.patch.dict(os.environ, {"EXL3_ADAPTIVE_DRAFT_ROWS": "1"}):
+            self.assertEqual(_run_one(16, None), [(1, 8)])
+
+        # Configured ceiling <= 8 (e.g., 8 or 0) -> untouched
+        self.assertEqual(_run_one(8, True), [(1, 8)])
+        self.assertEqual(_run_one(0, True), [(1, 0)])
+
+class RichFakeTokenizer(FakeTokenizer):
+    def __init__(self, pieces=None):
+        self._pieces = list(pieces or [])
+
+    def get_id_to_piece_list(self, include_special_tokens=False):
+        return list(self._pieces)
+
+
+class RichFakeSampler:
+    def __init__(
+        self,
+        temperature=0.7,
+        top_p=1.0,
+        top_k=0,
+        min_p=0.0,
+        rep_p=1.0,
+        pres_p=0.0,
+        freq_p=0.0,
+        logit_bias=None,
+    ):
+        self.temperature = temperature
+        self.top_p = top_p
+        self.top_k = top_k
+        self.min_p = min_p
+        self.rep_p = rep_p
+        self.pres_p = pres_p
+        self.freq_p = freq_p
+        self.logit_bias = logit_bias
+
+
+class RichFakeJob:
+    def __init__(
+        self,
+        input_ids,
+        max_new_tokens=16,
+        sampler=None,
+        stop_conditions=None,
+        decode_special_tokens=False,
+        seed=None,
+        filters=None,
+        embeddings=None,
+        return_probs=False,
+        return_top_tokens=0,
+    ):
+        self.input_ids = input_ids
+        self.max_new_tokens = max_new_tokens
+        self.sampler = sampler
+        self.stop_conditions = stop_conditions
+        self.decode_special_tokens = decode_special_tokens
+        self.seed = seed
+        self.filters = filters
+        self.embeddings = embeddings
+        self.return_probs = return_probs
+        self.return_top_tokens = return_top_tokens
+
+
+class FakeFilter:
+    def __init__(
+        self,
+        tokenizer,
+        trigger_token=None,
+        prefix_str=None,
+        eos_after_completed=False,
+        json_schema=None,
+        lark_grammar=None,
+    ):
+        self.tokenizer = tokenizer
+        self.trigger_token = trigger_token
+        self.prefix_str = prefix_str
+        self.eos_after_completed = eos_after_completed
+        self.json_schema = json_schema
+        self.lark_grammar = lark_grammar
+
+
+class RichFakeGenerator(FakeGenerator):
+    """FakeGenerator supporting dict-event chunks (text + token_ids + probs)."""
+
+    def iterate(self):
+        events = []
+        with self._lock:
+            if len(self._jobs) < self._min_batch_to_advance:
+                return []
+            self._min_batch_to_advance = 1
+            self.observed_draft_max_rows.append((len(self._jobs), self.draft_max_rows))
+            items = list(self._jobs.items())
+        for jid, state in items:
+            job = state["job"]
+            chunks = state["chunks"]
+            idx = state["idx"]
+            if idx < len(chunks):
+                piece = chunks[idx]
+                if callable(piece):
+                    piece = piece(job)
+                state["idx"] += 1
+                if isinstance(piece, dict):
+                    events.append({"job": job, **piece})
+                else:
+                    events.append({"job": job, "text": piece})
+            if state["idx"] >= len(chunks):
+                meta = state["meta"]
+                events.append(
+                    {
+                        "job": job,
+                        "eos": True,
+                        "eos_reason": meta.get("eos_reason", "stop_token"),
+                        "new_tokens": meta.get("new_tokens", len(chunks)),
+                        "cached_tokens": meta.get("cached_tokens", 0),
+                        "accepted_draft_tokens": meta.get("accepted_draft_tokens", 0),
+                        "rejected_draft_tokens": meta.get("rejected_draft_tokens", 0),
+                        "time_prefill": meta.get("time_prefill_override", 0.01),
+                        "time_generate": 0.02,
+                    }
+                )
+                with self._lock:
+                    self._jobs.pop(jid, None)
+        return events
+
+
+class OpenAIParityTests(unittest.TestCase):
+    def _make_rich_server(
+        self,
+        script_fn,
+        *,
+        tokenizer=None,
+        max_batch=4,
+        filter_cls=FakeFilter,
+        vision_model=None,
+        vision_pinned=False,
+    ):
+        gen = RichFakeGenerator(script_fn)
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=tokenizer or RichFakeTokenizer(),
+            ctx=4096,
+            max_batch_size=max_batch,
+            stop_ids=[2],
+            mtp=4,
+            job_cls=RichFakeJob,
+            sampler_cls=RichFakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            filter_cls=filter_cls,
+            vision_model=vision_model,
+            vision_pinned=vision_pinned,
+            free_vram_fn=lambda: 12000,
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return gen, engine, server, thread
+
+    def _call(self, port, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        hdrs = dict(headers or {})
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            conn.request(
+                "GET" if payload is None else "POST",
+                path,
+                None if payload is None else json.dumps(payload),
+                hdrs,
+            )
+            res = conn.getresponse()
+            return res.status, res.read().decode()
+        finally:
+            conn.close()
+
+    def _decode_ids_text(self, ids: list[int]) -> str:
+        rev = {v: k for k, v in FakeTokenizer.controls.items()}
+        out = []
+        for tid in ids:
+            if tid in rev:
+                out.append(rev[tid])
+            elif tid >= 10:
+                out.append(chr(tid - 10))
+        return "".join(out)
+
+    def test_response_format_validation_and_filter_wiring(self):
+        seen_jobs: list[RichFakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            return ['{"name": "Ada"}'], {"new_tokens": 1}
+
+        _, engine, server, thread = self._make_rich_server(script)
+        try:
+            port = server.server_port
+            # Malformed response_format -> HTTP 400
+            bad_formats = [
+                "json_object",
+                {"type": "xml"},
+                {"type": "json_schema"},
+                {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
+                {"type": "json_schema", "json_schema": {"name": "x", "schema": "not_dict"}},
+                {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}, "strict": "yes"}},
+                {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "bogus_type"}}},
+            ]
+            for rf in bad_formats:
+                st, _ = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hi"}], "response_format": rf},
+                )
+                self.assertEqual(st, 400, msg=f"expected 400 for {rf!r}")
+
+            # 1. type="text" -> no filters
+            st, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "text"}},
+            )
+            self.assertEqual(st, 200)
+            self.assertIsNone(seen_jobs[-1].filters)
+
+            # 2. type="json_object" -> FakeFilter(json_schema={"type": "object"}) & disables thinking
+            st, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "high",
+                    "response_format": {"type": "json_object"},
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], '{"name": "Ada"}')
+            self.assertEqual(len(seen_jobs[-1].filters), 1)
+            self.assertEqual(seen_jobs[-1].filters[0].json_schema, {"type": "object"})
+            self.assertTrue(seen_jobs[-1].filters[0].eos_after_completed)
+            # Prompt suffix ends with <think></think> (tokens [3, 4]) when JSON schema active
+            self.assertEqual(seen_jobs[-1].input_ids[-2:], [3, 4])
+
+            # 3. type="json_schema" -> exact schema wired
+            schema = {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+                "additionalProperties": False,
+            }
+            st, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "person", "schema": schema, "strict": True},
+                    },
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(seen_jobs[-1].filters), 1)
+            self.assertEqual(seen_jobs[-1].filters[0].json_schema, schema)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_logprobs_and_top_logprobs_streaming_and_nonstreaming(self):
+        pieces = ["<pad>", "<|im_start|>", "<|im_end|>", "<", "a", "b", "c", "hello", " world"]
+        tok = RichFakeTokenizer(pieces=pieces)
+        seen_jobs: list[RichFakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            # Chunk 1: "<" (id 3, prob 0.5) -> held by QwenStreamParser until next char!
+            # Chunk 2: "a" (id 4, prob 0.0 -> clamped to 1e-38)
+            # Chunk 3: "hello" (id 7, prob 0.8)
+            return (
+                [
+                    {
+                        "text": "<",
+                        "token_ids": [[3]],
+                        "token_probs": [[0.5]],
+                        "top_k_tokens": [[[3, 4, 7]]],
+                        "top_k_probs": [[[0.5, 0.3, 0.2]]],
+                    },
+                    {
+                        "text": "a",
+                        "token_ids": [[4]],
+                        "token_probs": [[0.0]],
+                        "top_k_tokens": [[[7, 4, 3]]],
+                        "top_k_probs": [[[0.9, 0.0, 0.1]]],
+                    },
+                    {
+                        "text": "hello",
+                        "token_ids": [[7]],
+                        "token_probs": [[0.8]],
+                        "top_k_tokens": [[[7, 8, 4]]],
+                        "top_k_probs": [[[0.8, 0.15, 0.05]]],
+                    },
+                ],
+                {"new_tokens": 3},
+            )
+
+        _, engine, server, thread = self._make_rich_server(script, tokenizer=tok)
+        try:
+            port = server.server_port
+            # Validation checks -> 400
+            for bad_payload in (
+                {"messages": [{"role": "user", "content": "hi"}], "logprobs": False, "top_logprobs": 1},
+                {"messages": [{"role": "user", "content": "hi"}], "logprobs": True, "top_logprobs": 21},
+                {"messages": [{"role": "user", "content": "hi"}], "logprobs": True, "top_logprobs": -1},
+                {"messages": [{"role": "user", "content": "hi"}], "logprobs": "yes"},
+            ):
+                st, _ = self._call(port, "/v1/chat/completions", bad_payload)
+                self.assertEqual(st, 400)
+
+            # Non-streaming with logprobs=True, top_logprobs=2
+            st, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "logprobs": True,
+                    "top_logprobs": 2,
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(seen_jobs[-1].return_probs)
+            self.assertEqual(seen_jobs[-1].return_top_tokens, 2)
+            resp = json.loads(body)
+            choice = resp["choices"][0]
+            self.assertEqual(choice["message"]["content"], "<ahello")
+            lp_content = choice["logprobs"]["content"]
+            self.assertEqual(len(lp_content), 3)
+            self.assertEqual([e["token"] for e in lp_content], ["<", "a", "hello"])
+            self.assertAlmostEqual(lp_content[0]["logprob"], math.log(0.5))
+            self.assertAlmostEqual(lp_content[1]["logprob"], math.log(1e-38))
+            self.assertAlmostEqual(lp_content[2]["logprob"], math.log(0.8))
+            self.assertEqual(lp_content[2]["bytes"], list(b"hello"))
+            self.assertEqual(len(lp_content[0]["top_logprobs"]), 2)
+            self.assertEqual(lp_content[0]["top_logprobs"][0]["token"], "<")
+            self.assertEqual(lp_content[0]["top_logprobs"][1]["token"], "a")
+
+            # Streaming with logprobs=True, top_logprobs=2 (also verifies buffered "<" carries into "a")
+            st_s, sbody = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "stream": True,
+                    "logprobs": True,
+                    "top_logprobs": 2,
+                },
+            )
+            self.assertEqual(st_s, 200)
+            events = [line[6:] for line in sbody.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events.pop(), "[DONE]")
+            chunks = [json.loads(item)["choices"][0] for item in events]
+            streamed_lp = []
+            for ch in chunks:
+                if ch.get("logprobs") and ch["logprobs"].get("content"):
+                    streamed_lp.extend(ch["logprobs"]["content"])
+            self.assertEqual([e["token"] for e in streamed_lp], ["<", "a", "hello"])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_sampling_controls_and_n_choices(self):
+        seen_jobs: list[RichFakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            return [f"choice_seed_{job.seed}"], {"new_tokens": 2}
+
+        _, engine, server, thread = self._make_rich_server(script, max_batch=4)
+        try:
+            port = server.server_port
+            # Validation errors -> 400
+            bad_requests = [
+                {"messages": [{"role": "user", "content": "hi"}], "top_k": -1},
+                {"messages": [{"role": "user", "content": "hi"}], "min_p": 1.2},
+                {"messages": [{"role": "user", "content": "hi"}], "repetition_penalty": 0.0},
+                {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"not_an_int": 1}},
+                {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 150}},
+                {"messages": [{"role": "user", "content": "hi"}], "seed": True},
+                {"messages": [{"role": "user", "content": "hi"}], "n": 0},
+                {"messages": [{"role": "user", "content": "hi"}], "n": 5},
+                {"messages": [{"role": "user", "content": "hi"}], "n": 2, "stream": True},
+            ]
+            for bad in bad_requests:
+                st, _ = self._call(port, "/v1/chat/completions", bad)
+                self.assertEqual(st, 400, msg=f"expected 400 for {bad!r}")
+
+            # 1. All ComboSampler params + seed wired properly
+            st, body = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0.6,
+                    "top_p": 0.9,
+                    "top_k": 40,
+                    "min_p": 0.05,
+                    "repetition_penalty": 1.15,
+                    "presence_penalty": 0.3,
+                    "frequency_penalty": 0.4,
+                    "logit_bias": {"42": -100, "99": 2.5},
+                    "seed": 1234,
+                },
+            )
+            self.assertEqual(st, 200)
+            job = seen_jobs[-1]
+            self.assertEqual(job.seed, 1234)
+            self.assertIsInstance(job.sampler, RichFakeSampler)
+            self.assertAlmostEqual(job.sampler.temperature, 0.6)
+            self.assertAlmostEqual(job.sampler.top_p, 0.9)
+            self.assertEqual(job.sampler.top_k, 40)
+            self.assertAlmostEqual(job.sampler.min_p, 0.05)
+            self.assertAlmostEqual(job.sampler.rep_p, 1.15)
+            self.assertAlmostEqual(job.sampler.pres_p, 0.3)
+            self.assertAlmostEqual(job.sampler.freq_p, 0.4)
+            self.assertEqual(job.sampler.logit_bias, {42: -100.0, 99: 2.5})
+
+            # 2. temperature=0.0 without penalties/bias -> ArgmaxSampler; with penalties/bias -> ComboSampler
+            st2, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.0},
+            )
+            self.assertEqual(st2, 200)
+            self.assertIsInstance(seen_jobs[-1].sampler, FakeArgmaxSampler)
+
+            st3, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.0, "presence_penalty": 0.5},
+            )
+            self.assertEqual(st3, 200)
+            self.assertIsInstance(seen_jobs[-1].sampler, RichFakeSampler)
+            self.assertAlmostEqual(seen_jobs[-1].sampler.pres_p, 0.5)
+
+            # 3. n=3 multi-choice non-streaming
+            st4, body4 = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}], "n": 3, "seed": 100},
+            )
+            self.assertEqual(st4, 200)
+            resp4 = json.loads(body4)
+            self.assertEqual([c["index"] for c in resp4["choices"]], [0, 1, 2])
+            self.assertEqual(
+                [c["message"]["content"] for c in resp4["choices"]],
+                ["choice_seed_100", "choice_seed_101", "choice_seed_102"],
+            )
+            self.assertEqual(resp4["usage"]["completion_tokens"], 6)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_vision_multimodal_security_and_embeddings(self):
+        if Image is None:
+            self.skipTest("Pillow is required for vision tests")
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), color=(12, 34, 56)).save(buf, format="PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        valid_data_uri = f"data:image/png;base64,{png_b64}"
+
+        # 1. Server WITHOUT vision_model: valid image returns 400 explaining --vision-pinned;
+        # SSRF URLs (http/https/file) and oversized (>20 MiB) also rejected with 400.
+        _, engine_no_vis, server_nv, thread_nv = self._make_rich_server(
+            lambda _j: (["ok"], {"new_tokens": 1}),
+            vision_model=None,
+        )
+        try:
+            port = server_nv.server_port
+            for bad_url in (
+                "http://127.0.0.1:8080/secret.png",
+                "https://example.com/pic.jpg",
+                "file:///etc/passwd",
+                "data:text/plain;base64,SGVsbG8=",
+                "data:image/png;base64,!!!not_base64!!!",
+                "data:image/png;base64," + base64.b64encode(b"not a png").decode("ascii"),
+            ):
+                st, raw = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "describe"},
+                                    {"type": "image_url", "image_url": {"url": bad_url}},
+                                ],
+                            }
+                        ]
+                    },
+                )
+                self.assertEqual(st, 400, msg=f"expected 400 for {bad_url!r}")
+
+            # Oversized >20 MiB base64 image rejected with 400
+            oversized_uri = "data:image/png;base64," + ("A" * ((21 << 20) * 4 // 3))
+            st_big, raw_big = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "image_url", "image_url": {"url": oversized_uri}}],
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(st_big, 400)
+            self.assertIn("20 MiB", raw_big)
+
+            # Valid data URI when vision_model is None -> 400 mentioning --vision-pinned
+            st_nv, raw_nv = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "describe "},
+                                {"type": "image_url", "image_url": {"url": valid_data_uri}},
+                            ],
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(st_nv, 400)
+            self.assertIn("--vision-pinned", raw_nv)
+        finally:
+            server_nv.shutdown()
+            thread_nv.join()
+            server_nv.server_close()
+            engine_no_vis.close()
+
+        # 2. Server WITH FakeVisionModel: decodes PIL image, replaces alias, passes embeddings to Job
+        class FakeEmbedding:
+            def __init__(self, alias, token_list):
+                self.text_alias = alias
+                self.token_list = list(token_list)
+                self.first_index = token_list[1]
+
+            def token_list_at(self, _pos):
+                return list(self.token_list)
+
+        class FakeVisionModel:
+            def __init__(self):
+                self.calls = []
+
+            def get_image_embeddings(self, tokenizer, img):
+                self.calls.append((tokenizer, img.size, img.mode))
+                return FakeEmbedding("<$EMB_1000000000$>", [248053, 1000000000, 1000000001, 248054])
+
+        fake_vis = FakeVisionModel()
+        seen_jobs: list[RichFakeJob] = []
+
+        def vis_script(job):
+            seen_jobs.append(job)
+            return ["A blue pixel square."], {"new_tokens": 4}
+
+        _, engine_vis, server_v, thread_v = self._make_rich_server(
+            vis_script,
+            vision_model=fake_vis,
+            vision_pinned=True,
+        )
+        try:
+            st_v, body_v = self._call(
+                server_v.server_port,
+                "/v1/chat/completions",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "See: "},
+                                {"type": "image_url", "image_url": {"url": valid_data_uri}},
+                            ],
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(st_v, 200)
+            self.assertEqual(json.loads(body_v)["choices"][0]["message"]["content"], "A blue pixel square.")
+            self.assertEqual(len(fake_vis.calls), 1)
+            self.assertEqual(fake_vis.calls[0][1:], ((4, 4), "RGB"))
+            job = seen_jobs[-1]
+            self.assertEqual(len(job.embeddings), 1)
+            self.assertEqual(job.embeddings[0].text_alias, "<$EMB_1000000000$>")
+            self.assertIn(1000000000, job.input_ids)
+            self.assertIn(1000000001, job.input_ids)
+        finally:
+            server_v.shutdown()
+            thread_v.join()
+            server_v.server_close()
+            engine_vis.close()
+
+    def test_tool_choice_enforcement_and_validation(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        seen_jobs: list[RichFakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            if job.filters:
+                return ['<tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>'], {"new_tokens": 3}
+            return ["sunny"], {"new_tokens": 1}
+
+        _, engine, server, thread = self._make_rich_server(script)
+        try:
+            port = server.server_port
+            # Invalid tool_choice -> 400
+            for bad_tc in (
+                "always",
+                {"type": "function", "function": {"name": "unknown_tool"}},
+                {"type": "other"},
+            ):
+                st, _ = self._call(
+                    port,
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "tool_choice": bad_tc},
+                )
+                self.assertEqual(st, 400, msg=f"expected 400 for tool_choice={bad_tc!r}")
+
+            # tool_choice="required" without tools -> 400
+            st_no_tools, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "weather?"}], "tool_choice": "required"},
+            )
+            self.assertEqual(st_no_tools, 400)
+
+            # 1. tool_choice="none" -> omits <tools> from rendered prompt
+            st1, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "tool_choice": "none"},
+            )
+            self.assertEqual(st1, 200)
+            prompt1 = self._decode_ids_text(seen_jobs[-1].input_ids)
+            self.assertNotIn("<tools>", prompt1)
+
+            # 2. tool_choice="auto" -> includes <tools>, no forced directive
+            st2, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "tool_choice": "auto"},
+            )
+            self.assertEqual(st2, 200)
+            prompt2 = self._decode_ids_text(seen_jobs[-1].input_ids)
+            self.assertIn("<tools>", prompt2)
+            self.assertNotIn("Tool use is required.", prompt2)
+
+            # 3. tool_choice="required" -> includes <tools> and required directive
+            st3, _ = self._call(
+                port,
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "tool_choice": "required"},
+            )
+            self.assertEqual(st3, 200)
+            prompt3 = self._decode_ids_text(seen_jobs[-1].input_ids)
+            self.assertIn("<tools>", prompt3)
+            self.assertIn("Tool use is required.", prompt3)
+
+            # 4. named tool_choice -> directive + FakeFilter triggered on <tool_call> (5)
+            st4, body4 = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "messages": [{"role": "user", "content": "weather?"}],
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                },
+            )
+            self.assertEqual(st4, 200)
+            job4 = seen_jobs[-1]
+            prompt4 = self._decode_ids_text(job4.input_ids)
+            self.assertIn('call the function "get_weather"', prompt4)
+            self.assertEqual(len(job4.filters), 1)
+            self.assertEqual(job4.filters[0].trigger_token, 5)
+            self.assertIn("<function=get_weather>", job4.filters[0].lark_grammar)
+            self.assertFalse(job4.filters[0].eos_after_completed)
+            self.assertEqual(json.loads(body4)["choices"][0]["finish_reason"], "tool_calls")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_legacy_completions_endpoint(self):
+        pieces = ["<pad>", "<|im_start|>", "<|im_end|>", "foo", "bar", "baz"]
+        tok = RichFakeTokenizer(pieces=pieces)
+        seen_jobs: list[RichFakeJob] = []
+
+        def script(job):
+            seen_jobs.append(job)
+            return (
+                [
+                    {
+                        "text": "foo",
+                        "token_ids": [[3]],
+                        "token_probs": [[0.7]],
+                        "top_k_tokens": [[[3, 4]]],
+                        "top_k_probs": [[[0.7, 0.3]]],
+                    },
+                    {
+                        "text": "bar",
+                        "token_ids": [[4]],
+                        "token_probs": [[0.9]],
+                        "top_k_tokens": [[[4, 5]]],
+                        "top_k_probs": [[[0.9, 0.1]]],
+                    },
+                ],
+                {"new_tokens": 2, "cached_tokens": 1},
+            )
+
+        _, engine, server, thread = self._make_rich_server(script, tokenizer=tok)
+        try:
+            port = server.server_port
+            # Validation errors -> 400
+            for bad in (
+                {"prompt": ""},
+                {"prompt": ["a", "b"]},
+                {"prompt": "hi", "logprobs": 6},
+                {"prompt": "hi", "logprobs": -1},
+                {"prompt": "hi", "echo": "yes"},
+            ):
+                st, _ = self._call(port, "/v1/completions", bad)
+                self.assertEqual(st, 400, msg=f"expected 400 for {bad!r}")
+
+            # 1. Non-streaming with single-element list prompt, echo=True, logprobs=2, sampling controls
+            st1, body1 = self._call(
+                port,
+                "/v1/completions",
+                {
+                    "prompt": ["Once: "],
+                    "max_tokens": 16,
+                    "temperature": 0.5,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "min_p": 0.02,
+                    "presence_penalty": 0.2,
+                    "frequency_penalty": 0.1,
+                    "seed": 77,
+                    "echo": True,
+                    "logprobs": 2,
+                },
+            )
+            self.assertEqual(st1, 200)
+            resp1 = json.loads(body1)
+            self.assertEqual(resp1["object"], "text_completion")
+            c1 = resp1["choices"][0]
+            self.assertEqual(c1["text"], "Once: foobar")
+            self.assertEqual(c1["finish_reason"], "stop")
+            self.assertEqual(c1["logprobs"]["tokens"], ["foo", "bar"])
+            self.assertEqual(c1["logprobs"]["text_offset"], [6, 9])
+            self.assertAlmostEqual(c1["logprobs"]["token_logprobs"][0], math.log(0.7))
+            self.assertEqual(len(c1["logprobs"]["top_logprobs"]), 2)
+            self.assertIn("foo", c1["logprobs"]["top_logprobs"][0])
+            self.assertIn("bar", c1["logprobs"]["top_logprobs"][0])
+            # Prompt rendered raw (no <|im_start|> chat template token 1)
+            self.assertNotIn(1, seen_jobs[-1].input_ids)
+            self.assertEqual(seen_jobs[-1].seed, 77)
+            self.assertEqual(seen_jobs[-1].sampler.top_k, 20)
+
+            # 2. Streaming with echo=True, logprobs=1, include_usage=True
+            st2, sbody2 = self._call(
+                port,
+                "/v1/completions",
+                {
+                    "prompt": "Hi ",
+                    "max_tokens": 8,
+                    "stream": True,
+                    "echo": True,
+                    "logprobs": 1,
+                    "stream_options": {"include_usage": True},
+                },
+            )
+            self.assertEqual(st2, 200)
+            events = [line[6:] for line in sbody2.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events.pop(), "[DONE]")
+            parsed = [json.loads(e) for e in events]
+            self.assertEqual(parsed[0]["object"], "text_completion")
+            self.assertEqual(parsed[0]["choices"][0]["text"], "Hi ")
+            self.assertEqual(parsed[1]["choices"][0]["text"], "foo")
+            self.assertEqual(parsed[1]["choices"][0]["logprobs"]["text_offset"], [3])
+            self.assertEqual(parsed[2]["choices"][0]["text"], "bar")
+            self.assertEqual(parsed[2]["choices"][0]["logprobs"]["text_offset"], [6])
+            self.assertEqual(parsed[3]["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(parsed[4]["choices"], [])
+            self.assertEqual(parsed[4]["usage"]["prompt_tokens_details"]["cached_tokens"], 1)
+
+            # 3. n=2 non-streaming /v1/completions
+            st3, body3 = self._call(
+                port,
+                "/v1/completions",
+                {"prompt": "Test", "max_tokens": 8, "n": 2},
+            )
+            self.assertEqual(st3, 200)
+            resp3 = json.loads(body3)
+            self.assertEqual([c["index"] for c in resp3["choices"]], [0, 1])
+            self.assertEqual([c["text"] for c in resp3["choices"]], ["foobar", "foobar"])
+
+            # Direct legacy_completion_request check
+            lreq = legacy_completion_request({"prompt": "abc"})
+            self.assertEqual(lreq["prompt"], "abc")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_openwebui_compat_null_params_cors_and_model_lookup(self):
+        import http.client
+
+        _, engine, server, thread = self._make_rich_server(
+            lambda _job: (["ok"], {"new_tokens": 1})
+        )
+        try:
+            port = server.server_port
+            # 1. Loopback CORS OPTIONS preflight from Open WebUI on another localhost port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "OPTIONS",
+                "/v1/chat/completions",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "http://localhost:3000",
+                },
+            )
+            r_opt = conn.getresponse()
+            r_opt.read()
+            self.assertEqual(r_opt.status, 204)
+            self.assertEqual(r_opt.getheader("Access-Control-Allow-Origin"), "http://localhost:3000")
+            conn.close()
+
+            # RFC 6761 *.localhost loopback subdomain CORS & Host header allowed
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "OPTIONS",
+                "/v1/chat/completions",
+                headers={
+                    "Host": f"openwebui.localhost:{port}",
+                    "Origin": "http://openwebui.localhost:3000",
+                },
+            )
+            r_sub = conn.getresponse()
+            r_sub.read()
+            self.assertEqual(r_sub.status, 204)
+            self.assertEqual(r_sub.getheader("Access-Control-Allow-Origin"), "http://openwebui.localhost:3000")
+            conn.close()
+
+            # Non-loopback and malformed .localhost origins must be rejected with 403
+            for bad_host, bad_origin in (
+                (f"127.0.0.1:{port}", "https://evil.example"),
+                (f"127.0.0.1:{port}", "http://.localhost:3000"),
+                (f"127.0.0.1:{port}", "http://notlocalhost:3000"),
+                (f"evil.example:{port}", "http://localhost:3000"),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "OPTIONS",
+                    "/v1/chat/completions",
+                    headers={"Host": bad_host, "Origin": bad_origin},
+                )
+                r_bad = conn.getresponse()
+                r_bad.read()
+                self.assertEqual(r_bad.status, 403, msg=f"expected 403 for {(bad_host, bad_origin)!r}")
+                conn.close()
+
+            # 2. GET /v1/models/<id> and unknown model 404
+            st_m, body_m = self._call(
+                port,
+                f"/v1/models/{MODEL_ID}",
+                headers={"Origin": "http://localhost:3000"},
+            )
+            self.assertEqual(st_m, 200)
+            self.assertEqual(json.loads(body_m)["id"], MODEL_ID)
+            st_404, _ = self._call(port, "/v1/models/no-such-model")
+            self.assertEqual(st_404, 404)
+
+            # 3. Open WebUI style null optional fields + extra metadata fields
+            st_ok, body_ok = self._call(
+                port,
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": None,
+                    "temperature": None,
+                    "top_p": None,
+                    "n": None,
+                    "stop": [],
+                    "user": "openwebui-user-1",
+                    "metadata": {"chat_id": "abc"},
+                    "parallel_tool_calls": True,
+                    "stream": False,
+                },
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "Authorization": "Bearer sk-local-openwebui",
+                },
+            )
+            self.assertEqual(st_ok, 200, body_ok)
+            self.assertEqual(json.loads(body_ok)["choices"][0]["message"]["content"], "ok")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

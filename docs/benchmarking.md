@@ -1,0 +1,116 @@
+# Benchmarking & Verified RX 9070 XT Results
+
+All results below were measured on an **AMD Radeon RX 9070 XT (16 GiB VRAM / `16,304 MiB`, `gfx1201`)**, 32 GiB system RAM, Linux 7.4 (CachyOS), PyTorch `2.13.0+rocm10.0.0`, ROCm `10.0.0`, Python `3.14.10`, using **Qwen4-35B-A3B EXL3** (`~2.5 bpw` half-rate `H2` MoE, 40 target layers, `E=256`, `top_k=8`, MTP4).
+
+## Methodology & Fairness Rules
+
+- **Measured vs. theoretical estimates:** All numbers in the tables below and in `benchmarks/results/rx9070xt_verified.json` are physically measured on the RX 9070 XT testbed (including zero-copy/SDMA PCIe transfer benchmarks of `12.51–14.34 GB/s`). The offline simulator in `src/exl3_rdna4/moe_sim.py` is analytical and configurable: it assumes a theoretical PCIe bandwidth floor (default `26.0 GB/s`) and is flagged `measured_pcie: false` in its output.
+- **GPU isolation:** No competing GPU inference workloads run during timing windows (`>= 15,000 MiB` free VRAM before starting).
+- **Warmup separated from steady-state:** Triton AOT compilation and allocator warmup are excluded from steady-state decode/prefill timing (cold compile stalls are reported separately).
+- **Allocated vs. populated context:** Capacity claims specify **both** allocated KV pool size and **actually populated** prompt tokens, verified with deep needle retrieval (85–90% depth).
+- **Correctness gates:** Kernel optimizations and MoE offload policies are gated on **bit-exact greedy SHA-256 token parity** against upstream / resident baselines (where exact), needle accuracy, and zero cross-session contamination.
+
+---
+
+## 1. Single-Stream Resident Performance (Stock `v1.7.1` vs. Patched `0001..0008`)
+
+| Workload | Context / KV | MTP | Stock `v1.7.1` | Patched (`exl3-rdna4`) | Gain |
+|---|---|---:|---:|---:|---:|
+| Standard decode (non-spec) | 4K (patched) / 16K (stock), Q4 | 0 | 60.2 tok/s | **89.4 tok/s** | — |
+| Standard decode (MTP4) | 4K, Q4 | 4 | — | **201.3 tok/s** | — |
+| Standard decode (MTP4) | 16K, Q4 | 4 | 141.4 tok/s | **200.3 tok/s** | `+41.6%` |
+| High-accept coding decode | 4K, Q4 | 4 | ~200.3 tok/s* | **272.2 tok/s** | `+35.9%` |
+| Prefill (non-spec, `C=8`, `f2048`) | 4K / 16K, Q8 | 0 | 3,684 / 3,776* | **4,734.1 / 4,466.4 tok/s** | `+18–28%` |
+| Prefill (with MTP4, `C=8`, `f2048`) | 4K / 16K, Q8 | 4 | 3,684.1 / 3,776.4 (`C=4`) | **4,406.2 / 4,226.5 tok/s** | `+19.6% / +11.9%` |
+
+*\*Stock `C=4` prefill comparison measured with MTP4 enabled (`EXL3_ROCM_MOE_CONC_PROBE=0` vs `1`); coding decode baseline measured with `EXL3_ROCM_GR_FOLD=0` vs `1`.*
+
+---
+
+## 2. Multi-Stream Resident Scaling (`balanced`: 49K Shared Pool, Q4 KV, MTP4, `R=16`)
+
+Measured with `benchmarks/bench_sustained_swarm.py` (`EXL3_ROCM_DECODE_MAX_BSZ=16`, `EXL3_QSA_COMPACT_RAW_K=1`, `>= 430 MiB` free VRAM floor):
+
+| Concurrent Streams | `draft_max_rows` | 280-Token Aggregate | 4,096-Token Sustained Aggregate | Per-Stream (4K) | Jain Fairness |
+|---:|---:|---:|---:|---:|---:|
+| 2 streams | 8 (`d=3`) | **286.3 tok/s** | **243.9 tok/s** | 120–122 tok/s | 0.9999 |
+| 4 streams | 16 (`d=3`) | **350.3 tok/s** (362.4 peak) | **311.2 tok/s** (312.4 peak) | 76–84 tok/s | 0.9983 |
+| 8 streams | 16 (`d=1`) | **417.9 tok/s** | **377.3 tok/s** (381.0 peak) | 46–50 tok/s | 0.9997 |
+
+---
+
+## 3. Adaptive MoE Expert Offload & Mega-Context Unlock (`0009` + `moe_residency.py`)
+
+### Gate 1 — Bit-Exact Greedy Parity & Real VRAM Reclaim (16K Q4, `MTP=4` & `MTP=0`)
+All **12/12** policy/budget/MTP arms produced **100% bit-exact greedy SHA-256 parity** vs. the 100% resident baseline (`205.9 tok/s` decode / `2,504.7 tok/s` prefill at 16K Q4 MTP4):
+
+| Policy | Budget | Reclaimed VRAM | Decode Hit Rate | Prefill Hit Rate | Decode Speed | Prefill Speed | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `hybrid_pin_lru` | 8.0 GiB | **+1,490 MiB** | 97.80% | 86.23% | 163.0 tok/s | 1,754.9 tok/s | EXACT |
+| `static_pin` | 8.0 GiB | **+1,480 MiB** | 97.10% | 88.35% | 159.8 tok/s | 1,947.3 tok/s | EXACT |
+| `hybrid_pin_lru` | 7.0 GiB | **+2,514 MiB** | 93.29% | 75.73% | 141.4 tok/s | 1,618.1 tok/s | EXACT |
+| `adaptive_predictive` | 7.0 GiB | **+2,528 MiB** | 92.70% | — | 132.8 tok/s | 1,541.7 tok/s | EXACT |
+
+### Gate 2 — Single-Stream Mega-Context Capacity (90%-Depth Needle Verified)
+
+| Configuration | Allocated Pool | Populated Tokens | 90% Needle | Min Free VRAM | Prefill | Decode | Decode Expert Hit |
+|---|---:|---:|---|---:|---:|---:|---:|
+| Resident + QSA Compact (`0005`) | 327,680 (Q2) | 320,016 | **PASS** | 655 MiB | 2,769.3 tok/s | 132.5 tok/s | 100% (resident) |
+| `hybrid_pin_lru @ 7.0 GiB` | 327,680 (Q4) | **327,424** | **PASS** | **971 MiB** | 2,345.0 tok/s | 106.2 tok/s | 95.13% |
+| `hybrid_pin_lru @ 7.5 GiB` | 524,288 (Q2) | **524,032** | **PASS** | **336 MiB** | 2,330.2 tok/s | 65.7 tok/s | 96.55% |
+
+---
+
+## 4. Six-Slot 448K Q2 Swarm (`swarm6`) & Per-Layer Cache Reservations
+
+Shared GPU pool: **`458,752` tokens (448K) Q2 KV**, **6 concurrent slots**, `hybrid_pin_lru @ 6.75 GiB` (`+2,774 MiB` reclaimed), MTP4 (`draft_max_rows=16`), passive shadow ON, **zero GTT spillover (`gtt_d <= 0`)**, **zero swap-outs**:
+
+### Per-Layer Cache Reservations A/B (Identical `6.75 GiB` VRAM Budget)
+
+| Pool / Per-Layer Reserved | 4-Stream 4K Decode | 4s Miss Volume | 6-Stream 4K Decode | Per-Agent (6s) | 6s Miss Volume | 6s Dec Hit | P95 ITL (6s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `pool=512, res=0` (global LRU) | 218.0 tok/s | 334.9 GiB | 211.7 tok/s | 35.3 tok/s | 410.9 GiB | 90.12% | 59.4 ms |
+| `pool=512, res=10` | 227.5 tok/s | 302.8 GiB | 215.4 tok/s | 35.9 tok/s | 395.0 GiB | — | — |
+| `pool=1024, res=22` | 257.3 tok/s | 192.9 GiB | 233.5 tok/s | 38.9 tok/s | 271.5 GiB | — | — |
+| **`pool=1536, res=34`** | **270.4 tok/s (`+24.0%`)** | **148.1 GiB (`-55.8%`)** | **245.3 tok/s (`+15.9%`)** | **40.9 tok/s** | **206.5 GiB (`-49.7%`)** | **95.24%** | **52.1 ms** |
+
+### Six Independent Populated Contexts (18/18 Deep Needles, 0 Cross-Session Contamination)
+
+| Workload | Live Populated Tokens | Aggregate Decode | Per-Agent | Jain Fairness | P95 ITL | Needles | Leaks | Min Free VRAM |
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+| 6 × 32K | 196,608 | 195.5 tok/s | 33.6 tok/s | 0.9995 | 55.5 ms | 6/6 PASS | 0 | 241 MiB |
+| 6 × 48K | 294,912 | 213.4 tok/s | 36.1 tok/s | 0.9998 | 50.1 ms | 6/6 PASS | 0 | 236 MiB |
+| **6 × 64K** | **393,216** | **216.2 tok/s** | **37.0 tok/s** | **0.9995** | **50.0 ms** | **6/6 PASS** | **0** | **42 MiB** (`gtt_d -109 MiB`) |
+
+### Zero-Sync C++/HIP Residency (`0011`) + Bit-Exact Split Hit/Miss Overlap (`0012`) Progression
+
+Eliminating `selected_experts.cpu()` via Path 3B (`0011`) and overlapping `zc_copy_stream` zero-copy fills (`EXL3_MOE_ZC_BLOCKS=16`) with Hit-Only Gate|Up+Act & Shared MLP (`0012`) lifted `swarm6` (`448K` Q2, `6.75 GiB`, `pool=1536, res=34`, MTP4) past `300+ tok/s` sustained with **10/10 exact SHA-256 parity**:
+
+| Stage / Configuration | 1s 4K | 2s 4K | 4s 4K | 6s 4K | Per-Agent (6s) | P95 ITL (6s) | `6 × 64K` (`393K` live) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Python offload (`0009`, `pool=512, res=0`) | 145.1 | 197.9 | 218.0 | 211.7 | 35.3 | 59.4 ms | 216.2 (`6/6` needles) |
+| + Per-layer reservations (`pool=1536, res=34`) | — | — | 270.4 | 245.3 | 40.9 | 52.1 ms | — |
+| + Path 3B zero-sync C++/HIP (`0011`) | **205.2** | **278.9** | **329.8** | **295.5** | **49.3** (derived: `295.5 / 6` across 6 streams) | **43.2 ms** | **259.9** (`44.2`/ag, `6/6` needles) |
+| + M5 Split Hit/Miss Overlap (`0012`, `b=16`, same-window A/B vs `SPLIT=0` `304.9 / 287.5`) | 183.8* | 270.9* | **336.2** (`320.4`*) | **303.6** (`300.9`*) | **50.6** (`50.2`*) | **41.4 ms** | — |
+
+*\*Baked-in default full `1/2/4/6` confirmation run after 15-minute thermal soak (`gtt_d = -36 MiB`, `swap = 0`, `Jain = 1.0000`).*
+
+### `8 × 64K` (`524K > 458.7K` VRAM) RAM-Tier Overflow & Async GDN Unstash (`0010` + `gdn_restore.py`)
+
+Populating 8 independent `65,536`-token sessions (`524,288` tokens > `458,752` VRAM) with `2,048 MiB` `CPUPageCache`, `2,048 MiB` `RecurrentCache`, `checkpoint_interval=32768`, `EXL3_GDN_ASYNC_FENCE=1`, and **0 disk cache** (`benchmarks/bench_swarm6_ram_tier.py`):
+
+| Re-Queried Session (`65,536` tok) | Before (`ckpt=256`) | **After (`ckpt=32768` + Async GDN)** | Restore Breakdown (`lookup / kv_ram / gdn`) | Needles / Leaks |
+|---|---:|---:|---|---|
+| `s=0` (RAM-evicted, `256` pages) | 29.54 s TTFT (`0` cached) | **0.348 s TTFT (`85×` faster)** | `204.9 ms` (`95.2 / 53.4 / 56.3 ms`) | PASS / 0 |
+| `s=1` (RAM-evicted, `256` pages) | 30.64 s TTFT (`0` cached) | **0.299 s TTFT (`102×` faster)** | `196.5 ms` (`96.8 / 52.8 / 47.0 ms`) | PASS / 0 |
+| `s=7` (VRAM-resident) | 31.05 s TTFT (`0` cached) | **0.107 s TTFT (`290×` faster)** | `8.1 ms` (`2.5 / 0.0 / 5.6 ms`) | PASS / 0 |
+
+Totals: `alloc_tier_pages = 512`, `ram_hit_rate = 18.23%`, `3/3` needles PASS, `0` leaks, **`0` bytes SSD written**, `gtt_delta = -144.7 MiB`.
+
+---
+
+## 5. Context Cache Restoration
+
+- **RAM-first branch switching (22K × 2, 32K pool):** `75.4–77.1 ms` steady-state, 0 SSD writes.
+- **RAM host restore (128K context, 468 pages):** `509.2 ms` (`76.8×` faster than cold prefill, exact parity).
+- **Budgeted cross-restart disk restoration (single-open CRC32 `fast_read` + single-fence GDN):** `278.7 ms` at 16K, `324.0 ms` at 32K (`32.5×` faster than cold prefill, exact parity, 0 bytes written on unchanged shutdown).

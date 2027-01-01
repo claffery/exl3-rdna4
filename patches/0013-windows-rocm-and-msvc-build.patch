@@ -20,16 +20,15 @@ index 783abe7b..36cfc348 100644
          {
              bps = MAX(bps, moe_blocks_per_sm(exl3_moe_kernel_instances_pipe_half[2 * 1 + 1], device, moe_pipe_smem(256)));
 diff --git a/exllamav3/exllamav3_ext/rocm/compat.h b/exllamav3/exllamav3_ext/rocm/compat.h
-index 00000000..11111111 100644
+index e7c3279e..763ff28a 100644
 --- a/exllamav3/exllamav3_ext/rocm/compat.h
 +++ b/exllamav3/exllamav3_ext/rocm/compat.h
-@@ -34,9 +34,24 @@
+@@ -34,8 +34,23 @@
  // declarations; give them the CUDA qualifiers hipcc would otherwise supply
  
  #if !defined(__HIPCC__)
 -    #if !defined(__align__)
 -        #define __align__(x) __attribute__((aligned(x)))
--    #endif
 +    #if defined(_MSC_VER) && !defined(__clang__)
 +        #if !defined(__restrict__)
 +            #define __restrict__ __restrict
@@ -47,12 +46,11 @@ index 00000000..11111111 100644
 +        #if !defined(__align__)
 +            #define __align__(x) __attribute__((aligned(x)))
 +        #endif
-+    #endif
+     #endif
      #if !defined(__forceinline__)
          #define __forceinline__ inline
-     #endif
 diff --git a/exllamav3/util/cuda_flags.py b/exllamav3/util/cuda_flags.py
-index 23760135..678725a1 100644
+index 23760135..28759b00 100644
 --- a/exllamav3/util/cuda_flags.py
 +++ b/exllamav3/util/cuda_flags.py
 @@ -6,6 +6,7 @@ library only.
@@ -63,11 +61,81 @@ index 23760135..678725a1 100644
  import importlib.util
  import os
  import re
-@@ -273,13 +274,31 @@ def patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl: str) -> None:
+@@ -273,13 +274,101 @@ def patch_clang_cl_ninja_file_writer(cpp_extension, clang_cl: str) -> None:
      cpp_extension._exllamav3_clang_cl_patched = True
  
  
 -def hip_include_flags(sources_dir: str) -> list[str]:
++def find_win_rocm_clang_cl(rocm_home: str | None) -> str | None:
++    """
++    Locate clang-cl.exe shipped with Windows ROCm SDK so host C++ translation units compile with
++    clang-cl instead of MSVC cl.exe (which rejects GCC builtins in ROCm headers like __builtin_clz).
++    """
++    rel_candidates = (
++        os.path.join("lib", "llvm", "bin", "clang-cl.exe"),
++        os.path.join("llvm", "bin", "clang-cl.exe"),
++        os.path.join("bin", "clang-cl.exe"),
++    )
++    for root in (rocm_home, os.environ.get("ROCM_HOME"), os.environ.get("ROCM_PATH")):
++        if not root:
++            continue
++        for rel in rel_candidates:
++            candidate = os.path.join(root, rel)
++            if os.path.isfile(candidate):
++                return candidate
++    return shutil.which("clang-cl")
++
++
++def rewrite_win_rocm_ninja_file(content: str, clang_cl: str) -> str:
++    """
++    Route Windows ROCm host C++ compilation through clang-cl.exe in torch's generated build.ninja.
++    Handles both `cxx = cl` + `$cxx` and direct `command = cl /showIncludes` forms, strips MSVC
++    LTCG `/GL` from cflags, and suppresses unused-command-line-argument noise.
++    """
++    content = re.sub(
++        r"^cxx = cl(?:\.exe)?$",
++        lambda _: f'cxx = "{clang_cl}"',
++        content,
++        flags = re.M | re.I,
++    )
++    if "rule compile\n" in content:
++        head, sep, tail = content.partition("rule compile\n")
++        rule, block_sep, rest = tail.partition("\n\n")
++        rule = re.sub(
++            r"(command\s*=\s*)cl(?:\.exe)?(\s+/showIncludes)",
++            lambda m: f'{m.group(1)}"{clang_cl}"{m.group(2)}',
++            rule,
++            flags = re.I,
++        )
++        content = head + sep + rule + block_sep + rest
++
++    def _rewrite_cflags(m: re.Match) -> str:
++        raw = m.group(1)
++        flags = shlex.split(raw, posix = False) if raw.strip() else []
++        flags = [f for f in flags if f.upper() != "/GL"]
++        if "-Wno-unused-command-line-argument" not in flags:
++            flags.append("-Wno-unused-command-line-argument")
++        return "cflags = " + " ".join(flags)
++
++    content = re.sub(r"^cflags = (.*)$", _rewrite_cflags, content, flags = re.M)
++    return content
++
++
++def patch_win_rocm_ninja_file_writer(cpp_extension, clang_cl: str) -> None:
++    """Route torch's build.ninja through rewrite_win_rocm_ninja_file, idempotently."""
++    if getattr(cpp_extension, "_exllamav3_win_rocm_ninja_patched", False):
++        return
++    orig = cpp_extension._maybe_write
++
++    def _maybe_write(filename, new_content):
++        if os.path.basename(filename) == "build.ninja":
++            new_content = rewrite_win_rocm_ninja_file(new_content, clang_cl)
++        return orig(filename, new_content)
++
++    cpp_extension._maybe_write = _maybe_write
++    cpp_extension._exllamav3_win_rocm_ninja_patched = True
++
++
 +def win_rocm_builtins_lib(rocm_home: str | None) -> str | None:
 +    """
 +    Locate clang_rt.builtins-x86_64.lib under the Windows ROCm installation so clang-cl/hipcc
@@ -98,7 +166,7 @@ index 23760135..678725a1 100644
  
  def cuda_cflags(cuda_home: str | None = None, debug: bool = False, hip: bool = False) -> list[str]:
 diff --git a/setup.py b/setup.py
-index 4ecefd76..2b5f7fba 100644
+index 4ecefd76..b59843bd 100644
 --- a/setup.py
 +++ b/setup.py
 @@ -32,18 +32,26 @@ extra_cuda_cflags = cuda_flags.cuda_cflags(
@@ -141,7 +209,7 @@ index 4ecefd76..2b5f7fba 100644
  # nvcc's host compiler; hipcc takes no -ccbin
  if not hip and (cuda_host_cxx := os.environ.get("CUDAHOSTCXX")):
      extra_cuda_cflags += ["-ccbin", cuda_host_cxx]
-@@ -71,28 +77,40 @@ sources = [
+@@ -71,28 +77,44 @@ sources = [
      for path in cuda_flags.extension_sources(sources_dir, hip = hip)
  ]
  
@@ -153,6 +221,10 @@ index 4ecefd76..2b5f7fba 100644
 +    extra_cflags += cuda_flags.hip_include_flags(sources_dir, force="/FI" if windows else "-include")
 +    extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir, force="-include")
 +    if windows:
++        win_clang_cl = cuda_flags.find_win_rocm_clang_cl(getattr(cpp_extension, "ROCM_HOME", None))
++        if win_clang_cl:
++            cuda_flags.patch_win_rocm_ninja_file_writer(cpp_extension, win_clang_cl)
++            print(f" -- Windows ROCm host C++ units compiled with clang-cl: {win_clang_cl}")
 +        extra_link_args.append("/FORCE:MULTIPLE")
 +        builtins_lib = cuda_flags.win_rocm_builtins_lib(getattr(cpp_extension, "ROCM_HOME", None))
 +        if builtins_lib:

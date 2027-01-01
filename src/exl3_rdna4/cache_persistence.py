@@ -5,7 +5,7 @@ serialized page/state file bytes, not SQLite metadata or SSD write amplification
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -13,14 +13,49 @@ import threading
 import time
 import zlib
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 
 def utc_day():
     return datetime.now(timezone.utc).date().isoformat()
 
 
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
 def io_write_bytes():
-    with open('/proc/self/io', encoding='ascii') as stream:
-        return next(int(s.split()[1]) for s in stream if s.startswith('write_bytes:'))
+    if os.name == "nt":
+        try:
+            counters = IO_COUNTERS()
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetCurrentProcess()
+            if not kernel32.GetProcessIoCounters(handle, ctypes.byref(counters)):
+                return 0
+            return counters.WriteTransferCount
+        except (OSError, AttributeError):
+            return 0
+    else:
+        try:
+            with open('/proc/self/io', encoding='ascii') as stream:
+                return next(int(s.split()[1]) for s in stream if s.startswith('write_bytes:'))
+        except (OSError, AttributeError):
+            return 0
 
 
 class WriteWindow:
@@ -56,20 +91,42 @@ class WriteWindow:
                         denied_payloads=self.denied)
 
 
+def _lock_file_nonblocking(lockfile):
+    if fcntl is not None:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif msvcrt is not None:
+        lockfile.seek(0)
+        if lockfile.tell() == 0 and os.path.getsize(lockfile.name) == 0:
+            lockfile.write(" ")
+            lockfile.flush()
+        lockfile.seek(0)
+        msvcrt.locking(lockfile.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def _unlock_file(lockfile):
+    if fcntl is not None:
+        fcntl.flock(lockfile, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        lockfile.seek(0)
+        msvcrt.locking(lockfile.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def _atomic_json(path, obj):
     tmp = path.with_name('.budget.tmp')
     # Both files are in a single-owner 0700 directory under a locked ledger.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
     with os.fdopen(fd, 'w') as f:
         json.dump(obj, f, sort_keys=True)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if hasattr(os, "O_DIRECTORY"):
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 class DailyBudget:
@@ -83,36 +140,43 @@ class DailyBudget:
 
     @contextmanager
     def reserve(self):
-        if self.root.is_symlink() or not self.root.is_dir() or self.root.stat().st_mode & 0o077:
-            raise PermissionError('daily ledger requires an owner-only directory')
+        if os.name != "nt":
+            if self.root.is_symlink() or not self.root.is_dir() or self.root.stat().st_mode & 0o077:
+                raise PermissionError('daily ledger requires an owner-only directory')
+        else:
+            if self.root.is_symlink() or not self.root.is_dir():
+                raise PermissionError('daily ledger requires an owner-only directory')
         ledger = self.root/'daily.json'
         day = self.clock()
-        fd = os.open(self.root/'daily.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(self.root/'daily.lock', os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, 'a+') as lockfile:
-            fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if ledger.is_symlink():
-                raise PermissionError('symlinked daily ledger')
-            data = json.loads(ledger.read_text()) if ledger.exists() else {}
-            record = data.get(day, {'charged':0, 'committed':0})
-            used, success = record['charged'], record['committed']
-            if not isinstance(used, int) or not isinstance(success, int) or not 0 <= success <= used:
-                raise ValueError('invalid ledger; refusing to start disk writes')
-            remaining = max(0, self.limit-used)
-            window = WriteWindow(day, remaining, self.clock)
-            if remaining:
-                data[day] = dict(charged=used+remaining, committed=success)
-                _atomic_json(ledger, data)
+            _lock_file_nonblocking(lockfile)
             try:
-                yield window
-            except BaseException:
-                # A failed drain may leave an upstream writer active. Do not refund.
-                raise
-            else:
+                if ledger.is_symlink():
+                    raise PermissionError('symlinked daily ledger')
+                data = json.loads(ledger.read_text()) if ledger.exists() else {}
+                record = data.get(day, {'charged':0, 'committed':0})
+                used, success = record['charged'], record['committed']
+                if not isinstance(used, int) or not isinstance(success, int) or not 0 <= success <= used:
+                    raise ValueError('invalid ledger; refusing to start disk writes')
+                remaining = max(0, self.limit-used)
+                window = WriteWindow(day, remaining, self.clock)
                 if remaining:
-                    out = window.stats()
-                    data[day] = dict(charged=used+out['charged_bytes'],
-                                     committed=success+out['committed_cache_bytes'])
+                    data[day] = dict(charged=used+remaining, committed=success)
                     _atomic_json(ledger, data)
+                try:
+                    yield window
+                except BaseException:
+                    # A failed drain may leave an upstream writer active. Do not refund.
+                    raise
+                else:
+                    if remaining:
+                        out = window.stats()
+                        data[day] = dict(charged=used+out['charged_bytes'],
+                                         committed=success+out['committed_cache_bytes'])
+                        _atomic_json(ledger, data)
+            finally:
+                _unlock_file(lockfile)
 
 
 def budgeted_disk_type(upstream):

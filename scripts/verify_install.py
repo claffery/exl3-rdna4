@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -23,6 +24,7 @@ def main() -> int:
     patches = sorted((REPO_ROOT / "patches").glob("[0-9][0-9][0-9][0-9]-*.patch"))
     report = {
         "exl3_rdna4_version": exl3_rdna4.__version__,
+        "platform": sys.platform,
         "upstream_version": exl3_rdna4.UPSTREAM_EXLLAMAV3_VERSION,
         "upstream_pin": exl3_rdna4.UPSTREAM_EXLLAMAV3_COMMIT,
         "pin_file_matches": pin_file.is_file() and pin_file.read_text(encoding="ascii").strip() == exl3_rdna4.UPSTREAM_EXLLAMAV3_COMMIT,
@@ -43,18 +45,30 @@ def main() -> int:
         try:
             import torch
             report["torch_version"] = torch.__version__
-            report["hip_version"] = getattr(torch.version, "hip", None)
-            report["cuda_available"] = bool(torch.cuda.is_available())
-            if torch.cuda.is_available():
+            cuda_version = getattr(torch.version, "cuda", None)
+            hip_version = getattr(torch.version, "hip", None)
+            report["cuda_version"] = cuda_version
+            report["hip_version"] = hip_version
+            cuda_available = bool(torch.cuda.is_available())
+            report["cuda_available"] = cuda_available
+            report["backend"] = "rocm" if hip_version else "cuda" if cuda_available else "cpu"
+            if cuda_available:
                 props = torch.cuda.get_device_properties(0)
                 report["device_name"] = props.name
                 report["gcn_arch"] = getattr(props, "gcnArchName", None)
                 report["total_vram_mib"] = round(props.total_memory / (1 << 20), 1)
+                if hasattr(props, "major") and hasattr(props, "minor"):
+                    report["compute_capability"] = f"sm_{props.major}{props.minor}"
+            report["triton_installed"] = importlib.util.find_spec("triton") is not None
+            try:
+                report["exllamav3_precompiled"] = exllamav3.ext.is_precompiled_extension_available()
+            except Exception:
+                report["exllamav3_precompiled"] = False
         except Exception as exc:
             report["gpu_error"] = str(exc)
 
     print(json.dumps(report, indent=2))
-    if not report["pin_file_matches"] or report["patch_count"] != 12:
+    if not report["pin_file_matches"] or report["patch_count"] != 13:
         return 1
     return 0
 

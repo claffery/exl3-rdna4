@@ -12,6 +12,7 @@ from .adaptive_spec import (
     EngineProfile,
     PROFILES,
     read_amd_gpu_memory_mib,
+    read_gpu_memory_mib,
 )
 from .cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
 from .gdn_restore import enable as enable_single_fence_gdn
@@ -41,6 +42,7 @@ __all__ = [
     "EngineProfile",
     "PROFILES",
     "read_amd_gpu_memory_mib",
+    "read_gpu_memory_mib",
     "DailyBudget",
     "Persistence",
     "WriteWindow",

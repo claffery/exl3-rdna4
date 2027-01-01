@@ -1,4 +1,4 @@
-"""Integrity tests for the patches/0001..0012 stack and upstream pin metadata."""
+"""Integrity tests for the patches/0001..0013 stack and upstream pin metadata."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,11 +17,11 @@ class PatchStackIntegrityTests(unittest.TestCase):
         self.assertRegex(pin, r"^[0-9a-f]{40}$")
         self.assertEqual(pin, exl3_rdna4.UPSTREAM_EXLLAMAV3_COMMIT)
 
-    def test_all_twelve_patches_present_in_order(self) -> None:
+    def test_all_thirteen_patches_present_in_order(self) -> None:
         patches = sorted(PATCH_DIR.glob("[0-9][0-9][0-9][0-9]-*.patch"))
-        self.assertEqual(len(patches), 12)
+        self.assertEqual(len(patches), 13)
         prefixes = [p.name[:4] for p in patches]
-        self.assertEqual(prefixes, [f"{i:04d}" for i in range(1, 13)])
+        self.assertEqual(prefixes, [f"{i:04d}" for i in range(1, 14)])
         for patch in patches:
             text = patch.read_text(encoding="utf-8")
             self.assertIn("diff --git ", text, f"{patch.name} missing git diff header")

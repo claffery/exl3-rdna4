@@ -50,7 +50,10 @@ def main() -> int:
     env["PYTORCH_ROCM_ARCH"] = args.arch
     env["MAX_JOBS"] = str(args.jobs)
     env.setdefault("EXLLAMA_EXT_COMPRESS", "0")
-    env.setdefault("LDFLAGS", f"-flto={args.jobs}")
+    if os.name != "nt":
+        env.setdefault("LDFLAGS", f"-flto={args.jobs}")
+    else:
+        env.setdefault("DISTUTILS_USE_SDK", "1")
 
     if args.install:
         cmd = [args.python, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-v", str(src)]

@@ -51,8 +51,11 @@ def build_input_ids(tokenizer, length, salt):
 
 
 def io_read():
-    with open("/proc/self/io", encoding="ascii") as stream:
-        return {line.split(":")[0]: int(line.split(":")[1]) for line in stream}
+    try:
+        with open("/proc/self/io", encoding="ascii") as stream:
+            return {line.split(":")[0]: int(line.split(":")[1]) for line in stream}
+    except OSError:
+        return {}
 
 
 def run_speed(generator, torch, Job, ArgmaxSampler, id_sequences, length, tokens, phase, emit_tokens=False):
@@ -107,8 +110,8 @@ def run_speed(generator, torch, Job, ArgmaxSampler, id_sequences, length, tokens
         row = {
             "prompt_sha256": hashlib.sha256(struct.pack(f"<{length}I", *ids)).hexdigest(),
             "output_sha256": hashlib.sha256(struct.pack(f"<{tokens}I", *output_ids)).hexdigest(),
-            "storage_read_bytes": after_io["read_bytes"] - before_io["read_bytes"],
-            "logical_read_chars": after_io["rchar"] - before_io["rchar"],
+            "storage_read_bytes": after_io.get("read_bytes", 0) - before_io.get("read_bytes", 0),
+            "logical_read_chars": after_io.get("rchar", 0) - before_io.get("rchar", 0),
             "time_enqueued": end.get("time_enqueued"),
             "token_ttft_s": first_token,
             "length": length,

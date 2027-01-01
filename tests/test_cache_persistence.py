@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
-from exl3_rdna4.cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
+from exl3_rdna4.cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type, io_write_bytes, _atomic_json
 
 
 class BudgetTests(unittest.TestCase):
@@ -444,3 +445,42 @@ class PartialGPURamCheckpointTest(unittest.TestCase):
         # Verify flush() was called on the disk
         self.assertTrue(disk._flushed, 'disk.flush() was not called')
         self.assertEqual(result['queued'], 1)
+
+
+class CrossPlatformTests(unittest.TestCase):
+    def test_io_write_bytes_returns_non_negative_int(self):
+        val = io_write_bytes()
+        self.assertIsInstance(val, int)
+        self.assertGreaterEqual(val, 0)
+
+    def test_atomic_json_and_reserve_without_optional_os_flags(self):
+        with tempfile.TemporaryDirectory(prefix='exl3-xplat-') as tmp:
+            root = Path(tmp)
+            ledger = root / 'daily.json'
+
+            # Simulate platforms lacking O_NOFOLLOW and O_DIRECTORY
+            orig_nofollow = getattr(os, 'O_NOFOLLOW', None)
+            orig_directory = getattr(os, 'O_DIRECTORY', None)
+            try:
+                if hasattr(os, 'O_NOFOLLOW'):
+                    del os.O_NOFOLLOW
+                if hasattr(os, 'O_DIRECTORY'):
+                    del os.O_DIRECTORY
+
+                # _atomic_json must succeed
+                _atomic_json(ledger, {'2026-01-01': {'charged': 10, 'committed': 5}})
+                self.assertTrue(ledger.exists())
+                data = json.loads(ledger.read_text())
+                self.assertEqual(data['2026-01-01']['charged'], 10)
+
+                # DailyBudget.reserve must succeed
+                budget = DailyBudget(root, 100, clock=lambda: '2026-01-01')
+                with budget.reserve() as window:
+                    self.assertEqual(window.capacity, 90)
+                    self.assertTrue(window.admit(50))
+                    window.finish(50)
+            finally:
+                if orig_nofollow is not None:
+                    os.O_NOFOLLOW = orig_nofollow
+                if orig_directory is not None:
+                    os.O_DIRECTORY = orig_directory

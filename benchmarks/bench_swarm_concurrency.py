@@ -53,6 +53,7 @@ def mem_snapshot() -> dict[str, Any]:
         out["gtt_used_mib"] = round(gu / MIB, 1)
     except OSError:
         pass
+    # Guard /proc reads for Windows compatibility (files don't exist on Windows)
     try:
         for line in Path("/proc/self/status").read_text().splitlines():
             if line.startswith("VmRSS:"):

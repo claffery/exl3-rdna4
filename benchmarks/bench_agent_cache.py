@@ -37,8 +37,11 @@ def digest(ids):
 
 
 def proc_io_read_bytes():
-    with open('/proc/self/io', encoding='ascii') as stream:
-        return next(int(s.split()[1]) for s in stream if s.startswith('read_bytes:'))
+    try:
+        with open('/proc/self/io', encoding='ascii') as stream:
+            return next(int(s.split()[1]) for s in stream if s.startswith('read_bytes:'))
+    except OSError:
+        return 0
 
 
 def execute(generator, Job, ArgmaxSampler, torch, label, ids, tokens, repeat, branch=None):

@@ -57,6 +57,16 @@ python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 
 Full environment details are in [docs/installation.md](docs/installation.md).
 
+### Windows 11 Release Candidate (RX 9070 XT & RTX 4070 Ti)
+
+An experimental one-command PowerShell installer and `windows-2022` CI wheel builds are available for **AMD Radeon RX 9070 XT (`gfx1201`, 16 GiB)** and **NVIDIA GeForce RTX 4070 Ti (`sm_89`, 12 GiB)** — installing PyTorch, all ExLlamaV3 `v1.7.1` dependencies, and patched `exllamav3` automatically:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
+```
+
+See [docs/windows.md](docs/windows.md) and [scripts/install_windows.ps1](scripts/install_windows.ps1) for prerequisites, flags, source-build fallback, and experimental caveats.
+
 ---
 
 ## Environment Switches (Upstream Fallbacks)

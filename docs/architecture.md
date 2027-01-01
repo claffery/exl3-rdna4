@@ -1,11 +1,11 @@
 # Architecture & Engine Optimizations
 
-`exl3-rdna4` layers twelve targeted, opt-out-safe ROCm/HIP patches onto upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) plus standalone Python engine modules under `src/exl3_rdna4/`.
+`exl3-rdna4` layers thirteen targeted, opt-out-safe ROCm/HIP and cross-platform build patches onto upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) plus standalone Python engine modules under `src/exl3_rdna4/`.
 
 ## 1. Upstream Boundary
 
 - **Upstream ExLlamaV3 (`v1.7.1`):** Provides the EXL3 quantization format, trellis dequantization, paged KV cache, QSA sparse attention, GatedDeltaNet (GDN), MTP speculative drafting, and continuous-batching `Generator`.
-- **`exl3-rdna4` Patches (`patches/0001..0012`):** Narrow C++/HIP/Triton/Python diffs that target measured RDNA 4 (`gfx1201`) bottlenecks. Every behavior-changing patch exposes an environment-variable kill-switch restoring upstream behavior.
+- **`exl3-rdna4` Patches (`patches/0001..0013`):** Narrow C++/HIP/Triton/Python diffs that target measured RDNA 4 (`gfx1201`) bottlenecks plus Windows ROCm/MSVC build support. Every behavior-changing patch exposes an environment-variable kill-switch restoring upstream behavior.
 - **`exl3-rdna4` Engine Modules (`src/exl3_rdna4/`):** Pure Python engine extensions that attach directly to an upstream `Model`, `Cache`, or `Generator`.
 
 ## 2. RDNA 4 (`gfx1201`) Kernel & Execution-Path Patches

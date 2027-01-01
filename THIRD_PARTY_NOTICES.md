@@ -7,7 +7,7 @@
 - **License:** MIT License
 - **Copyright:** Copyright (c) 2025 Turboderp
 
-`exl3-rdna4` does **not** redistribute a modified copy of the upstream ExLlamaV3 source tree. Instead, it distributes unified diff patch files (`patches/0001..0012`) intended to be applied to a clean upstream ExLlamaV3 checkout at the pinned commit, alongside independent Python engine modules (`src/exl3_rdna4/`), build helpers (`scripts/`), benchmarks (`benchmarks/`), and tests (`tests/`).
+`exl3-rdna4` does **not** redistribute a modified copy of the upstream ExLlamaV3 source tree. Instead, it distributes unified diff patch files (`patches/0001..0013`) intended to be applied to a clean upstream ExLlamaV3 checkout at the pinned commit, alongside independent Python engine modules (`src/exl3_rdna4/`), build helpers (`scripts/`), benchmarks (`benchmarks/`), and tests (`tests/`).
 
 ### Upstream ExLlamaV3 License Text
 

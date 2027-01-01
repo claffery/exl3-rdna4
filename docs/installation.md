@@ -36,7 +36,7 @@ cd exl3-rdna4
 pip install --no-build-isolation --no-deps -e .
 ```
 
-## 3. Checkout Pinned ExLlamaV3 `v1.7.1` and Apply Patches `0001..0012`
+## 3. Checkout Pinned ExLlamaV3 `v1.7.1` and Apply Patches `0001..0013`
 
 ```bash
 python3 scripts/apply_patches.py --dest ./third_party/exllamav3

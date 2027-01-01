@@ -32,14 +32,14 @@ def ensure_checkout(dest: Path, upstream_repo: str, pin: str) -> None:
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         print(f"[apply_patches] Cloning {upstream_repo} -> {dest}", flush=True)
-        subprocess.run(["git", "clone", "--no-checkout", upstream_repo, str(dest)], check=True)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "--no-checkout", upstream_repo, str(dest)], check=True)
         fresh = True
     head = run_git(dest, "rev-parse", "HEAD", check=False)
     if fresh or head.returncode != 0 or head.stdout.strip() != pin:
         print(f"[apply_patches] Checking out pinned upstream commit {pin}", flush=True)
         if not fresh:
             subprocess.run(["git", "-C", str(dest), "fetch", "--tags", "origin"], check=False)
-        subprocess.run(["git", "-C", str(dest), "checkout", "--force", pin], check=True)
+        subprocess.run(["git", "-C", str(dest), "-c", "core.autocrlf=false", "checkout", "--force", pin], check=True)
 
 
 def main() -> int:
@@ -80,9 +80,9 @@ def main() -> int:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="exl3-patch-check-") as td:
             tmp = Path(td) / "src"
-            subprocess.run(["git", "clone", "--no-checkout", str(dest), str(tmp)], check=True,
+            subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "--no-checkout", str(dest), str(tmp)], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["git", "-C", str(tmp), "checkout", "--quiet", args.pin], check=True)
+            subprocess.run(["git", "-C", str(tmp), "-c", "core.autocrlf=false", "checkout", "--quiet", args.pin], check=True)
             for patch in patches:
                 subprocess.run(["git", "-C", str(tmp), "apply", "--check", str(patch)], check=True)
                 subprocess.run(["git", "-C", str(tmp), "apply", str(patch)], check=True)

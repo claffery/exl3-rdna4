@@ -1,0 +1,298 @@
+name: Windows RC Builds
+
+on:
+  push:
+    branches:
+      - windows-rc
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Build target to run"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - cuda_sm89
+          - rocm_gfx1201
+          - package_only
+
+permissions:
+  contents: read
+
+jobs:
+  build-win-cuda-sm89:
+    name: Build exllamav3 wheel (CUDA 12.8 / sm_89 / cp312)
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'cuda_sm89'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Initialize VS 2022 x64 Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install minimal CUDA 12.8 redistributable archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "cuda128-redist"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+
+          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $archives = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.61-archive.zip",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.55-archive.zip",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.55-archive.zip",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.8.55-archive.zip",
+            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.8.57-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip",
+            "libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.7.53-archive.zip",
+            "libcusolver/windows-x86_64/libcusolver-windows-x86_64-11.7.2.55-archive.zip",
+            "libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.9.55-archive.zip",
+            "libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.41-archive.zip"
+          )
+
+          foreach ($rel in $archives) {
+            $name = Split-Path $rel -Leaf
+            $zipPath = Join-Path $tmpDir $name
+            $extractDir = Join-Path $tmpDir ($name -replace '\.zip$', '')
+            Write-Host "Downloading $name..."
+            Invoke-WebRequest -Uri "$baseUrl/$rel" -OutFile $zipPath -UseBasicParsing
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            if ($inner) {
+              Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $cudaRoot -Recurse -Force
+            } else {
+              Copy-Item -Path (Join-Path $extractDir "*") -Destination $cudaRoot -Recurse -Force
+            }
+            Remove-Item -Path $zipPath, $extractDir -Recurse -Force
+          }
+
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_HOME=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $cudaRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          (Join-Path $cudaRoot "libnvvp") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install PyTorch 2.11.0+cu128 and build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --system --no-cache torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+          uv pip install --system --no-cache build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+          nvcc --version
+
+      - name: Checkout and patch ExLlamaV3 v1.7.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/apply_patches.py --dest third_party/exllamav3
+
+      - name: Build patched exllamav3 CUDA sm_89 wheel
+        shell: pwsh
+        env:
+          DISTUTILS_USE_SDK: "1"
+          TORCH_CUDA_ARCH_LIST: "8.9"
+          MAX_JOBS: "3"
+          EXLLAMA_EXT_COMPRESS: "require"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $clangCl = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+          if ($clangCl) {
+            $env:EXL3_MOE_CLANG_CL = $clangCl.Source
+            Write-Host "Using clang-cl.exe at $($clangCl.Source)"
+          }
+          Push-Location third_party/exllamav3
+          try {
+            python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=+cu128.sm89.exl3rdna4"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify built CUDA wheel contents and size
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -c @"
+          import glob, os, sys, zipfile
+          wheels = glob.glob('third_party/exllamav3/dist/*.whl')
+          if not wheels:
+              sys.exit('ERROR: no wheel found in third_party/exllamav3/dist/')
+          for w in wheels:
+              size = os.path.getsize(w)
+              print(f'Wheel: {w} ({size / (1024**2):.1f} MiB)')
+              if size >= 1024**3:
+                  sys.exit(f'ERROR: wheel {w} exceeds 1 GiB')
+              with zipfile.ZipFile(w) as zf:
+                  pyds = [n for n in zf.namelist() if n.lower().endswith('.pyd')]
+                  print(f'Found .pyd entries: {pyds}')
+                  if not pyds:
+                      sys.exit(f'ERROR: no .pyd extension found in {w}')
+          "@
+
+      - name: Install exl3-rdna4 and run unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --system --no-build-isolation --no-deps .
+          python -B -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Upload CUDA sm_89 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exllamav3-win-cu128-sm89-cp312
+          path: third_party/exllamav3/dist/*.whl
+          if-no-files-found: error
+
+  build-win-rocm-gfx1201:
+    name: Build exllamav3 wheel (ROCm 10.0 / gfx1201 / cp312)
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm_gfx1201'
+    runs-on: windows-2022
+    continue-on-error: false
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Initialize VS 2022 x64 Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install PyTorch 2.13.0+rocm10.0.0 and build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --system --no-cache --index-strategy unsafe-best-match `
+            --extra-index-url https://stable.repo.amd.com/rocm/whl-next/ `
+            "torch[device-gfx1201]==2.13.0+rocm10.0.0" "rocm[libraries,devel,device-gfx1201]==10.0.0"
+          python -m rocm_sdk init
+
+          $rocmBin = (python -m rocm_sdk path --bin).Trim()
+          Write-Host "ROCm bin: $rocmBin"
+          $rocmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $rocmRoot = Split-Path $rocmBin -Parent
+          $llvmBin = Join-Path $rocmRoot "lib\llvm\bin"
+          if (Test-Path $llvmBin) {
+            Write-Host "ROCm LLVM bin: $llvmBin"
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          $envLlvmBin = Join-Path $rocmRoot "llvm\bin"
+          if (Test-Path $envLlvmBin) {
+            Write-Host "ROCm LLVM bin (alt): $envLlvmBin"
+            $envLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+          uv pip install --system --no-cache build "setuptools==84.0.0" wheel packaging ninja numpy safetensors tokenizers
+
+      - name: Checkout and patch ExLlamaV3 v1.7.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/apply_patches.py --dest third_party/exllamav3
+
+      - name: Build patched exllamav3 ROCm gfx1201 wheel
+        shell: pwsh
+        env:
+          DISTUTILS_USE_SDK: "1"
+          PYTORCH_ROCM_ARCH: "gfx1201"
+          EXLLAMA_EXT_COMPRESS: "0"
+          MAX_JOBS: "2"
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location third_party/exllamav3
+          try {
+            python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=+rocm10.0.gfx1201.exl3rdna4"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify built ROCm wheel contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -c @"
+          import glob, os, sys, zipfile
+          wheels = glob.glob('third_party/exllamav3/dist/*.whl')
+          if not wheels:
+              sys.exit('ERROR: no wheel found in third_party/exllamav3/dist/')
+          for w in wheels:
+              size = os.path.getsize(w)
+              print(f'Wheel: {w} ({size / (1024**2):.1f} MiB)')
+              with zipfile.ZipFile(w) as zf:
+                  pyds = [n for n in zf.namelist() if n.lower().endswith('.pyd')]
+                  print(f'Found .pyd entries: {pyds}')
+                  if not pyds:
+                      sys.exit(f'ERROR: no .pyd extension found in {w}')
+          "@
+
+      - name: Install exl3-rdna4 and run unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --system --no-build-isolation --no-deps .
+          python -B -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Upload ROCm gfx1201 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exllamav3-win-rocm10-gfx1201-cp312
+          path: third_party/exllamav3/dist/*.whl
+          if-no-files-found: error
+
+  build-exl3-rdna4-wheel:
+    name: Build exl3-rdna4 wheel (py3-none-any)
+    if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'package_only'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv pip install --system --no-cache build wheel setuptools
+
+      - name: Build exl3-rdna4 wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m build --wheel
+
+      - name: Run CPU unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Upload exl3-rdna4 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exl3-rdna4-py3-none-any
+          path: dist/*.whl
+          if-no-files-found: error

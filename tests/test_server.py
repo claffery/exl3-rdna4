@@ -5,10 +5,13 @@ import http.client
 import io
 import json
 import math
+import os
 import socket
 import struct
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 try:
     from PIL import Image

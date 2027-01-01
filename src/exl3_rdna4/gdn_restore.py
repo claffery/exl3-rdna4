@@ -1,0 +1,171 @@
+"""Optional single-device GDN checkpoint upload: enqueue copies, fence once."""
+from __future__ import annotations
+
+from functools import lru_cache
+import os
+import threading
+
+
+def _async_fence_enabled() -> bool:
+    val = os.environ.get("EXL3_GDN_ASYNC_FENCE", "1").strip().lower()
+    return val not in ("0", "false", "off", "no")
+
+
+def _make_event(stream):
+    if hasattr(stream, "create_event"):
+        return stream.create_event()
+    import torch
+
+    return torch.cuda.Event()
+
+
+def _alloc_pinned(shape, dtype):
+    import torch
+
+    try:
+        return torch.empty(shape, dtype=dtype, pin_memory=torch.cuda.is_available())
+    except RuntimeError:
+        return torch.empty(shape, dtype=dtype)
+
+
+class _StagingSlot:
+    def __init__(self, signature):
+        self.state = [_alloc_pinned(state_shape, state_dtype) for _, state_shape, state_dtype, _, _ in signature]
+        self.conv = [_alloc_pinned(conv_shape, conv_dtype) for _, _, _, conv_shape, conv_dtype in signature]
+        self.event = None
+        self.pending = False
+
+
+class _StagingRing:
+    """2-slot pinned host staging ring so stashed HostPool buffers are safe to recycle on return."""
+
+    def __init__(self, signature, num_slots: int = 2):
+        self.signature = signature
+        self.slots = [_StagingSlot(signature) for _ in range(num_slots)]
+        self.cursor = 0
+
+    def next_slot(self) -> _StagingSlot:
+        slot = self.slots[self.cursor]
+        self.cursor = (self.cursor + 1) % len(self.slots)
+        return slot
+
+
+_RINGS_LOCK = threading.Lock()
+_RINGS: dict[tuple, _StagingRing] = {}
+
+
+def _get_ring(signature: tuple) -> _StagingRing:
+    with _RINGS_LOCK:
+        ring = _RINGS.get(signature)
+        if ring is None:
+            ring = _StagingRing(signature, num_slots=2)
+            _RINGS[signature] = ring
+        return ring
+
+
+def _upload_blocking(layers, stashed, slot, parity, stream) -> None:
+    """Original blocking-call path preserving pooled host buffer lifetime."""
+    row = 2 * slot + parity
+    try:
+        for key, layer in layers:
+            state, conv = stashed[key]
+            width = layer.module.conv_kernel_size
+            layer.recurrent_state[row:row + 1].copy_(state, non_blocking=True)
+            layer.conv_state[slot, :, :width].copy_(conv, non_blocking=True)
+    finally:
+        stream.synchronize()
+
+
+def upload(layers, stashed, slot, parity, stream):
+    """Upload GDN checkpoint tensors to device.
+
+    When EXL3_GDN_ASYNC_FENCE=1 (default), copies stashed HostPool tensors into a
+    2-slot pinned host staging ring, enqueues async H2D copies, and records a CUDA
+    event without synchronizing compute_stream. Falls back to blocking sync when
+    EXL3_GDN_ASYNC_FENCE=0 or on any shape/dtype/device mismatch.
+    """
+    if not _async_fence_enabled() or not layers:
+        _upload_blocking(layers, stashed, slot, parity, stream)
+        return
+
+    row = 2 * slot + parity
+    sig_parts = []
+    pairs = []
+    for key, layer in layers:
+        if key not in stashed:
+            _upload_blocking(layers, stashed, slot, parity, stream)
+            return
+        state, conv = stashed[key]
+        if (
+            getattr(getattr(state, "device", None), "type", None) != "cpu"
+            or getattr(getattr(conv, "device", None), "type", None) != "cpu"
+        ):
+            _upload_blocking(layers, stashed, slot, parity, stream)
+            return
+        width = layer.module.conv_kernel_size
+        dst_state = layer.recurrent_state[row:row + 1]
+        dst_conv = layer.conv_state[slot, :, :width]
+        if (
+            state.shape != dst_state.shape
+            or state.dtype != dst_state.dtype
+            or conv.shape != dst_conv.shape
+            or conv.dtype != dst_conv.dtype
+        ):
+            _upload_blocking(layers, stashed, slot, parity, stream)
+            return
+        sig_parts.append((key, tuple(state.shape), state.dtype, tuple(conv.shape), conv.dtype))
+        pairs.append((state, conv, dst_state, dst_conv))
+
+    ring = _get_ring(tuple(sig_parts))
+    ring_slot = ring.next_slot()
+
+    if ring_slot.pending and ring_slot.event is not None:
+        ring_slot.event.synchronize()
+        ring_slot.pending = False
+
+    # Copy out of HostPool buffers before returning so immediate eviction/reuse is safe.
+    for idx, (state, conv, _, _) in enumerate(pairs):
+        ring_slot.state[idx].copy_(state)
+        ring_slot.conv[idx].copy_(conv)
+
+    try:
+        for idx, (_, _, dst_state, dst_conv) in enumerate(pairs):
+            dst_state.copy_(ring_slot.state[idx], non_blocking=True)
+            dst_conv.copy_(ring_slot.conv[idx], non_blocking=True)
+    except Exception:
+        stream.synchronize()
+        raise
+
+    if ring_slot.event is None:
+        ring_slot.event = _make_event(stream)
+    ring_slot.event.record(stream)
+    ring_slot.pending = True
+
+
+@lru_cache(maxsize=1)
+def specialized_types():
+    import torch
+    from exllamav3.modules.gated_delta_net import GDNLayerState, GDNState
+
+    class SingleFenceGDNState(GDNState):
+        def unstash(self, stashed):
+            layers = list(self.cache.get_all_recurrent_layers().items())
+            if (self.position != stashed.get('position') or self.cache.model.loaded_tp or not layers
+                    or any(type(layer) is not GDNLayerState for _, layer in layers)):
+                return super().unstash(stashed)
+            device = layers[0][1].recurrent_state.device
+            if device.type != 'cuda' or any(layer.recurrent_state.device != device or layer.conv_state.device != device
+                                            for _, layer in layers):
+                return super().unstash(stashed)
+            stream = torch.cuda.current_stream(device)
+            upload(layers, stashed, self.slot, self.parity, stream)
+
+    return GDNState, SingleFenceGDNState
+
+
+def enable(cache):
+    base, specialized = specialized_types()
+    if cache is None or cache.recurrent_state_cls is not base:
+        return False
+    cache.recurrent_state_cls = specialized
+    return True

@@ -53,6 +53,18 @@ def moe_cpp_residency_enabled() -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+def moe_prefill_prefetch_enabled() -> bool:
+    """Return True unless EXL3_MOE_PREFILL_PREFETCH is explicitly disabled."""
+    val = os.environ.get("EXL3_MOE_PREFILL_PREFETCH", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def moe_prefill_sdma_enabled() -> bool:
+    """Return True unless EXL3_MOE_PREFILL_SDMA is explicitly disabled."""
+    val = os.environ.get("EXL3_MOE_PREFILL_SDMA", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 def align_up(n: int, align: int = ALIGN_BYTES) -> int:
     if align <= 1:
         return int(n)
@@ -718,6 +730,12 @@ class MoEExpertResidencyManager:
             "per_layer_reserved_total": sum(self._layer_reserved),
             "pool_shared_overflow_slots": max(0, self.pool_slots - sum(self._layer_reserved)),
             "prefill_isolate": self._prefill_isolate,
+            "prefill_prefetch_enabled": self._prefill_prefetch_enabled(),
+            "prefill_sdma_enabled": self._prefill_sdma_enabled(),
+            "prefill_prefetch_launches": 0,
+            "prefill_prefetch_experts": 0,
+            "prefill_prefetch_capped": 0,
+            "prefill_prefetch_mib": 0.0,
             "cpp_zero_sync": self._cpp_mgr is not None,
             "pool_vram_mib": round((self.pool_slots * self.packed_bytes) / (1024 ** 2), 2),
             "pinned_ram_mib": round(self.pinned_ram_mib, 2),
@@ -1308,6 +1326,16 @@ class MoEExpertResidencyManager:
         self._slot_ready_events.clear()
         self._slot_use_events.clear()
 
+    def _prefill_prefetch_enabled(self) -> bool:
+        if self._cpp_mgr is not None and hasattr(self._cpp_mgr, "is_prefill_prefetch_enabled"):
+            return bool(self._cpp_mgr.is_prefill_prefetch_enabled())
+        return moe_prefill_prefetch_enabled()
+
+    def _prefill_sdma_enabled(self) -> bool:
+        if self._cpp_mgr is not None and hasattr(self._cpp_mgr, "is_prefill_sdma_enabled"):
+            return bool(self._cpp_mgr.is_prefill_sdma_enabled())
+        return moe_prefill_sdma_enabled()
+
     def reset_stats(self) -> None:
         if self._cpp_mgr is not None:
             self._cpp_mgr.reset_stats()
@@ -1329,6 +1357,9 @@ class MoEExpertResidencyManager:
             "prefetch_issued": 0,
             "prefetch_hits": 0,
             "prefetch_bytes": 0,
+            "prefill_prefetch_launches": 0,
+            "prefill_prefetch_experts": 0,
+            "prefill_prefetch_capped": 0,
             "patch_calls": 0,
             "patch_experts_total": 0,
             "prepare_ms_total": 0.0,
@@ -1357,6 +1388,9 @@ class MoEExpertResidencyManager:
                 "prefill_evictions_isolated",
                 "patch_calls",
                 "patch_experts_total",
+                "prefill_prefetch_launches",
+                "prefill_prefetch_experts",
+                "prefill_prefetch_capped",
             ):
                 if k in cs:
                     s[k] = int(cs[k])
@@ -1376,6 +1410,8 @@ class MoEExpertResidencyManager:
             "per_layer_reserved": self.config.per_layer_reserved,
             "per_layer_reserved_total": sum(self._layer_reserved),
             "prefill_isolate": self._prefill_isolate,
+            "prefill_prefetch_enabled": self._prefill_prefetch_enabled(),
+            "prefill_sdma_enabled": self._prefill_sdma_enabled(),
             "cpp_zero_sync": self._cpp_mgr is not None,
             "vram_before_mib": round(self.vram_before_mib, 2),
             "vram_after_mib": round(self.vram_after_mib, 2),
@@ -1386,6 +1422,7 @@ class MoEExpertResidencyManager:
             "overall_hit_rate": round(all_hits / all_tot, 6) if all_tot else None,
             "demand_miss_mib": round(s["demand_miss_bytes"] / (1024 ** 2), 4),
             "prefetch_mib": round(s["prefetch_bytes"] / (1024 ** 2), 4),
+            "prefill_prefetch_mib": round((s["prefill_prefetch_experts"] * int(self.packed_bytes)) / (1024 ** 2), 4),
             "prefetch_useful_rate": round(s["prefetch_hits"] / pf_iss, 6) if pf_iss else None,
             "prepare_ms_total": round(s["prepare_ms_total"], 4),
             "sync_ms_total": round(s["sync_ms_total"], 4),

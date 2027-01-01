@@ -26,6 +26,8 @@ from exl3_rdna4.moe_residency import (
     load_shadow_priors,
     moe_offload_enabled,
     moe_prefill_isolate_enabled,
+    moe_prefill_prefetch_enabled,
+    moe_prefill_sdma_enabled,
 )
 
 
@@ -748,6 +750,142 @@ class TestMoEExpertResidency(unittest.TestCase):
         self.assertEqual(model.config.stc.end_deferred_load, orig_end)
         self.assertNotIn("begin_deferred_load", model.config.stc.__dict__)
         self.assertNotIn("end_deferred_load", model.config.stc.__dict__)
+
+    def test_prefill_prefetch_env_and_telemetry(self) -> None:
+        """Verify EXL3_MOE_PREFILL_PREFETCH helper and telemetry surfacing across attach/reset/stats."""
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(moe_prefill_prefetch_enabled())
+        for val in ("0", "false", "FALSE", "no", "off", " Off "):
+            with patch.dict(os.environ, {"EXL3_MOE_PREFILL_PREFETCH": val}, clear=True):
+                self.assertFalse(moe_prefill_prefetch_enabled(), val)
+        for val in ("1", "true", "yes", "on"):
+            with patch.dict(os.environ, {"EXL3_MOE_PREFILL_PREFETCH": val}, clear=True):
+                self.assertTrue(moe_prefill_prefetch_enabled(), val)
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(moe_prefill_sdma_enabled())
+        for val in ("0", "false", "FALSE", "no", "off", " Off "):
+            with patch.dict(os.environ, {"EXL3_MOE_PREFILL_SDMA": val}, clear=True):
+                self.assertFalse(moe_prefill_sdma_enabled(), val)
+        for val in ("1", "true", "yes", "on"):
+            with patch.dict(os.environ, {"EXL3_MOE_PREFILL_SDMA": val}, clear=True):
+                self.assertTrue(moe_prefill_sdma_enabled(), val)
+
+        model = MockModel(num_layers=2, num_experts=8)
+        cfg = ResidencyConfig(
+            policy="hybrid_pin_lru",
+            pinned_per_layer=2,
+            pool_slots=6,
+            min_pool_slots=6,
+            pin_memory=False,
+        )
+        with patch.dict(os.environ, {"EXL3_MOE_PREFILL_PREFETCH": "1"}, clear=False):
+            mgr = MoEExpertResidencyManager(cfg)
+            info = mgr.attach(model)
+            for key in (
+                "prefill_prefetch_launches",
+                "prefill_prefetch_experts",
+                "prefill_prefetch_capped",
+                "prefill_prefetch_mib",
+                "prefill_prefetch_enabled",
+            ):
+                self.assertIn(key, info)
+            self.assertTrue(info["prefill_prefetch_enabled"])
+            self.assertTrue(info["prefill_sdma_enabled"])
+            self.assertEqual(info["prefill_prefetch_launches"], 0)
+            self.assertEqual(info["prefill_prefetch_experts"], 0)
+            self.assertEqual(info["prefill_prefetch_capped"], 0)
+            self.assertEqual(info["prefill_prefetch_mib"], 0.0)
+
+            st = mgr.stats()
+            self.assertTrue(st["prefill_prefetch_enabled"])
+            self.assertTrue(st["prefill_sdma_enabled"])
+            self.assertEqual(st["prefill_prefetch_launches"], 0)
+            self.assertEqual(st["prefill_prefetch_experts"], 0)
+            self.assertEqual(st["prefill_prefetch_capped"], 0)
+            self.assertEqual(st["prefill_prefetch_mib"], 0.0)
+
+        with patch.dict(os.environ, {"EXL3_MOE_PREFILL_PREFETCH": "0", "EXL3_MOE_PREFILL_SDMA": "0"}, clear=False):
+            st_off = mgr.stats()
+            self.assertFalse(st_off["prefill_prefetch_enabled"])
+            self.assertFalse(st_off["prefill_sdma_enabled"])
+
+        class _FakeCppMgr:
+            def __init__(self, enabled: bool, sdma_enabled: bool = True) -> None:
+                self._enabled = enabled
+                self._sdma_enabled = sdma_enabled
+                self.reset_calls = 0
+
+            def is_prefill_prefetch_enabled(self) -> bool:
+                return self._enabled
+
+            def is_prefill_sdma_enabled(self) -> bool:
+                return self._sdma_enabled
+
+            def stats_dict(self) -> dict[str, int]:
+                return {
+                    "prefill_prefetch_launches": 4,
+                    "prefill_prefetch_experts": 128,
+                    "prefill_prefetch_capped": 3,
+                    "demand_miss_experts": 130,
+                }
+
+            def reset_stats(self) -> None:
+                self.reset_calls += 1
+
+            def detach(self) -> None:
+                pass
+
+        fake_cpp = _FakeCppMgr(enabled=True, sdma_enabled=True)
+        mgr._cpp_mgr = fake_cpp
+        st_cpp = mgr.stats()
+        self.assertTrue(st_cpp["cpp_zero_sync"])
+        self.assertTrue(st_cpp["prefill_prefetch_enabled"])
+        self.assertTrue(st_cpp["prefill_sdma_enabled"])
+        self.assertEqual(st_cpp["prefill_prefetch_launches"], 4)
+        self.assertEqual(st_cpp["prefill_prefetch_experts"], 128)
+        self.assertEqual(st_cpp["prefill_prefetch_capped"], 3)
+        self.assertEqual(
+            st_cpp["prefill_prefetch_mib"],
+            round((128 * mgr.packed_bytes) / (1024 ** 2), 4),
+        )
+        self.assertEqual(
+            st_cpp["demand_miss_mib"],
+            round((130 * mgr.packed_bytes) / (1024 ** 2), 4),
+        )
+
+        mgr.reset_stats()
+        self.assertEqual(fake_cpp.reset_calls, 1)
+        self.assertEqual(mgr._stats["prefill_prefetch_launches"], 0)
+        self.assertEqual(mgr._stats["prefill_prefetch_experts"], 0)
+        self.assertEqual(mgr._stats["prefill_prefetch_capped"], 0)
+
+        fake_cpp._enabled = False
+        fake_cpp._sdma_enabled = False
+        st_cpp_off = mgr.stats()
+        self.assertFalse(st_cpp_off["prefill_prefetch_enabled"])
+        self.assertFalse(st_cpp_off["prefill_sdma_enabled"])
+
+        # Backwards compatibility when older C++ manager lacks prefetch keys/method
+        class _LegacyCppMgr:
+            def stats_dict(self) -> dict[str, int]:
+                return {"decode_hits": 2}
+
+            def reset_stats(self) -> None:
+                pass
+
+            def detach(self) -> None:
+                pass
+
+        mgr._cpp_mgr = _LegacyCppMgr()
+        with patch.dict(os.environ, {"EXL3_MOE_PREFILL_PREFETCH": "1", "EXL3_MOE_PREFILL_SDMA": "1"}, clear=False):
+            st_leg = mgr.stats()
+        self.assertTrue(st_leg["prefill_prefetch_enabled"])
+        self.assertTrue(st_leg["prefill_sdma_enabled"])
+        self.assertEqual(st_leg["prefill_prefetch_launches"], 0)
+        self.assertEqual(st_leg["prefill_prefetch_experts"], 0)
+        self.assertEqual(st_leg["prefill_prefetch_capped"], 0)
+        self.assertEqual(st_leg["prefill_prefetch_mib"], 0.0)
 
 
 if __name__ == "__main__":

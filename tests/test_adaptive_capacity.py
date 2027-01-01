@@ -213,6 +213,51 @@ class HardwareDiscoveryTests(unittest.TestCase):
         # 2 * 32 * 8 * 128 * 0.5 * 1.08
         self.assertAlmostEqual(geom.vram_kv_bytes_per_token, 2 * 32 * 8 * 128 * 0.5 * 1.08, places=1)
 
+    def test_discover_cache_geometry_includes_draft_cache_layers(self) -> None:
+        class _FakeTensor:
+            def __init__(self, nbytes: int) -> None:
+                self._nbytes = nbytes
+
+            @property
+            def nbytes(self) -> int:
+                return self._nbytes
+
+        class _FakeLayer:
+            def __init__(self, per_tok_bytes: int, max_tokens: int) -> None:
+                half = (per_tok_bytes * max_tokens) // 2
+                self.k = _FakeTensor(half)
+                self.v = _FakeTensor(half)
+
+        class _FakeCache:
+            def __init__(self, num_layers: int, per_tok_per_layer: int, max_tokens: int) -> None:
+                self.max_num_tokens = max_tokens
+                self.layers = {i: _FakeLayer(per_tok_per_layer, max_tokens) for i in range(num_layers)}
+
+        class _FakeGenerator:
+            def __init__(self, target_cache, draft_cache) -> None:
+                self.cache = target_cache
+                self.draft_cache = draft_cache
+
+        target = _FakeCache(num_layers=10, per_tok_per_layer=416, max_tokens=32768)
+        draft = _FakeCache(num_layers=1, per_tok_per_layer=416, max_tokens=32768)
+
+        # Without draft_cache: 10 * 416 = 4,160 B/tok (backwards compatible)
+        geom_no_draft = discover_cache_geometry(cache=target, ctx=32768, kv_bits=4)
+        self.assertAlmostEqual(geom_no_draft.vram_kv_bytes_per_token, 4160.0, places=1)
+
+        # Explicit draft_cache: 10 * 416 + 1 * 416 = 4,576 B/tok
+        geom_explicit = discover_cache_geometry(cache=target, draft_cache=draft, ctx=32768, kv_bits=4)
+        self.assertAlmostEqual(geom_explicit.vram_kv_bytes_per_token, 4576.0, places=1)
+
+        # Discovered via generator.draft_cache when omitted
+        gen = _FakeGenerator(target, draft)
+        geom_from_gen = discover_cache_geometry(generator=gen, ctx=32768, kv_bits=4)
+        self.assertAlmostEqual(geom_from_gen.vram_kv_bytes_per_token, 4576.0, places=1)
+
+        # Passing the same cache object as both cache and draft_cache must not double-count
+        geom_same = discover_cache_geometry(cache=target, draft_cache=target, ctx=32768, kv_bits=4)
+        self.assertAlmostEqual(geom_same.vram_kv_bytes_per_token, 4160.0, places=1)
+
 
 class AutoSizeHostCachesTests(unittest.TestCase):
     def test_scales_across_hardware_profiles(self) -> None:
@@ -409,6 +454,57 @@ class AdaptiveCapacityManagerSimulationTests(unittest.TestCase):
         clock.advance(6.0)
         s2 = mgr.evaluate([])
         self.assertEqual(s2["recommended_agent_slots"], 10)
+
+    def test_gpu_batch_oversubscription_allows_12_ram_agents_at_max_batch_2(self) -> None:
+        hw = _make_hw(vram_gib=16, ram_gib=64)
+        # 1M-token host RAM KV tier: 4096 MiB / 4096 B/tok = 1,048,576 tokens
+        geom = _make_geometry(
+            vram_kv_pool_tokens=131072,
+            kv_bpt=4096.0,
+            state_mib_per_agent=64.0,
+            host_kv_cache_mib=4096.0,
+            host_state_cache_mib=2048.0,
+            has_recurrent_state=True,
+        )
+        # Default oversubscription=4 caps max_batch=2 at 8 slots.
+        c_def = _FakeClock()
+        mgr_def = AdaptiveCapacityManager(
+            geometry=geom,
+            max_gpu_batch=2,
+            hardware_probe=_FakeProbe(hw),
+            clock=c_def,
+            cooldown_up_s=15.0,
+        )
+        s_def = self._ramp_to_steady_state(mgr_def, c_def, [], steps=20)
+        self.assertEqual(s_def["ceilings"]["gpu_concurrency"], 8)
+        self.assertEqual(s_def["effective_agent_slots"], 8)
+
+        # oversubscription=6 unlocks 12 RAM-backed agent slots at max_batch=2.
+        c_hi = _FakeClock()
+        mgr_hi = AdaptiveCapacityManager(
+            geometry=geom,
+            max_gpu_batch=2,
+            gpu_batch_oversubscription=6,
+            hardware_probe=_FakeProbe(hw),
+            clock=c_hi,
+            cooldown_up_s=15.0,
+        )
+        s_hi = self._ramp_to_steady_state(mgr_hi, c_hi, [], steps=20)
+        self.assertEqual(s_hi["ceilings"]["gpu_concurrency"], 12)
+        self.assertEqual(s_hi["effective_agent_slots"], 12)
+
+        # Invalid non-positive values clamp safely to >= 1.
+        c_min = _FakeClock()
+        mgr_min = AdaptiveCapacityManager(
+            geometry=geom,
+            max_gpu_batch=2,
+            gpu_batch_oversubscription=0,
+            hardware_probe=_FakeProbe(hw),
+            clock=c_min,
+        )
+        s_min = mgr_min.evaluate([])
+        self.assertEqual(s_min["ceilings"]["gpu_concurrency"], 2)
+        self.assertEqual(s_min["effective_agent_slots"], 2)
 
     def test_unequal_context_sizes_prevent_kv_eviction(self) -> None:
         # Total KV = 49152 + ~262144 (~4096 MiB / 16 KiB) = 311296 tokens

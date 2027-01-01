@@ -2755,6 +2755,264 @@ class SchedulerAdmissionTests(unittest.TestCase):
             gen.step_gate.set()
             engine.close()
 
+    def test_shared_prefix_promotion_admits_concurrently_with_gdn_checkpoint(self):
+        """Queued agents sharing a cached prefix + GDN checkpoint flip to warm and admit concurrently."""
+        from types import SimpleNamespace
+
+        class _PrefixPageTable:
+            def __init__(self):
+                self.referenced_pages = {}
+                self.unreferenced_pages = {}
+                self.cpu_tier = set()
+
+        class _FakeRecurrentCache:
+            def __init__(self):
+                self._hashes = set()
+
+            def add(self, h: bytes) -> None:
+                self._hashes.add(h)
+
+            def has(self, h: bytes) -> bool:
+                return h in self._hashes
+
+        class _PrefixJob(FakeJob):
+            def __init__(self, input_ids, **kwargs):
+                super().__init__(input_ids, **kwargs)
+                # Each token encodes its page hash bytes directly for deterministic test wiring
+                num_pages = max(0, (len(input_ids) - 1) // 256)
+                page_hashes = [
+                    f"p:{input_ids[i * 256]}:{input_ids[i * 256 + 1]}".encode("ascii")
+                    for i in range(num_pages)
+                ]
+                self.sequences = [SimpleNamespace(page_hashes=page_hashes)]
+
+        page_size = 256
+        shared_pages = 60  # 15,360 tokens
+        suffix_pages = 4   # 1,024 tokens
+        shared_prefix = [tok for p in range(shared_pages) for tok in ([0, p] + [7] * (page_size - 2))]
+        prompt_a0 = shared_prefix + [tok for p in range(suffix_pages) for tok in ([10, p] + [7] * (page_size - 2))]
+        prompt_a1 = shared_prefix + [tok for p in range(suffix_pages) for tok in ([20, p] + [7] * (page_size - 2))]
+        prompt_a2 = shared_prefix + [tok for p in range(suffix_pages) for tok in ([30, p] + [7] * (page_size - 2))]
+        shared_hashes = [f"p:0:{p}".encode("ascii") for p in range(shared_pages)]
+
+        gen = _ControlledStepGenerator(prefill_steps_by_job_len={len(prompt_a0): 20, len(prompt_a1): 2, len(prompt_a2): 2})
+        gen.pagetable = _PrefixPageTable()
+        gen.recurrent_cache = _FakeRecurrentCache()
+
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=65536,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=_PrefixJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=12,
+            max_concurrent_prefills=1,
+            heavy_prefill_tokens=4096,
+        )
+        try:
+            gen.step_gate.clear()
+            aid0 = engine.agent_slots.begin_request(explicit_id="agent-0")
+            h0 = engine.submit(prompt_a0, max_tokens=2, agent_id=aid0)
+            time.sleep(0.03)
+
+            # Agent 1 and Agent 2 arrive while prefix is NOT yet cached -> queued as heavy
+            aid1 = engine.agent_slots.begin_request(explicit_id="agent-1")
+            h1 = engine.submit(prompt_a1, max_tokens=2, agent_id=aid1)
+            aid2 = engine.agent_slots.begin_request(explicit_id="agent-2")
+            h2 = engine.submit(prompt_a2, max_tokens=2, agent_id=aid2)
+            time.sleep(0.03)
+
+            self.assertTrue(h0.is_heavy_prefill)
+            self.assertTrue(h1.is_heavy_prefill)
+            self.assertTrue(h2.is_heavy_prefill)
+            self.assertEqual(engine.slots_processing, 1)
+            self.assertEqual(engine.queued_requests, 2)
+            self.assertEqual(engine.active_heavy_prefills, 1)
+            self.assertEqual(engine.scheduler_telemetry()["queued_heavy_prefills"], 2)
+
+            # Simulate Agent 0 caching the 60 shared prefix pages (VRAM + RAM tier) + GDN checkpoint at page 59
+            for idx, ph in enumerate(shared_hashes):
+                if idx < 40:
+                    gen.pagetable.referenced_pages[ph] = SimpleNamespace(kv_position=256)
+                else:
+                    gen.pagetable.cpu_tier.add(ph)
+            gen.recurrent_cache.add(shared_hashes[-1])
+
+            # Advance one generator step while Agent 0 is still actively prefilling its suffix
+            gen.step_gate.set()
+            deadline = time.monotonic() + 2.0
+            while engine.scheduler_telemetry()["shared_prefix_promotions_total"] < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            sched = engine.scheduler_telemetry()
+            self.assertEqual(sched["shared_prefix_promotions_total"], 2)
+            self.assertFalse(h1.is_heavy_prefill)
+            self.assertFalse(h2.is_heavy_prefill)
+            self.assertEqual(h1.estimated_uncached_tokens, suffix_pages * page_size)
+            self.assertEqual(h2.estimated_uncached_tokens, suffix_pages * page_size)
+
+            # Also exposed in /v1/exl3/telemetry under scheduler
+            tel = engine.exl3_telemetry()
+            self.assertEqual(tel["scheduler"]["shared_prefix_promotions_total"], 2)
+
+            for h in (h0, h1, h2):
+                while h.queue.get() is not None:
+                    pass
+                self.assertIsNone(h.state.error)
+
+            # Agent 0 started alone; Agents 1 & 2 ran concurrently with Agent 0 (max concurrent prefills == 3)
+            self.assertEqual(gen.max_concurrent_prefills_seen, 3)
+            self.assertEqual(sched["warm_admissions_total"], 2)
+            self.assertEqual(sched["heavy_admissions_total"], 1)
+        finally:
+            gen.step_gate.set()
+            engine.close()
+
+    def test_shared_prefix_kv_only_without_gdn_checkpoint_not_promoted(self):
+        """Hybrid model with recurrent_cache must NOT promote KV-only prefix hits without a GDN checkpoint."""
+        from types import SimpleNamespace
+
+        class _PrefixPageTable:
+            def __init__(self):
+                self.referenced_pages = {}
+                self.unreferenced_pages = {}
+                self.cpu_tier = None
+
+        class _EmptyRecurrentCache:
+            def has(self, _h: bytes) -> bool:
+                return False
+
+        class _PrefixJob(FakeJob):
+            def __init__(self, input_ids, **kwargs):
+                super().__init__(input_ids, **kwargs)
+                num_pages = max(0, (len(input_ids) - 1) // 256)
+                page_hashes = [
+                    f"p:{input_ids[i * 256]}:{input_ids[i * 256 + 1]}".encode("ascii")
+                    for i in range(num_pages)
+                ]
+                self.sequences = [SimpleNamespace(page_hashes=page_hashes)]
+
+        page_size = 256
+        shared_pages = 60
+        suffix_pages = 4
+        shared_prefix = [tok for p in range(shared_pages) for tok in ([0, p] + [7] * (page_size - 2))]
+        prompt_a0 = shared_prefix + [tok for p in range(suffix_pages) for tok in ([10, p] + [7] * (page_size - 2))]
+        prompt_a1 = shared_prefix + [tok for p in range(suffix_pages) for tok in ([20, p] + [7] * (page_size - 2))]
+        shared_hashes = [f"p:0:{p}".encode("ascii") for p in range(shared_pages)]
+
+        gen = _ControlledStepGenerator(prefill_steps_by_job_len={len(prompt_a0): 12, len(prompt_a1): 12})
+        gen.pagetable = _PrefixPageTable()
+        gen.recurrent_cache = _EmptyRecurrentCache()
+        # Populate KV pages ONLY — no GDN checkpoint in recurrent_cache!
+        for ph in shared_hashes:
+            gen.pagetable.referenced_pages[ph] = SimpleNamespace(kv_position=256)
+
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=65536,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=_PrefixJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=12,
+            max_concurrent_prefills=1,
+            heavy_prefill_tokens=4096,
+        )
+        try:
+            gen.step_gate.clear()
+            aid0 = engine.agent_slots.begin_request(explicit_id="kvonly-0")
+            h0 = engine.submit(prompt_a0, max_tokens=2, agent_id=aid0)
+            time.sleep(0.02)
+
+            aid1 = engine.agent_slots.begin_request(explicit_id="kvonly-1")
+            h1 = engine.submit(prompt_a1, max_tokens=2, agent_id=aid1)
+            time.sleep(0.02)
+
+            # Without a GDN checkpoint, estimated cached prefix must be 0 -> serialized behind Agent 0
+            self.assertEqual(engine._estimate_cached_prefix_tokens(h1.job), 0)
+            self.assertTrue(h1.is_heavy_prefill)
+            self.assertEqual(engine.slots_processing, 1)
+            self.assertEqual(engine.queued_requests, 1)
+            self.assertEqual(engine.scheduler_telemetry()["shared_prefix_promotions_total"], 0)
+
+            gen.step_gate.set()
+            for h in (h0, h1):
+                while h.queue.get() is not None:
+                    pass
+                self.assertIsNone(h.state.error)
+
+            # Strictly serialized: max_concurrent_prefills_seen stays 1
+            self.assertEqual(gen.max_concurrent_prefills_seen, 1)
+            sched = engine.scheduler_telemetry()
+            self.assertEqual(sched["shared_prefix_promotions_total"], 0)
+            self.assertEqual(sched["heavy_admissions_total"], 2)
+        finally:
+            gen.step_gate.set()
+            engine.close()
+
+    def test_estimate_cached_prefix_tokens_edge_cases(self):
+        """Verify pure-attention KV hit, partial GDN checkpoint, partial page stop, and max_cached_pages."""
+        from types import SimpleNamespace
+
+        class _PageTable:
+            def __init__(self):
+                self.referenced_pages = {}
+                self.unreferenced_pages = {}
+                self.cpu_tier = set()
+
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1}))
+        gen.pagetable = _PageTable()
+        gen.recurrent_cache = None  # pure attention
+
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=65536,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+        )
+        try:
+            hashes = [f"h{i}".encode("ascii") for i in range(10)]
+            for i in range(4):
+                gen.pagetable.referenced_pages[hashes[i]] = SimpleNamespace(kv_position=256)
+            for i in range(4, 6):
+                gen.pagetable.unreferenced_pages[hashes[i]] = SimpleNamespace(kv_position=256)
+            gen.pagetable.cpu_tier.add(hashes[6])
+            # Page 7 is partial (kv_position=128 < 256) -> contiguous hit must stop at 7 pages
+            gen.pagetable.referenced_pages[hashes[7]] = SimpleNamespace(kv_position=128)
+            gen.pagetable.referenced_pages[hashes[8]] = SimpleNamespace(kv_position=256)
+
+            job = SimpleNamespace(sequences=[SimpleNamespace(page_hashes=hashes)])
+            self.assertEqual(engine._estimate_cached_prefix_tokens(job), 7 * 256)
+
+            # max_cached_pages caps inspection
+            job_capped = SimpleNamespace(sequences=[SimpleNamespace(page_hashes=hashes, max_cached_pages=5)])
+            self.assertEqual(engine._estimate_cached_prefix_tokens(job_capped), 5 * 256)
+
+            # Hybrid recurrent_cache with checkpoint only at page 2 (3rd page) -> 3 * 256
+            gen.recurrent_cache = {hashes[2]: True}
+            self.assertEqual(engine._estimate_cached_prefix_tokens(job), 3 * 256)
+
+            # Missing/mocked pagetable degrades safely to 0
+            gen.pagetable = None
+            self.assertEqual(engine._estimate_cached_prefix_tokens(job), 0)
+        finally:
+            engine.close()
+
 
 class ValidateModelTests(unittest.TestCase):
     def _populate_valid_model(self, root: Path) -> None:

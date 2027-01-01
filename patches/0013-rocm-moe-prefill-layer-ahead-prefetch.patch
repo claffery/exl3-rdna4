@@ -1,0 +1,1092 @@
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.cu b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+index 6d7a333..e8fb6b0 100644
+--- a/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.cu
+@@ -9,14 +9,70 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <climits>
+ #include <cstdlib>
+ #include <cstring>
++#include <utility>
+ 
+ struct Offsets9
+ {
+     int64_t v[9];
+ };
+ 
++__device__ __forceinline__ void patch_layer_ptr_entry
++(
++    const LayerPtrTables& tbl,
++    const int E,
++    const int e,
++    const uint64_t dst_base,
++    const Offsets9& offsets9
++)
++{
++    const int64_t p0 = (int64_t)(dst_base + (uint64_t)offsets9.v[0]);
++    const int64_t p1 = (int64_t)(dst_base + (uint64_t)offsets9.v[1]);
++    const int64_t p2 = (int64_t)(dst_base + (uint64_t)offsets9.v[2]);
++    const int64_t p3 = (int64_t)(dst_base + (uint64_t)offsets9.v[3]);
++    const int64_t p4 = (int64_t)(dst_base + (uint64_t)offsets9.v[4]);
++    const int64_t p5 = (int64_t)(dst_base + (uint64_t)offsets9.v[5]);
++    const int64_t p6 = (int64_t)(dst_base + (uint64_t)offsets9.v[6]);
++    const int64_t p7 = (int64_t)(dst_base + (uint64_t)offsets9.v[7]);
++    const int64_t p8 = (int64_t)(dst_base + (uint64_t)offsets9.v[8]);
++
++    if (tbl.gated)
++    {
++        tbl.gate_t[e] = p0;
++        tbl.gate_s[e] = p1;
++        tbl.gate_v[e] = p2;
++    }
++    tbl.up_t[e]   = p3;
++    tbl.up_s[e]   = p4;
++    tbl.up_v[e]   = p5;
++    tbl.down_t[e] = p6;
++    tbl.down_s[e] = p7;
++    tbl.down_v[e] = p8;
++    if (tbl.rdna_t)
++    {
++        if (tbl.gated)
++        {
++            tbl.rdna_t[e] = p0;
++            tbl.rdna_s[e] = p1;
++            tbl.rdna_v[e] = p2;
++        }
++        tbl.rdna_t[E + e] = p3;
++        tbl.rdna_s[E + e] = p4;
++        tbl.rdna_v[E + e] = p5;
++    }
++    if (tbl.gu_t)
++    {
++        tbl.gu_t[e * 2 + 0] = tbl.gated ? p0 : p3;
++        tbl.gu_t[e * 2 + 1] = p3;
++        tbl.gu_s[e * 2 + 0] = tbl.gated ? p1 : p4;
++        tbl.gu_s[e * 2 + 1] = p4;
++        tbl.gu_v[e * 2 + 0] = tbl.gated ? p2 : p5;
++        tbl.gu_v[e * 2 + 1] = p5;
++    }
++}
++
+ __global__ void moe_gpu_residency_resolve_kernel
+ (
+     const int L,
+@@ -105,6 +161,10 @@ __global__ void moe_gpu_residency_resolve_kernel
+                 {
+                     d_slot_is_prefill[st] = 0u;
+                 }
++                // Repair GPU pointer tables in case SDMA prefill temporarily redirected
++                // this offloaded expert into a double-buffer staging slice.
++                const uint64_t dst_base = pool_base + (uint64_t)st * (uint64_t)packed_bytes;
++                patch_layer_ptr_entry(d_layer_ptrs[L], E, e, dst_base, offsets9);
+                 atomicAdd(&s_pool_hits, 1u);
+             }
+             else
+@@ -186,7 +246,7 @@ __global__ void moe_gpu_residency_resolve_kernel
+ 
+                 int16_t v_l = d_slot_layer[s];
+                 uint32_t tier = 1u;
+-                if (prefill_isolate && d_slot_is_prefill[s])
++                if (v_l < 0 || (prefill_isolate && d_slot_is_prefill[s]))
+                 {
+                     tier = 0u;
+                 }
+@@ -232,16 +292,19 @@ __global__ void moe_gpu_residency_resolve_kernel
+                     slot = (int)(win & 0xFFFFull);
+                     int16_t old_L = d_slot_layer[slot];
+                     int16_t old_e = d_slot_expert[slot];
+-                    if (old_L >= 0 && old_e >= 0)
++                    if (old_L >= 0)
+                     {
+-                        d_expert_slot[(int)old_L * E + (int)old_e] = -1;
+-                        if (d_layer_slot_count[old_L] > 0)
+-                            d_layer_slot_count[old_L] -= 1;
++                        if (old_e >= 0)
++                        {
++                            d_expert_slot[(int)old_L * E + (int)old_e] = -1;
++                            if (d_layer_slot_count[old_L] > 0)
++                                d_layer_slot_count[old_L] -= 1;
++                        }
++                        d_stats[10] += 1ull;
+                     }
+-                    d_stats[10] += 1ull;
+-                    if (is_prefill && best_tier == 0u)
++                    if (is_prefill && best_tier == 0u && old_L >= 0)
+                         d_stats[12] += 1ull;
+-                    else if (best_tier == 2u)
++                    else if (best_tier == 2u && old_L >= 0)
+                         d_stats[11] += 1ull;
+                 }
+             }
+@@ -263,50 +326,7 @@ __global__ void moe_gpu_residency_resolve_kernel
+                 d_fill_src[fidx] = src_base;
+                 d_fill_dst[fidx] = dst_base;
+ 
+-                const LayerPtrTables& tbl = d_layer_ptrs[L];
+-                int64_t p0 = (int64_t)(dst_base + (uint64_t)offsets9.v[0]);
+-                int64_t p1 = (int64_t)(dst_base + (uint64_t)offsets9.v[1]);
+-                int64_t p2 = (int64_t)(dst_base + (uint64_t)offsets9.v[2]);
+-                int64_t p3 = (int64_t)(dst_base + (uint64_t)offsets9.v[3]);
+-                int64_t p4 = (int64_t)(dst_base + (uint64_t)offsets9.v[4]);
+-                int64_t p5 = (int64_t)(dst_base + (uint64_t)offsets9.v[5]);
+-                int64_t p6 = (int64_t)(dst_base + (uint64_t)offsets9.v[6]);
+-                int64_t p7 = (int64_t)(dst_base + (uint64_t)offsets9.v[7]);
+-                int64_t p8 = (int64_t)(dst_base + (uint64_t)offsets9.v[8]);
+-
+-                if (tbl.gated)
+-                {
+-                    tbl.gate_t[e] = p0;
+-                    tbl.gate_s[e] = p1;
+-                    tbl.gate_v[e] = p2;
+-                }
+-                tbl.up_t[e]   = p3;
+-                tbl.up_s[e]   = p4;
+-                tbl.up_v[e]   = p5;
+-                tbl.down_t[e] = p6;
+-                tbl.down_s[e] = p7;
+-                tbl.down_v[e] = p8;
+-                if (tbl.rdna_t)
+-                {
+-                    if (tbl.gated)
+-                    {
+-                        tbl.rdna_t[e] = p0;
+-                        tbl.rdna_s[e] = p1;
+-                        tbl.rdna_v[e] = p2;
+-                    }
+-                    tbl.rdna_t[E + e] = p3;
+-                    tbl.rdna_s[E + e] = p4;
+-                    tbl.rdna_v[E + e] = p5;
+-                }
+-                if (tbl.gu_t)
+-                {
+-                    tbl.gu_t[e * 2 + 0] = tbl.gated ? p0 : p3;
+-                    tbl.gu_t[e * 2 + 1] = p3;
+-                    tbl.gu_s[e * 2 + 0] = tbl.gated ? p1 : p4;
+-                    tbl.gu_s[e * 2 + 1] = p4;
+-                    tbl.gu_v[e * 2 + 0] = tbl.gated ? p2 : p5;
+-                    tbl.gu_v[e * 2 + 1] = p5;
+-                }
++                patch_layer_ptr_entry(d_layer_ptrs[L], E, (int)e, dst_base, offsets9);
+                 d_stats[14] += 1ull;
+                 d_stats[15] += 1ull;
+             }
+@@ -338,6 +358,322 @@ __global__ void moe_gpu_residency_resolve_kernel
+     }
+ }
+ 
++__global__ void moe_gpu_prefill_prefetch_resolve_kernel
++(
++    const int target_L,
++    const int protected_L,
++    const bool prefill_isolate,
++    const bool allow_tier2_borrow,
++    const int E,
++    const int pool_slots,
++    const int64_t packed_bytes,
++    const Offsets9 offsets9,
++    const uint64_t pool_base,
++    int16_t* __restrict__ d_expert_slot,
++    int16_t* __restrict__ d_slot_layer,
++    int16_t* __restrict__ d_slot_expert,
++    uint32_t* __restrict__ d_slot_epoch,
++    uint8_t* __restrict__ d_slot_is_prefill,
++    const uint16_t* __restrict__ d_layer_reserved,
++    uint16_t* __restrict__ d_layer_slot_count,
++    uint32_t* __restrict__ d_clock,
++    int32_t* __restrict__ d_free_top,
++    const int16_t* __restrict__ d_free_stack,
++    uint64_t* __restrict__ d_fill_src,
++    uint64_t* __restrict__ d_fill_dst,
++    int32_t* __restrict__ d_fill_count,
++    uint64_t* __restrict__ d_stats,
++    const uint64_t* __restrict__ d_host_dev_ptrs,
++    const LayerPtrTables* __restrict__ d_layer_ptrs
++)
++{
++    const int tid = threadIdx.x;
++
++    __shared__ uint16_t miss_list[512];   // up to 512 misses for target_L
++    __shared__ int16_t  s_t0[512];        // unprotected transient prefill slots
++    __shared__ int16_t  s_t1[512];        // unprotected over-reservation slots
++    __shared__ uint32_t prot_mask[128];   // up to 4096 pool slots
++    __shared__ uint32_t s_miss_cnt;
++    __shared__ uint32_t s_t0_cnt;
++    __shared__ uint32_t s_t1_cnt;
++    __shared__ uint32_t s_tick;
++
++    if (tid < 128) prot_mask[tid] = 0u;
++    if (tid == 0)
++    {
++        s_miss_cnt = 0u;
++        s_t0_cnt = 0u;
++        s_t1_cnt = 0u;
++    }
++    __syncthreads();
++
++    // Step 1: Collect all offloaded (non-resident) experts for target_L
++    for (int e = tid; e < E; e += 256)
++    {
++        if (d_expert_slot[target_L * E + e] == -1)
++        {
++            uint32_t idx = atomicAdd(&s_miss_cnt, 1u);
++            if (idx < 512u)
++            {
++                miss_list[idx] = (uint16_t)e;
++            }
++        }
++    }
++    __syncthreads();
++
++    const uint32_t miss_cnt = (s_miss_cnt < 512u) ? s_miss_cnt : 512u;
++    if (miss_cnt == 0u)
++    {
++        if (tid == 0)
++        {
++            d_fill_count[0] = 0;
++        }
++        return;
++    }
++
++    // Step 2: Advance clock and build one-pass victim pools excluding protected_L & target_L
++    if (tid == 0)
++    {
++        s_tick = ++d_clock[0];
++    }
++    for (int s = tid; s < pool_slots; s += 256)
++    {
++        int16_t v_l = d_slot_layer[s];
++        if (v_l < 0) continue;
++        if (v_l == protected_L || v_l == target_L)
++        {
++            atomicOr(&prot_mask[(uint32_t)s >> 5], 1u << ((uint32_t)s & 31u));
++            continue;
++        }
++        if (prefill_isolate && d_slot_is_prefill[s])
++        {
++            uint32_t idx = atomicAdd(&s_t0_cnt, 1u);
++            if (idx < 512u) s_t0[idx] = (int16_t)s;
++        }
++        else if (d_layer_slot_count[v_l] > d_layer_reserved[v_l])
++        {
++            uint32_t idx = atomicAdd(&s_t1_cnt, 1u);
++            if (idx < 512u) s_t1[idx] = (int16_t)s;
++        }
++    }
++    __syncthreads();
++
++    // Step 3: Thread 0 allocates/evicts slots, appends fill jobs, and patches GPU pointer tables
++    if (tid == 0)
++    {
++        const uint32_t t0_cnt = (s_t0_cnt < 512u) ? s_t0_cnt : 512u;
++        const uint32_t t1_cnt = (s_t1_cnt < 512u) ? s_t1_cnt : 512u;
++        uint32_t t0_pos = 0u;
++        uint32_t t1_pos = 0u;
++        uint32_t s_fill_cnt = 0u;
++        uint32_t capped = 0u;
++        const LayerPtrTables& tbl = d_layer_ptrs[target_L];
++
++        for (uint32_t m = 0u; m < miss_cnt; ++m)
++        {
++            int slot = -1;
++            uint32_t evict_tier = 3u; // 3 = free slot (no eviction)
++
++            // Priority 1: Free stack
++            if (d_free_top[0] > 0)
++            {
++                int32_t top = --d_free_top[0];
++                slot = (int)d_free_stack[top];
++                evict_tier = 3u;
++            }
++            else
++            {
++                // Priority 2: Unprotected transient prefill slots (tier 0)
++                while (t0_pos < t0_cnt)
++                {
++                    int cand = (int)s_t0[t0_pos++];
++                    if ((prot_mask[(uint32_t)cand >> 5] >> ((uint32_t)cand & 31u)) & 1u)
++                        continue;
++                    int16_t old_L = d_slot_layer[cand];
++                    if (old_L < 0 || old_L == protected_L || old_L == target_L)
++                        continue;
++                    slot = cand;
++                    evict_tier = 0u;
++                    break;
++                }
++
++                // Priority 3: Unprotected over-reservation slots (tier 1)
++                if (slot < 0)
++                {
++                    while (t1_pos < t1_cnt)
++                    {
++                        int cand = (int)s_t1[t1_pos++];
++                        if ((prot_mask[(uint32_t)cand >> 5] >> ((uint32_t)cand & 31u)) & 1u)
++                            continue;
++                        int16_t old_L = d_slot_layer[cand];
++                        if (old_L < 0 || old_L == protected_L || old_L == target_L)
++                            continue;
++                        if (d_layer_slot_count[old_L] <= d_layer_reserved[old_L])
++                            continue;
++                        slot = cand;
++                        evict_tier = 1u;
++                        break;
++                    }
++                }
++
++                // Priority 4: Optional tier-2 reservation borrow (oldest unprotected slot)
++                if (slot < 0 && allow_tier2_borrow)
++                {
++                    uint64_t best_key = 0xFFFFFFFFFFFFFFFFull;
++                    int best_slot = -1;
++                    uint32_t best_tier = 2u;
++                    for (int s = 0; s < pool_slots; ++s)
++                    {
++                        if ((prot_mask[(uint32_t)s >> 5] >> ((uint32_t)s & 31u)) & 1u)
++                            continue;
++                        int16_t v_l = d_slot_layer[s];
++                        if (v_l < 0 || v_l == protected_L || v_l == target_L)
++                            continue;
++                        uint32_t v_tier = (d_layer_slot_count[v_l] > d_layer_reserved[v_l]) ? 1u : 2u;
++                        uint64_t key = ((uint64_t)v_tier << 48)
++                                     | (((uint64_t)d_slot_epoch[s] & 0xFFFFFFFFull) << 16)
++                                     | (uint64_t)(uint32_t)s;
++                        if (key < best_key)
++                        {
++                            best_key = key;
++                            best_slot = s;
++                            best_tier = v_tier;
++                        }
++                    }
++                    if (best_slot >= 0)
++                    {
++                        slot = best_slot;
++                        evict_tier = best_tier;
++                    }
++                }
++            }
++
++            if (slot < 0)
++            {
++                capped = miss_cnt - m;
++                break;
++            }
++
++            if (evict_tier < 3u)
++            {
++                int16_t old_L = d_slot_layer[slot];
++                int16_t old_e = d_slot_expert[slot];
++                if (old_L >= 0 && old_e >= 0)
++                {
++                    d_expert_slot[(int)old_L * E + (int)old_e] = -1;
++                    if (d_layer_slot_count[old_L] > 0)
++                        d_layer_slot_count[old_L] -= 1;
++                }
++                d_stats[10] += 1ull; // evictions
++                if (evict_tier == 0u)
++                    d_stats[12] += 1ull; // prefill_evictions_isolated
++                else if (evict_tier == 2u)
++                    d_stats[11] += 1ull; // reservation_borrows
++            }
++
++            uint16_t e = miss_list[m];
++            d_expert_slot[target_L * E + (int)e] = (int16_t)slot;
++            d_slot_layer[slot] = (int16_t)target_L;
++            d_slot_expert[slot] = (int16_t)e;
++            d_slot_epoch[slot] = s_tick;
++            d_slot_is_prefill[slot] = prefill_isolate ? (uint8_t)1 : (uint8_t)0;
++            d_layer_slot_count[target_L] += 1;
++            prot_mask[(uint32_t)slot >> 5] |= (1u << ((uint32_t)slot & 31u));
++
++            uint64_t dst_base = pool_base + (uint64_t)slot * (uint64_t)packed_bytes;
++            uint64_t src_base = d_host_dev_ptrs[target_L * E + (int)e];
++            uint32_t fidx = s_fill_cnt++;
++            d_fill_src[fidx] = src_base;
++            d_fill_dst[fidx] = dst_base;
++
++            patch_layer_ptr_entry(tbl, E, (int)e, dst_base, offsets9);
++        }
++
++        d_fill_count[0] = (int32_t)s_fill_cnt;
++        if (s_fill_cnt > 0u)
++        {
++            d_stats[13] += 1ull;                    // patch_calls
++        }
++        d_stats[14] += (uint64_t)s_fill_cnt;        // patch_experts_total
++        d_stats[15] += (uint64_t)s_fill_cnt;        // demand_miss_experts
++        d_stats[16] += 1ull;                        // prefill_prefetch_launches
++        d_stats[17] += (uint64_t)s_fill_cnt;        // prefill_prefetch_experts
++        d_stats[18] += (uint64_t)capped;            // prefill_prefetch_capped
++    }
++}
++
++__global__ void moe_gpu_sdma_prepare_stage_kernel
++(
++    const int target_L,
++    const int stage_slot_base,
++    const int n_off,
++    const int16_t* __restrict__ off_ids,
++    const int E,
++    const int64_t packed_bytes,
++    const Offsets9 offsets9,
++    const uint64_t pool_base,
++    int16_t* __restrict__ d_expert_slot,
++    int16_t* __restrict__ d_slot_layer,
++    int16_t* __restrict__ d_slot_expert,
++    uint32_t* __restrict__ d_slot_epoch,
++    uint8_t* __restrict__ d_slot_is_prefill,
++    uint16_t* __restrict__ d_layer_slot_count,
++    uint64_t* __restrict__ d_stats,
++    const LayerPtrTables* __restrict__ d_layer_ptrs
++)
++{
++    const int tid = threadIdx.x;
++
++    // Step A: Evict any existing decode/dynamic occupants in [stage_slot_base, stage_slot_base + n_off).
++    // Thread 0 handles <= 512 slots cleanly with zero atomic contention on uint16_t d_layer_slot_count.
++    if (tid == 0)
++    {
++        uint64_t evict_cnt = 0ull;
++        for (int k = 0; k < n_off; ++k)
++        {
++            const int s = stage_slot_base + k;
++            const int16_t old_L = d_slot_layer[s];
++            if (old_L >= 0)
++            {
++                const int16_t old_e = d_slot_expert[s];
++                if (old_e >= 0)
++                {
++                    d_expert_slot[(int)old_L * E + (int)old_e] = -1;
++                }
++                if (d_layer_slot_count[old_L] > 0)
++                {
++                    d_layer_slot_count[old_L] -= 1;
++                }
++                d_slot_layer[s] = -1;
++                d_slot_expert[s] = -1;
++                d_slot_epoch[s] = 0u;
++                d_slot_is_prefill[s] = 1u;
++                evict_cnt += 1ull;
++            }
++        }
++        d_stats[5]  += 1ull;                    // prefill_dispatches
++        d_stats[6]  += (uint64_t)E;             // prefill_hits (all E resident in pinned/stage)
++        d_stats[7]  += (uint64_t)(E - n_off);   // prefill_pinned_hits
++        d_stats[8]  += (uint64_t)n_off;         // prefill_pool_hits (SDMA staged)
++        d_stats[10] += evict_cnt;               // evictions
++        d_stats[13] += 1ull;                    // patch_calls
++        d_stats[14] += (uint64_t)n_off;         // patch_experts_total
++        d_stats[15] += (uint64_t)n_off;         // demand_miss_experts
++        d_stats[16] += 1ull;                    // prefill_prefetch_launches
++        d_stats[17] += (uint64_t)n_off;         // prefill_prefetch_experts
++    }
++    __syncthreads();
++
++    // Step B: Patch target_L GPU pointer tables to point into this contiguous staging slice
++    const LayerPtrTables& tbl = d_layer_ptrs[target_L];
++    for (int k = tid; k < n_off; k += 256)
++    {
++        const int e = (int)off_ids[k];
++        const uint64_t dst_base = pool_base + (uint64_t)(stage_slot_base + k) * (uint64_t)packed_bytes;
++        patch_layer_ptr_entry(tbl, E, e, dst_base, offsets9);
++    }
++}
++
+ __global__ void __launch_bounds__(256)
+ moe_gpu_zero_copy_fill_kernel
+ (
+@@ -414,24 +750,67 @@ moe_gpu_zero_copy_fill_kernel
+     (void)total_vec; (void)g_start; (void)g_stride;
+ }
+ 
+-bool BC_MoEResidencyManager::is_cpp_enabled()
++static bool parse_env_bool(const char* name, bool default_val)
+ {
+-    const char* env = std::getenv("EXL3_MOE_CPP_RESIDENCY");
+-    if (!env || !*env) return true;
++    const char* env = std::getenv(name);
++    if (!env || !*env) return default_val;
+     std::string val(env);
+     for (char& c : val) c = (char)std::tolower((unsigned char)c);
++    if (val == "1" || val == "true" || val == "yes" || val == "on") return true;
+     if (val == "0" || val == "false" || val == "no" || val == "off") return false;
+-    return true;
++    return default_val;
++}
++
++static int parse_env_int_clamped(const char* name, int default_val, int min_val, int max_val)
++{
++    const char* env = std::getenv(name);
++    if (!env || !*env) return default_val;
++    char* end = nullptr;
++    long v = std::strtol(env, &end, 10);
++    if (end == env) return default_val;
++    if (v < (long)min_val) return min_val;
++    if (v > (long)max_val) return max_val;
++    return (int)v;
++}
++
++bool BC_MoEResidencyManager::is_cpp_enabled()
++{
++    return parse_env_bool("EXL3_MOE_CPP_RESIDENCY", true);
+ }
+ 
+ bool BC_MoEResidencyManager::is_split_overlap_enabled()
+ {
+-    const char* env = std::getenv("EXL3_MOE_SPLIT_OVERLAP");
+-    if (!env || !*env) return true;
+-    std::string val(env);
+-    for (char& c : val) c = (char)std::tolower((unsigned char)c);
+-    if (val == "0" || val == "false" || val == "no" || val == "off") return false;
+-    return true;
++    return parse_env_bool("EXL3_MOE_SPLIT_OVERLAP", true);
++}
++
++bool BC_MoEResidencyManager::is_prefill_prefetch_enabled()
++{
++    return parse_env_bool("EXL3_MOE_PREFILL_PREFETCH", true);
++}
++
++bool BC_MoEResidencyManager::is_prefill_sdma_enabled()
++{
++    return parse_env_bool("EXL3_MOE_PREFILL_SDMA", true);
++}
++
++int BC_MoEResidencyManager::prefill_zc_blocks()
++{
++    return parse_env_int_clamped("EXL3_MOE_PREFILL_ZC_BLOCKS", 16, 1, 128);
++}
++
++int BC_MoEResidencyManager::prefill_prefetch_min_bsz()
++{
++    return parse_env_int_clamped("EXL3_MOE_PREFILL_PREFETCH_MIN_BSZ", 64, 1, INT_MAX);
++}
++
++bool BC_MoEResidencyManager::prefill_prefetch_wrap()
++{
++    return parse_env_bool("EXL3_MOE_PREFILL_PREFETCH_WRAP", false);
++}
++
++bool BC_MoEResidencyManager::prefill_prefetch_allow_borrow()
++{
++    return parse_env_bool("EXL3_MOE_PREFILL_PREFETCH_ALLOW_BORROW", false);
+ }
+ 
+ BC_MoEResidencyManager::BC_MoEResidencyManager(
+@@ -557,8 +936,18 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     at::Tensor host_ptrs_cpu = at::zeros({(int64_t)num_layers * num_experts}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+     int64_t* host_ptrs = host_ptrs_cpu.data_ptr<int64_t>();
+     int64_t seq_row = 0;
++
++    layer_off_count_.assign((size_t)num_layers, 0);
++    layer_host_row_start_.assign((size_t)num_layers, 0);
++    layer_off_ids_offset_.assign((size_t)num_layers, 0);
++    max_off_per_layer_ = 0;
++    bool all_contiguous = true;
++    std::vector<int16_t> flat_off_ids;
++    flat_off_ids.reserve((size_t)num_offloaded_rows);
++
+     for (int L = 0; L < num_layers; ++L)
+     {
++        std::vector<std::pair<int64_t, int16_t>> layer_pairs;
+         for (int e = 0; e < num_experts; ++e)
+         {
+             const int idx = L * num_experts + e;
+@@ -573,8 +962,26 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+                 TORCH_CHECK(host_dev_base_ != 0,
+                             "BC_MoEResidencyManager: host_dev_base is null for offloaded expert");
+                 host_ptrs[idx] = (int64_t)(host_dev_base_ + (uint64_t)row * (uint64_t)packed_bytes);
++                layer_pairs.emplace_back(row, (int16_t)e);
+             }
+         }
++        std::sort(layer_pairs.begin(), layer_pairs.end());
++        const int off_cnt = (int)layer_pairs.size();
++        layer_off_count_[L] = off_cnt;
++        layer_off_ids_offset_[L] = (int)flat_off_ids.size();
++        if (off_cnt > 0)
++        {
++            layer_host_row_start_[L] = layer_pairs[0].first;
++            for (int k = 0; k < off_cnt; ++k)
++            {
++                if (layer_pairs[k].first != layer_pairs[0].first + (int64_t)k)
++                {
++                    all_contiguous = false;
++                }
++                flat_off_ids.push_back(layer_pairs[k].second);
++            }
++            if (off_cnt > max_off_per_layer_) max_off_per_layer_ = off_cnt;
++        }
+     }
+ 
+     // Build uint16 layer_reserved
+@@ -608,10 +1015,39 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     t_fill_src_         = at::zeros({fill_cap}, opts_i64);
+     t_fill_dst_         = at::zeros({fill_cap}, opts_i64);
+     t_fill_count_       = at::zeros({1}, opts_i32);
+-    t_stats_            = at::zeros({16}, opts_i64);
++    t_stats_            = at::zeros({20}, opts_i64);
+     t_host_dev_ptrs_    = host_ptrs_cpu.to(dev);
+     t_layer_ptrs_       = at::zeros({(int64_t)num_layers * (int64_t)sizeof(LayerPtrTables)}, opts_u8);
+     t_slot_is_miss_     = at::zeros({256}, opts_u8);
++    if (!flat_off_ids.empty())
++    {
++        at::Tensor off_ids_cpu = at::empty({(int64_t)flat_off_ids.size()}, at::TensorOptions().dtype(at::kShort).device(at::kCPU));
++        std::memcpy(off_ids_cpu.data_ptr<int16_t>(), flat_off_ids.data(), flat_off_ids.size() * sizeof(int16_t));
++        t_layer_off_ids_ = off_ids_cpu.to(dev);
++        d_layer_off_ids_ = t_layer_off_ids_.data_ptr<int16_t>();
++    }
++    else
++    {
++        t_layer_off_ids_ = at::empty({0}, opts_i16);
++        d_layer_off_ids_ = nullptr;
++    }
++
++    sdma_double_buf_ok_ = all_contiguous
++        && (max_off_per_layer_ > 0)
++        && (pool_slots_ >= 2 * max_off_per_layer_)
++        && (host_slab_.numel() > 0);
++    if (sdma_double_buf_ok_)
++    {
++        stage_stride_ = max_off_per_layer_;
++        stage_slot_base_[0] = pool_slots_ - 2 * stage_stride_;
++        stage_slot_base_[1] = pool_slots_ - stage_stride_;
++    }
++    else
++    {
++        stage_stride_ = 0;
++        stage_slot_base_[0] = 0;
++        stage_slot_base_[1] = 0;
++    }
+ 
+     d_expert_slot_      = t_expert_slot_.data_ptr<int16_t>();
+     d_slot_layer_       = t_slot_layer_.data_ptr<int16_t>();
+@@ -638,10 +1074,48 @@ BC_MoEResidencyManager::BC_MoEResidencyManager(
+     cuda_check(cudaStreamCreateWithFlags(&zc_copy_stream_, cudaStreamNonBlocking));
+     cuda_check(cudaEventCreateWithFlags(&ev_resolve_done_, cudaEventDisableTiming));
+     cuda_check(cudaEventCreateWithFlags(&ev_fill_done_, cudaEventDisableTiming));
++    cuda_check(cudaEventCreateWithFlags(&ev_prefetch_done_, cudaEventDisableTiming));
++    for (int i = 0; i < 2; ++i)
++    {
++        cuda_check(cudaEventCreateWithFlags(&ev_stage_ready_[i], cudaEventDisableTiming));
++        cuda_check(cudaEventCreateWithFlags(&ev_stage_free_[i], cudaEventDisableTiming));
++    }
++    prefetch_inflight_layer_ = -1;
++    sdma_inflight_layer_ = -1;
++    sdma_inflight_buf_ = 0;
++    sdma_ready_layer_ = -1;
++    sdma_ready_buf_ = 0;
+ }
+ 
+ BC_MoEResidencyManager::~BC_MoEResidencyManager()
+ {
++    if (zc_copy_stream_ != nullptr)
++    {
++        if (cudaStreamSynchronize(zc_copy_stream_) != cudaSuccess) (void)cudaGetLastError();
++    }
++    for (int i = 0; i < 2; ++i)
++    {
++        if (ev_stage_free_[i] != nullptr)
++        {
++            if (cudaEventDestroy(ev_stage_free_[i]) != cudaSuccess) (void)cudaGetLastError();
++            ev_stage_free_[i] = nullptr;
++        }
++        if (ev_stage_ready_[i] != nullptr)
++        {
++            if (cudaEventDestroy(ev_stage_ready_[i]) != cudaSuccess) (void)cudaGetLastError();
++            ev_stage_ready_[i] = nullptr;
++        }
++    }
++    sdma_inflight_layer_ = -1;
++    sdma_inflight_buf_ = 0;
++    sdma_ready_layer_ = -1;
++    sdma_ready_buf_ = 0;
++    if (ev_prefetch_done_ != nullptr)
++    {
++        if (cudaEventDestroy(ev_prefetch_done_) != cudaSuccess) (void)cudaGetLastError();
++        ev_prefetch_done_ = nullptr;
++    }
++    prefetch_inflight_layer_ = -1;
+     if (ev_fill_done_ != nullptr)
+     {
+         if (cudaEventDestroy(ev_fill_done_) != cudaSuccess) (void)cudaGetLastError();
+@@ -712,6 +1186,127 @@ void BC_MoEResidencyManager::register_layer(int layer_idx, std::shared_ptr<BC_Bl
+     bc->set_residency_mgr(shared_from_this(), layer_idx);
+ }
+ 
++void BC_MoEResidencyManager::wait_pending_prefetch(cudaStream_t stream)
++{
++    if (prefetch_inflight_layer_ >= 0)
++    {
++        cuda_check(cudaStreamWaitEvent(stream, ev_prefetch_done_, 0));
++        prefetch_inflight_layer_ = -1;
++    }
++    if (sdma_inflight_layer_ >= 0)
++    {
++        cuda_check(cudaStreamWaitEvent(stream, ev_stage_ready_[sdma_inflight_buf_], 0));
++        sdma_ready_layer_ = sdma_inflight_layer_;
++        sdma_ready_buf_ = sdma_inflight_buf_;
++        sdma_inflight_layer_ = -1;
++    }
++}
++
++void BC_MoEResidencyManager::launch_sdma_stage(
++    int target_layer,
++    int buf,
++    cudaStream_t stream
++)
++{
++    if (target_layer < 0 || target_layer >= num_layers_) return;
++    if (layers_[target_layer].expired()) return;
++    const int n_off = layer_off_count_[target_layer];
++    if (n_off <= 0) return;
++
++    Offsets9 off{};
++    for (int i = 0; i < 9; ++i) off.v[i] = offsets9_[i];
++
++    moe_gpu_sdma_prepare_stage_kernel<<<1, 256, 0, stream>>>
++    (
++        target_layer,
++        stage_slot_base_[buf],
++        n_off,
++        d_layer_off_ids_ + layer_off_ids_offset_[target_layer],
++        num_experts_,
++        packed_bytes_,
++        off,
++        pool_base_,
++        d_expert_slot_,
++        d_slot_layer_,
++        d_slot_expert_,
++        d_slot_epoch_,
++        d_slot_is_prefill_,
++        d_layer_slot_count_,
++        d_stats_,
++        d_layer_ptrs_
++    );
++    cuda_check(cudaPeekAtLastError());
++
++    uint8_t* dst_ptr = static_cast<uint8_t*>(pool_tensor_.data_ptr())
++        + (size_t)stage_slot_base_[buf] * (size_t)packed_bytes_;
++    const uint8_t* src_ptr = static_cast<const uint8_t*>(host_slab_.data_ptr())
++        + (size_t)layer_host_row_start_[target_layer] * (size_t)packed_bytes_;
++    const size_t copy_bytes = (size_t)n_off * (size_t)packed_bytes_;
++    cuda_check(cudaMemcpyAsync(dst_ptr, src_ptr, copy_bytes, cudaMemcpyHostToDevice, stream));
++}
++
++void BC_MoEResidencyManager::launch_prefill_prefetch(
++    int target_layer,
++    int protected_layer,
++    cudaStream_t compute_stream
++)
++{
++    if (target_layer < 0 || target_layer >= num_layers_) return;
++    if (layers_[target_layer].expired()) return;
++
++    // Wait for compute_stream's Layer L resolve + demand fill to finish reading
++    // d_fill_src/d_fill_dst/d_fill_count before zc_copy_stream_ reuses them for Layer L+1.
++    cuda_check(cudaEventRecord(ev_resolve_done_, compute_stream));
++    cuda_check(cudaStreamWaitEvent(zc_copy_stream_, ev_resolve_done_, 0));
++
++    Offsets9 off{};
++    for (int i = 0; i < 9; ++i) off.v[i] = offsets9_[i];
++
++    const bool allow_borrow = prefill_prefetch_allow_borrow();
++    moe_gpu_prefill_prefetch_resolve_kernel<<<1, 256, 0, zc_copy_stream_>>>
++    (
++        target_layer,
++        protected_layer,
++        prefill_isolate_,
++        allow_borrow,
++        num_experts_,
++        pool_slots_,
++        packed_bytes_,
++        off,
++        pool_base_,
++        d_expert_slot_,
++        d_slot_layer_,
++        d_slot_expert_,
++        d_slot_epoch_,
++        d_slot_is_prefill_,
++        d_layer_reserved_,
++        d_layer_slot_count_,
++        d_clock_,
++        d_free_top_,
++        d_free_stack_,
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        d_stats_,
++        d_host_dev_ptrs_,
++        d_layer_ptrs_
++    );
++    cuda_check(cudaPeekAtLastError());
++
++    const int prefetch_fill_grid = prefill_zc_blocks();
++    moe_gpu_zero_copy_fill_kernel<<<prefetch_fill_grid, 256, 0, zc_copy_stream_>>>
++    (
++        d_fill_src_,
++        d_fill_dst_,
++        d_fill_count_,
++        packed_bytes_
++    );
++    cuda_check(cudaPeekAtLastError());
++
++    cuda_check(cudaEventRecord(ev_prefetch_done_, zc_copy_stream_));
++    prefetch_inflight_layer_ = target_layer;
++}
++
+ void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor& sel, int bsz)
+ {
+     TORCH_CHECK(layer_idx >= 0 && layer_idx < num_layers_, "prepare_layer_gpu: layer_idx out of range");
+@@ -719,12 +1314,84 @@ void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor&
+ 
+     at::Tensor sel_c = sel.is_contiguous() ? sel : sel.contiguous();
+     const int n_sel = (int)sel_c.numel();
+-    if (n_sel == 0) return;
+ 
+     c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    if (n_sel == 0)
++    {
++        wait_pending_prefetch(stream);
++        return;
++    }
+ 
+     const bool is_prefill = (bsz >= prefill_bsz_threshold_);
++    const bool use_sdma = is_prefill
++        && is_prefill_prefetch_enabled()
++        && is_prefill_sdma_enabled()
++        && sdma_double_buf_ok_
++        && (bsz >= prefill_prefetch_min_bsz());
++
++    if (use_sdma)
++    {
++        int next_L = layer_idx + 1;
++        if (next_L >= num_layers_)
++        {
++            next_L = prefill_prefetch_wrap() ? 0 : -1;
++        }
++        const bool can_prefetch_next = (next_L >= 0 && next_L != layer_idx && num_layers_ > 1 && !layers_[next_L].expired());
++
++        const bool inflight_hit = (sdma_inflight_layer_ == layer_idx);
++        const bool ready_hit = (!inflight_hit && sdma_ready_layer_ == layer_idx);
++        if (inflight_hit || ready_hit)
++        {
++            const int cur_buf = inflight_hit ? sdma_inflight_buf_ : sdma_ready_buf_;
++            const int other_buf = 1 - cur_buf;
++            sdma_inflight_layer_ = -1;
++            sdma_ready_layer_ = -1;
++
++            if (can_prefetch_next)
++            {
++                // Layer layer_idx - 1 (on other_buf) already finished on compute_stream.
++                cuda_check(cudaEventRecord(ev_stage_free_[other_buf], stream));
++            }
++            if (inflight_hit)
++            {
++                cuda_check(cudaStreamWaitEvent(stream, ev_stage_ready_[cur_buf], 0));
++            }
++
++            if (can_prefetch_next)
++            {
++                cuda_check(cudaStreamWaitEvent(zc_copy_stream_, ev_stage_free_[other_buf], 0));
++                launch_sdma_stage(next_L, other_buf, zc_copy_stream_);
++                cuda_check(cudaEventRecord(ev_stage_ready_[other_buf], zc_copy_stream_));
++                sdma_inflight_layer_ = next_L;
++                sdma_inflight_buf_ = other_buf;
++            }
++            return;
++        }
++
++        // Cold start / transition from non-SDMA step: drain any inflight prefetch first.
++        wait_pending_prefetch(stream);
++        sdma_ready_layer_ = -1;
++        const int cur_buf = 0;
++        const int other_buf = 1;
++        launch_sdma_stage(layer_idx, cur_buf, stream);
++
++        if (can_prefetch_next)
++        {
++            // Ensure zc_copy_stream_ waits for layer_idx's prepare_stage_kernel to finish
++            // touching residency state (and any prior layer on other_buf to finish compute).
++            cuda_check(cudaEventRecord(ev_stage_free_[other_buf], stream));
++            cuda_check(cudaStreamWaitEvent(zc_copy_stream_, ev_stage_free_[other_buf], 0));
++            launch_sdma_stage(next_L, other_buf, zc_copy_stream_);
++            cuda_check(cudaEventRecord(ev_stage_ready_[other_buf], zc_copy_stream_));
++            sdma_inflight_layer_ = next_L;
++            sdma_inflight_buf_ = other_buf;
++        }
++        return;
++    }
++
++    wait_pending_prefetch(stream);
++    sdma_ready_layer_ = -1;
+     Offsets9 off{};
+     for (int i = 0; i < 9; ++i) off.v[i] = offsets9_[i];
+ 
+@@ -768,6 +1435,19 @@ void BC_MoEResidencyManager::prepare_layer_gpu(int layer_idx, const at::Tensor&
+         packed_bytes_
+     );
+     cuda_check(cudaPeekAtLastError());
++
++    if (is_prefill && is_prefill_prefetch_enabled() && bsz >= prefill_prefetch_min_bsz())
++    {
++        int next_L = layer_idx + 1;
++        if (next_L >= num_layers_)
++        {
++            next_L = prefill_prefetch_wrap() ? 0 : -1;
++        }
++        if (next_L >= 0 && next_L != layer_idx && num_layers_ > 1)
++        {
++            launch_prefill_prefetch(next_L, layer_idx, stream);
++        }
++    }
+ }
+ 
+ void BC_MoEResidencyManager::prepare_layer_gpu_split_begin(int layer_idx, const at::Tensor& sel, int bsz)
+@@ -781,6 +1461,8 @@ void BC_MoEResidencyManager::prepare_layer_gpu_split_begin(int layer_idx, const
+ 
+     c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
+     cudaStream_t compute_stream = at::cuda::getCurrentCUDAStream().stream();
++    wait_pending_prefetch(compute_stream);
++    sdma_ready_layer_ = -1;
+ 
+     if (n_sel == 0)
+     {
+@@ -870,6 +1552,10 @@ int64_t BC_MoEResidencyManager::sync_and_get_expert_ptr(int layer_idx, int exper
+ 
+     c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    if (prefetch_inflight_layer_ >= 0 || sdma_inflight_layer_ == layer_idx)
++    {
++        wait_pending_prefetch(stream);
++    }
+ 
+     int64_t ptr = 0;
+     cuda_check(cudaMemcpyAsync(&ptr, dev_tbl + expert_idx, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+@@ -881,9 +1567,10 @@ py::dict BC_MoEResidencyManager::stats_dict()
+ {
+     c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    wait_pending_prefetch(stream);
+ 
+-    uint64_t h_stats[16] = {};
+-    cuda_check(cudaMemcpyAsync(h_stats, d_stats_, 16 * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
++    uint64_t h_stats[20] = {};
++    cuda_check(cudaMemcpyAsync(h_stats, d_stats_, 20 * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+     cuda_check(cudaStreamSynchronize(stream));
+ 
+     py::dict d;
+@@ -903,6 +1590,9 @@ py::dict BC_MoEResidencyManager::stats_dict()
+     d["patch_calls"]                = h_stats[13];
+     d["patch_experts_total"]        = h_stats[14];
+     d["demand_miss_experts"]        = h_stats[15];
++    d["prefill_prefetch_launches"]  = h_stats[16];
++    d["prefill_prefetch_experts"]   = h_stats[17];
++    d["prefill_prefetch_capped"]    = h_stats[18];
+     return d;
+ }
+ 
+@@ -910,12 +1600,19 @@ void BC_MoEResidencyManager::reset_stats()
+ {
+     c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+-    cuda_check(cudaMemsetAsync(d_stats_, 0, 16 * sizeof(uint64_t), stream));
++    wait_pending_prefetch(stream);
++    cuda_check(cudaMemsetAsync(d_stats_, 0, 20 * sizeof(uint64_t), stream));
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
+ void BC_MoEResidencyManager::detach()
+ {
++    {
++        c10::cuda::CUDAGuard device_guard(pool_tensor_.device());
++        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++        wait_pending_prefetch(stream);
++        sdma_ready_layer_ = -1;
++    }
+     for (auto& wp : layers_)
+     {
+         if (auto sp = wp.lock())
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency.h b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+index aac0b67..1b9443e 100644
+--- a/exllamav3/exllamav3_ext/libtorch/moe_residency.h
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency.h
+@@ -61,10 +61,11 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+     at::Tensor t_fill_src_;         // [max(256, E)] int64 (uint64_t*)
+     at::Tensor t_fill_dst_;         // [max(256, E)] int64 (uint64_t*)
+     at::Tensor t_fill_count_;       // [1] int32
+-    at::Tensor t_stats_;            // [16] int64 (uint64_t*)
++    at::Tensor t_stats_;            // [20] int64 (uint64_t*)
+     at::Tensor t_host_dev_ptrs_;    // [L * E] int64 (uint64_t*)
+     at::Tensor t_layer_ptrs_;       // [L * sizeof(LayerPtrTables)] uint8
+     at::Tensor t_slot_is_miss_;     // [256] uint8
++    at::Tensor t_layer_off_ids_;    // [sum_L off_count[L]] int16
+ 
+     // Cached raw device pointers
+     int16_t* d_expert_slot_ = nullptr;
+@@ -84,11 +85,29 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+     uint64_t* d_host_dev_ptrs_ = nullptr;
+     LayerPtrTables* d_layer_ptrs_ = nullptr;
+     uint8_t* d_slot_is_miss_ = nullptr;
++    int16_t* d_layer_off_ids_ = nullptr;
+     uint64_t pool_base_ = 0;
+ 
++    // Hardware SDMA contiguous double-buffered prefill staging metadata
++    std::vector<int> layer_off_count_;
++    std::vector<int64_t> layer_host_row_start_;
++    std::vector<int> layer_off_ids_offset_;
++    int max_off_per_layer_ = 0;
++    int stage_stride_ = 0;
++    int stage_slot_base_[2] = {0, 0};
++    bool sdma_double_buf_ok_ = false;
++
+     cudaStream_t zc_copy_stream_ = nullptr;
+     cudaEvent_t ev_resolve_done_ = nullptr;
+     cudaEvent_t ev_fill_done_ = nullptr;
++    cudaEvent_t ev_prefetch_done_ = nullptr;
++    cudaEvent_t ev_stage_ready_[2] = {nullptr, nullptr};
++    cudaEvent_t ev_stage_free_[2] = {nullptr, nullptr};
++    int prefetch_inflight_layer_ = -1;
++    int sdma_inflight_layer_ = -1;
++    int sdma_inflight_buf_ = 0;
++    int sdma_ready_layer_ = -1;
++    int sdma_ready_buf_ = 0;
+ 
+     std::vector<LayerPtrTables> h_layer_ptrs_;
+     std::vector<std::weak_ptr<BC_BlockSparseMLP>> layers_;
+@@ -114,6 +133,9 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+     BC_MoEResidencyManager& operator=(const BC_MoEResidencyManager&) = delete;
+ 
+     void register_layer(int layer_idx, std::shared_ptr<BC_BlockSparseMLP> bc);
++    void wait_pending_prefetch(cudaStream_t stream);
++    void launch_prefill_prefetch(int target_layer, int protected_layer, cudaStream_t compute_stream);
++    void launch_sdma_stage(int target_layer, int buf, cudaStream_t stream);
+     void prepare_layer_gpu(int layer_idx, const at::Tensor& sel, int bsz);
+     void prepare_layer_gpu_split_begin(int layer_idx, const at::Tensor& sel, int bsz);
+     void prepare_layer_gpu_split_wait();
+@@ -126,4 +148,10 @@ struct BC_MoEResidencyManager : public std::enable_shared_from_this<BC_MoEReside
+ 
+     static bool is_cpp_enabled();
+     static bool is_split_overlap_enabled();
++    static bool is_prefill_prefetch_enabled();
++    static bool is_prefill_sdma_enabled();
++    static int prefill_zc_blocks();
++    static int prefill_prefetch_min_bsz();
++    static bool prefill_prefetch_wrap();
++    static bool prefill_prefetch_allow_borrow();
+ };
+diff --git a/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h b/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h
+index 9ec3428..1dc6c65 100644
+--- a/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/moe_residency_bc.h
+@@ -40,7 +40,9 @@ py::class_<BC_MoEResidencyManager, std::shared_ptr<BC_MoEResidencyManager>>(m, "
+ .def("stats_dict", &BC_MoEResidencyManager::stats_dict)
+ .def("reset_stats", &BC_MoEResidencyManager::reset_stats)
+ .def("detach", &BC_MoEResidencyManager::detach)
+-.def_static("is_cpp_enabled", &BC_MoEResidencyManager::is_cpp_enabled);
++.def_static("is_cpp_enabled", &BC_MoEResidencyManager::is_cpp_enabled)
++.def_static("is_prefill_prefetch_enabled", &BC_MoEResidencyManager::is_prefill_prefetch_enabled)
++.def_static("is_prefill_sdma_enabled", &BC_MoEResidencyManager::is_prefill_sdma_enabled);
+ 
+ py_bc_blocksparse_mlp.def("set_residency_mgr", &BC_BlockSparseMLP::set_residency_mgr,
+     py::arg("mgr") = py::none(),

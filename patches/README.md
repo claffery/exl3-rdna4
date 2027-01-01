@@ -1,4 +1,4 @@
-# Verified ExLlamaV3 ROCm/HIP Patch Stack (`0001..0012`)
+# Verified ExLlamaV3 ROCm/HIP Patch Stack (`0001..0013`)
 
 - **Upstream Repository:** `https://github.com/turboderp-org/exllamav3`
 - **Pinned Tag / Commit:** `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`)
@@ -20,6 +20,7 @@ Every patch below is an independent unified diff against pinned upstream ExLlama
 | `0010` | `0010-job-restore-phase-timings.patch` | Always-on (read-only metrics) | Adds fine-grained restoration phase timings (`time_prefix_lookup`, `time_kv_ram_restore`, `time_kv_ssd_restore`, `time_gdn_unstash`, `time_cache_restore`, `ram_pages_restored`) to `Job` / `PageTable` so cache restoration is reported independently of uncached prefill. |
 | `0011` | `0011-rocm-zero-sync-gpu-moe-residency.patch` | `EXL3_MOE_CPP_RESIDENCY=1` (`0` = Python fallback), `EXL3_MOE_PREFILL_ISOLATE=1` | Pure GPU-autonomous C++/HIP `BC_MoEResidencyManager` (`moe_residency.{h,cu}`): eliminates `selected_experts.cpu()` via GPU clock-LRU with `per_layer_reserved` + prefill transient-slot isolation, direct in-kernel GPU pointer-table patching, and multi-WGP `int4` zero-copy PCIe fills (`12.5–14.34 GB/s`). |
 | `0012` | `0012-rocm-moe-split-hit-miss-overlap.patch` | `EXL3_MOE_SPLIT_OVERLAP=1` (`0` = sequential), `EXL3_MOE_ZC_BLOCKS=16`, `EXL3_MOE_SPLIT_MIN_BSZ=2` | Overlaps non-blocking `zc_copy_stream` zero-copy miss fills against Full Shared MLP + Hit-Only Routed Gate\|Up+Act, then waits via GPU-to-GPU event and runs Miss Gate\|Up+Act + Unchanged Full Unmasked Routed Down GEMV (`100%` bit-exact SHA-256 parity; breaks `300+ tok/s` 6-stream sustained). |
+| `0013` | `0013-rocm-moe-prefill-layer-ahead-prefetch.patch` | `EXL3_MOE_PREFILL_PREFETCH=1` (`0` = sequential), `EXL3_MOE_PREFILL_ZC_BLOCKS=16`, `EXL3_MOE_PREFILL_PREFETCH_MIN_BSZ=64`, `EXL3_MOE_PREFILL_PREFETCH_WRAP=0`, `EXL3_MOE_PREFILL_PREFETCH_ALLOW_BORROW=0` | Layer-ahead double-buffered MoE prefill prefetching on `zc_copy_stream_`: launches one-pass `moe_gpu_prefill_prefetch_resolve_kernel` + zero-copy PCIe fill for Layer `L+1`'s non-resident cold experts right after Layer `L` finishes demand fill, overlapping Layer `L+1` DMA with Layer `L` MoE compute + Layer `L+1` Attn/GDN while protecting Layer `L`'s live slots and decode reservations. |
 
 ## Applying and Verifying
 

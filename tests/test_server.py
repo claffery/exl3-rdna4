@@ -342,6 +342,10 @@ class ServerHTTPTests(unittest.TestCase):
         argmax_sampler_cls=FakeArgmaxSampler,
         job_cls=FakeJob,
         model_aliases=None,
+        max_agent_slots=None,
+        agent_idle_ttl_s=180.0,
+        enforce_agent_slots=False,
+        agent_clock=None,
     ):
         gen = FakeGenerator(script_fn, min_batch_to_advance=min_batch_to_advance)
         engine = ContinuousBatchEngine(
@@ -355,11 +359,32 @@ class ServerHTTPTests(unittest.TestCase):
             sampler_cls=FakeSampler,
             argmax_sampler_cls=argmax_sampler_cls,
             free_vram_fn=lambda: 1234,
+            max_agent_slots=max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
+            agent_clock=agent_clock,
         )
         server = make_server(0, engine, activate=activate, model_aliases=model_aliases)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return gen, engine, server, thread
+
+    def _request(self, port, method, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        body_bytes = None
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+                body_bytes = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Length"] = str(len(body_bytes))
+            elif method in ("POST", "PUT"):
+                hdrs.setdefault("Content-Length", "0")
+            conn.request(method, path, body_bytes, hdrs)
+            res = conn.getresponse()
+            return res.status, res.read().decode(), dict(res.getheaders())
+        finally:
+            conn.close()
 
     def _call(self, port, path, payload=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
@@ -2146,6 +2171,463 @@ class OpenAIParityTests(unittest.TestCase):
             thread.join()
             server.server_close()
             engine.close()
+
+
+class AgentSlotHTTPTests(unittest.TestCase):
+    def _make_test_server(
+        self,
+        script_fn,
+        *,
+        max_batch=4,
+        max_agent_slots=None,
+        agent_idle_ttl_s=180.0,
+        enforce_agent_slots=False,
+        agent_clock=None,
+    ):
+        gen = FakeGenerator(script_fn)
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=4096,
+            max_batch_size=max_batch,
+            stop_ids=[2],
+            mtp=4,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 1234,
+            max_agent_slots=max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
+            agent_clock=agent_clock,
+        )
+        server = make_server(0, engine, activate=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return gen, engine, server, thread
+
+    def _call(self, port, path, payload=None, headers=None):
+        st, body, _ = self._request(port, "GET" if payload is None else "POST", path, payload, headers)
+        return st, body
+
+    def _request(self, port, method, path, payload=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        hdrs = dict(headers or {})
+        body_bytes = None
+        try:
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+                body_bytes = json.dumps(payload).encode("utf-8")
+                hdrs["Content-Length"] = str(len(body_bytes))
+            elif method in ("POST", "PUT"):
+                hdrs.setdefault("Content-Length", "0")
+            conn.request(method, path, body_bytes, hdrs)
+            res = conn.getresponse()
+            return res.status, res.read().decode(), dict(res.getheaders())
+        finally:
+            conn.close()
+
+    def test_agent_slots_reporting_across_warm_pauses(self):
+        now = [100.0]
+        call_idx = [0]
+
+        def script(_job):
+            call_idx[0] += 1
+            meta = {"new_tokens": 2, "cached_tokens": 0}
+            if call_idx[0] == 2:
+                meta = {"new_tokens": 2, "cached_tokens": 12, "ram_pages_restored": 4}
+            return ["ok", "!"], meta
+
+        _, engine, server, thread = self._make_test_server(
+            script,
+            max_batch=4,
+            max_agent_slots=12,
+            agent_idle_ttl_s=60.0,
+            enforce_agent_slots=False,
+            agent_clock=lambda: now[0],
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "Shared agent instructions"}
+
+            st1, _, h1 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task a"}], "stream": False},
+                headers={"X-Agent-Id": "worker-a"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(h1.get("X-Agent-Id"), "worker-a")
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task b"}], "stream": False},
+                headers={"X-Agent-Id": "worker-b"},
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(h2.get("X-Agent-Id"), "worker-b")
+
+            st3, _, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "task c"}], "stream": False},
+            )
+            self.assertEqual(st3, 200)
+            self.assertTrue((h3.get("X-Agent-Id") or "").startswith("auto-"))
+
+            # All requests finished: GPU slots_processing is 0, yet 3/12 agent slots remain warm & occupied!
+            st_h, body_h = self._call(port, "/health")
+            self.assertEqual(st_h, 200)
+            health = json.loads(body_h)
+            self.assertEqual(health["slots_processing"], 0)
+            self.assertEqual(health["slots_idle"], 4)
+            self.assertEqual(health["agent_slots_total"], 12)
+            self.assertEqual(health["agent_slots_occupied"], 3)
+            self.assertEqual(health["agent_slots_processing"], 0)
+            self.assertEqual(health["agent_slots_warm"], 3)
+            self.assertEqual(health["agent_slots_available"], 9)
+            self.assertEqual(health["agent_slots"]["occupied"], 3)
+            self.assertFalse(health["agent_slots"]["is_full"])
+
+            st_p, body_p = self._call(port, "/props")
+            self.assertEqual(st_p, 200)
+            props = json.loads(body_p)
+            self.assertEqual(props["total_slots"], 4)
+            self.assertEqual(props["max_agent_slots"], 12)
+            self.assertEqual(props["agent_idle_ttl_s"], 60.0)
+            self.assertFalse(props["enforce_agent_slots"])
+
+            st_a, body_a = self._call(port, "/v1/agents")
+            self.assertEqual(st_a, 200)
+            agents_snap = json.loads(body_a)
+            self.assertEqual(agents_snap["agent_slots"]["occupied"], 3)
+            by_id = {a["agent_id"]: a for a in agents_snap["agents"]}
+            self.assertEqual(by_id["worker-b"]["cache_tier"], "ram")
+            self.assertEqual(by_id["worker-b"]["ram_restores"], 1)
+            self.assertEqual(by_id["worker-b"]["state"], "warm")
+
+            st_t, body_t = self._call(port, "/v1/exl3/telemetry")
+            self.assertEqual(st_t, 200)
+            tel = json.loads(body_t)
+            self.assertEqual(tel["agent_slots"]["occupied"], 3)
+            self.assertEqual(tel["agent_slots"]["warm"], 3)
+
+            st_m, body_m = self._call(port, "/metrics")
+            self.assertEqual(st_m, 200)
+            self.assertIn("exl3:agent_slots_total 12", body_m)
+            self.assertIn("exl3:agent_slots_occupied 3", body_m)
+            self.assertIn("exl3:agent_slots_warm 3", body_m)
+            self.assertIn("exl3:agent_slots_available 9", body_m)
+
+            # Advance past idle TTL -> all warm agents expire cleanly
+            now[0] += 61.0
+            _, body_h2 = self._call(port, "/health")
+            health2 = json.loads(body_h2)
+            self.assertEqual(health2["agent_slots_occupied"], 0)
+            self.assertEqual(health2["agent_slots_available"], 12)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_implicit_prefix_lineage_and_streaming_header(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["done"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=12,
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "You are a coding subagent."}
+            m1_t1 = [sys_msg, {"role": "user", "content": "Inspect server.py"}]
+            m2_t1 = [sys_msg, {"role": "user", "content": "Inspect cli.py"}]
+
+            st1, _, h1 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m1_t1, "stream": False},
+            )
+            self.assertEqual(st1, 200)
+            aid1 = h1.get("X-Agent-Id")
+            self.assertTrue(aid1 and aid1.startswith("auto-"))
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m2_t1, "stream": True},
+            )
+            self.assertEqual(st2, 200)
+            aid2 = h2.get("X-Agent-Id")
+            self.assertTrue(aid2 and aid2.startswith("auto-"))
+            self.assertNotEqual(aid1, aid2)
+
+            # Turn 2 of subagent 1 appends assistant + tool result -> reuses aid1
+            m1_t2 = m1_t1 + [
+                {"role": "assistant", "content": "reading"},
+                {"role": "tool", "content": "file contents"},
+            ]
+            st3, _, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": m1_t2, "stream": False},
+            )
+            self.assertEqual(st3, 200)
+            self.assertEqual(h3.get("X-Agent-Id"), aid1)
+
+            _, body_a = self._call(port, "/v1/agents")
+            snap = json.loads(body_a)
+            self.assertEqual(snap["agent_slots"]["occupied"], 2)
+            by_id = {a["agent_id"]: a for a in snap["agents"]}
+            self.assertEqual(by_id[aid1]["turns"], 2)
+            self.assertEqual(by_id[aid2]["turns"], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_explicit_lease_acquire_release_and_header(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=12,
+        )
+        try:
+            port = server.server_port
+            # Acquire explicit lease with custom ID
+            st_acq, body_acq, hdr_acq = self._request(
+                port,
+                "POST",
+                "/v1/agents",
+                {"agent_id": "subagent-7", "ttl_s": 300, "metadata": {"role": "scout"}},
+            )
+            self.assertEqual(st_acq, 200, body_acq)
+            acq = json.loads(body_acq)
+            self.assertTrue(acq["created"])
+            self.assertEqual(acq["agent_id"], "subagent-7")
+            self.assertEqual(hdr_acq.get("X-Agent-Id"), "subagent-7")
+            self.assertEqual(acq["agent_slots"]["occupied"], 1)
+
+            # Acquire with empty body generates an agent ID
+            st_auto, body_auto, _ = self._request(port, "POST", "/v1/agents")
+            self.assertEqual(st_auto, 200, body_auto)
+            auto_id = json.loads(body_auto)["agent_id"]
+            self.assertTrue(auto_id.startswith("agent-"))
+
+            # Delete both leases
+            st_del, body_del, _ = self._request(port, "DELETE", "/v1/agents/subagent-7")
+            self.assertEqual(st_del, 200, body_del)
+            self.assertTrue(json.loads(body_del)["released"])
+            self.assertFalse(json.loads(body_del)["deferred"])
+
+            # Deleting again returns 404
+            st_del2, _, _ = self._request(port, "DELETE", "/v1/agents/subagent-7")
+            self.assertEqual(st_del2, 404)
+
+            st_del3, _, _ = self._request(port, "DELETE", f"/v1/agents/{auto_id}")
+            self.assertEqual(st_del3, 200)
+
+            # X-Agent-Release: true releases immediately upon turn completion
+            st_rel, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [{"role": "user", "content": "final turn"}], "stream": False},
+                headers={"X-Agent-Id": "oneshot", "X-Agent-Release": "true"},
+            )
+            self.assertEqual(st_rel, 200)
+            _, body_h = self._call(port, "/health")
+            self.assertEqual(json.loads(body_h)["agent_slots_occupied"], 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_enforced_429_allows_existing_warm_agents(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=2,
+            agent_idle_ttl_s=60.0,
+            enforce_agent_slots=True,
+        )
+        try:
+            port = server.server_port
+            sys_msg = {"role": "system", "content": "Shared sys"}
+            imp_t1 = [sys_msg, {"role": "user", "content": "Implicit agent"}]
+
+            # Fill both agent slots and let them finish (both warm, 0 processing)
+            st1, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Explicit"}], "stream": False},
+                headers={"X-Agent-Id": "exp-1"},
+            )
+            self.assertEqual(st1, 200)
+
+            st2, _, h2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": imp_t1, "stream": False},
+            )
+            self.assertEqual(st2, 200)
+            imp_id = h2.get("X-Agent-Id")
+
+            # New 3rd agent is rejected with 429 + Retry-After
+            st3, body3, h3 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Brand new"}], "stream": False},
+                headers={"X-Agent-Id": "exp-new"},
+            )
+            self.assertEqual(st3, 429, body3)
+            self.assertIn("Retry-After", h3)
+            err = json.loads(body3)["error"]
+            self.assertEqual(err["code"], "agent_slots_full")
+            self.assertEqual(err["agent_slots"]["occupied"], 2)
+
+            # POST /v1/agents also returns 429 when full
+            st_acq, body_acq, _ = self._request(port, "POST", "/v1/agents", {"agent_id": "exp-new-2"})
+            self.assertEqual(st_acq, 429, body_acq)
+
+            # Existing explicit agent can still continue
+            st_cont1, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": [sys_msg, {"role": "user", "content": "Turn 2"}], "stream": False},
+                headers={"X-Agent-Id": "exp-1"},
+            )
+            self.assertEqual(st_cont1, 200)
+
+            # Existing warm implicit agent can still continue via prefix lineage
+            imp_t2 = imp_t1 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+            st_cont2, _, h_cont2 = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {"model": MODEL_ID, "messages": imp_t2, "stream": False},
+            )
+            self.assertEqual(st_cont2, 200)
+            self.assertEqual(h_cont2.get("X-Agent-Id"), imp_id)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+    def test_agent_slots_report_only_oversubscription_and_submit_error_cleanup(self):
+        _, engine, server, thread = self._make_test_server(
+            lambda _job: (["ok"], {"new_tokens": 1}),
+            max_batch=4,
+            max_agent_slots=2,
+            enforce_agent_slots=False,
+        )
+        try:
+            port = server.server_port
+            for i in range(3):
+                st, _, _ = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": MODEL_ID, "messages": [{"role": "user", "content": f"hello {i}"}], "stream": False},
+                    headers={"X-Agent-Id": f"over-{i}"},
+                )
+                self.assertEqual(st, 200)
+
+            _, body_h = self._call(port, "/health")
+            health = json.loads(body_h)
+            self.assertEqual(health["agent_slots"]["total"], 2)
+            self.assertEqual(health["agent_slots"]["occupied"], 3)
+            self.assertEqual(health["agent_slots"]["available"], 0)
+            self.assertEqual(health["agent_slots"]["oversubscribed"], 1)
+            self.assertTrue(health["agent_slots"]["is_full"])
+
+            # Overflow max_tokens triggers 400 before submit succeeds; must NOT leak in_flight processing count
+            st_err, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "overflow"}],
+                    "max_tokens": 5000,
+                    "stream": False,
+                },
+                headers={"X-Agent-Id": "over-0"},
+            )
+            self.assertEqual(st_err, 400)
+            _, body_h2 = self._call(port, "/health")
+            health2 = json.loads(body_h2)
+            self.assertEqual(health2["agent_slots"]["processing"], 0)
+            self.assertEqual(health2["agent_slots"]["occupied"], 3)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+
+class ValidateModelTests(unittest.TestCase):
+    def _populate_valid_model(self, root: Path) -> None:
+        (root / "config.json").write_text(
+            json.dumps({"architectures": ["Qwen4MoeForConditionalGeneration"], "quantization_config": {"quant_method": "exl3"}}),
+            encoding="utf-8",
+        )
+        (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (root / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"w1": "model-00001-of-00002.safetensors", "w2": "model-00002-of-00002.safetensors"}}),
+            encoding="utf-8",
+        )
+        (root / "model-00001-of-00002.safetensors").write_bytes(b"shard1")
+        (root / "model-00002-of-00002.safetensors").write_bytes(b"shard2")
+
+    def test_validate_model_accepts_extra_hf_files_and_rejects_missing_or_symlinks(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from exl3_rdna4.server import validate_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._populate_valid_model(root)
+            (root / "README.md").write_text("# Model Card\n", encoding="utf-8")
+            (root / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+            (root / "assets").mkdir()
+            (root / "assets" / "logo.png").write_bytes(b"png")
+
+            # Extra Hugging Face files & directories must be accepted
+            validate_model(root)
+
+            # Missing shard must be rejected
+            (root / "model-00002-of-00002.safetensors").unlink()
+            with self.assertRaises(ValueError):
+                validate_model(root)
+
+            # Symlinked required file must be rejected
+            if hasattr(os, "symlink"):
+                target = root / "external.safetensors"
+                target.write_bytes(b"ext")
+                try:
+                    os.symlink(target, root / "model-00002-of-00002.safetensors")
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaises(ValueError):
+                        validate_model(root)
 
 
 if __name__ == "__main__":

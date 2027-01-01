@@ -577,6 +577,9 @@ def build_serve_command(
     port: int = DEFAULT_PORT,
     backend: str = "auto",
     model_name: str | None = None,
+    max_agent_slots: int | None = None,
+    agent_idle_ttl: float | None = None,
+    enforce_agent_slots: bool = False,
 ) -> list[str]:
     """Build the subprocess argv list for `python -m exl3_rdna4.server`."""
     del host, backend
@@ -602,6 +605,7 @@ def build_serve_command(
         if moe_budget_gib is not None
         else float(prof.moe_offload_budget_gib)
     )
+    eff_agent_slots = max(1, int(max_agent_slots if max_agent_slots is not None else prof.max_agent_slots))
 
     cmd = [
         sys.executable,
@@ -644,6 +648,11 @@ def build_serve_command(
         "--spec-disable-at-batch",
         str(prof.spec_disable_at_batch),
     ]
+    cmd.extend(["--max-agent-slots", str(eff_agent_slots)])
+    if agent_idle_ttl is not None:
+        cmd.extend(["--agent-idle-ttl", str(float(agent_idle_ttl))])
+    if enforce_agent_slots:
+        cmd.append("--enforce-agent-slots")
     if prof.gdn_single_fence:
         cmd.append("--gdn-single-fence")
     if prof.moe_offload_pool_slots is not None:
@@ -664,6 +673,22 @@ def get_status() -> dict[str, Any]:
     healthy = health is not None and health.get("status") == "ok"
 
     vram = (health or {}).get("vram") or read_gpu_memory_mib()
+    if isinstance(vram, dict):
+        vram = dict(vram)
+        health_free = (health or {}).get("free_vram_mib")
+        if health_free is not None:
+            try:
+                free_mib = float(health_free)
+                vram["vram_free_mib"] = free_mib
+                if vram.get("vram_total_mib") is not None:
+                    vram["vram_used_mib"] = max(0.0, float(vram["vram_total_mib"]) - free_mib)
+            except (TypeError, ValueError):
+                pass
+    agent_slots = (health or {}).get("agent_slots")
+    if not isinstance(agent_slots, dict):
+        agent_slots = None
+    slots_processing = (health or {}).get("slots_processing")
+    max_batch = (health or {}).get("max_batch")
     started_at = saved.get("started_at")
     uptime_s: float | None = None
     if health is not None and health.get("uptime_s") is not None:
@@ -700,6 +725,10 @@ def get_status() -> dict[str, Any]:
         "moe_policy": (health or {}).get("moe_policy", saved.get("moe_policy")),
         "moe_budget_gib": (health or {}).get("moe_budget_gib", saved.get("moe_budget_gib")),
         "backend": saved.get("backend"),
+        "agent_slots": agent_slots if isinstance(agent_slots, dict) else None,
+        "slots_processing": slots_processing,
+        "max_batch": max_batch,
+        "max_agent_slots": (agent_slots or {}).get("total", saved.get("max_agent_slots")),
         "uptime_s": uptime_s,
         "started_at": started_at,
         "vram": vram if isinstance(vram, dict) else {},
@@ -722,6 +751,9 @@ def start_server(
     port: int = DEFAULT_PORT,
     backend: str = "auto",
     model_name: str | None = None,
+    max_agent_slots: int | None = None,
+    agent_idle_ttl: float | None = None,
+    enforce_agent_slots: bool = False,
     foreground: bool = False,
     wait: bool = True,
     wait_timeout: float = 120.0,
@@ -741,6 +773,18 @@ def start_server(
     if not model_dir or not str(model_dir).strip():
         return {"ok": False, "error": "model_dir is required", **current}
 
+    resolved_backend = backend
+    if resolved_backend == "auto":
+        try:
+            import torch
+
+            if getattr(torch.version, "hip", None):
+                resolved_backend = "rocm"
+            elif getattr(torch.version, "cuda", None):
+                resolved_backend = "cuda"
+        except Exception:
+            pass
+
     cmd = build_serve_command(
         model_dir,
         profile=profile,
@@ -751,14 +795,17 @@ def start_server(
         moe_budget_gib=moe_budget_gib,
         host=host,
         port=port,
-        backend=backend,
+        backend=resolved_backend,
         model_name=model_name,
+        max_agent_slots=max_agent_slots,
+        agent_idle_ttl=agent_idle_ttl,
+        enforce_agent_slots=enforce_agent_slots,
     )
     env = _build_serve_env(
         profile=profile,
         swarm_size=swarm_size,
         moe_policy=moe_policy,
-        backend=backend,
+        backend=resolved_backend,
     )
 
     if foreground:
@@ -803,7 +850,10 @@ def start_server(
         "kv_bits": int(kv_bits) if kv_bits is not None else None,
         "moe_policy": moe_policy,
         "moe_budget_gib": float(moe_budget_gib) if moe_budget_gib is not None else None,
-        "backend": backend,
+        "backend": resolved_backend,
+        "max_agent_slots": int(max_agent_slots) if max_agent_slots is not None else None,
+        "agent_idle_ttl": float(agent_idle_ttl) if agent_idle_ttl is not None else None,
+        "enforce_agent_slots": enforce_agent_slots,
         "started_at": started_at,
         "log_file": str(log_path),
         "cmd": cmd,
@@ -904,6 +954,7 @@ def list_profiles_data() -> list[dict[str, Any]]:
                 "draft_max_rows": prof.draft_max_rows,
                 "moe_offload_policy": prof.moe_offload_policy,
                 "moe_offload_budget_gib": prof.moe_offload_budget_gib,
+                "max_agent_slots": prof.max_agent_slots,
             }
         )
     return items
@@ -938,6 +989,11 @@ def format_status_summary(info: dict[str, Any]) -> str:
     moe_budget = info.get("moe_budget_gib")
     log_file = info.get("log_file") or str(_log_file())
 
+    agent_slots = info.get("agent_slots")
+    slots_processing = info.get("slots_processing")
+    max_batch = info.get("max_batch")
+    max_agent_slots = info.get("max_agent_slots")
+
     vram = info.get("vram") or {}
     vram_used = vram.get("vram_used_mib")
     vram_total = vram.get("vram_total_mib")
@@ -953,6 +1009,29 @@ def format_status_summary(info: dict[str, Any]) -> str:
     else:
         moe_str = moe_policy if moe_policy not in ("none", "") else "-"
 
+    agent_slots_str = ""
+    if isinstance(agent_slots, dict):
+        total = agent_slots.get("total", max_agent_slots or "-")
+        occupied = agent_slots.get("occupied", 0)
+        processing = agent_slots.get("processing", 0)
+        warm = agent_slots.get("warm", 0)
+        available = agent_slots.get("available", 0)
+        is_full = agent_slots.get("is_full", False)
+        oversubscribed = agent_slots.get("oversubscribed", 0)
+        suffix = ""
+        if oversubscribed and oversubscribed > 0:
+            suffix = f" [OVERSUBSCRIBED +{oversubscribed}]"
+        elif is_full:
+            suffix = " [FULL]"
+        agent_slots_str = (
+            f"Agent slots: {occupied}/{total} occupied "
+            f"({processing} processing, {warm} warm, {available} free){suffix}"
+        )
+
+    gpu_batch_str = ""
+    if slots_processing is not None and max_batch is not None:
+        gpu_batch_str = f"GPU batch:   {slots_processing}/{max_batch} processing"
+
     lines = [
         f"State:      {state}",
         f"OpenAI URL: {url}",
@@ -967,6 +1046,10 @@ def format_status_summary(info: dict[str, Any]) -> str:
         f"VRAM:       {vram_str}",
         f"Log File:   {log_file}",
     ]
+    if gpu_batch_str:
+        lines.append(gpu_batch_str)
+    if agent_slots_str:
+        lines.append(agent_slots_str)
     return "\n".join(lines)
 
 
@@ -1000,6 +1083,9 @@ def _add_server_options(parser: argparse.ArgumentParser, *, model_required: bool
     parser.add_argument("--port", type=int, default=None, help=f"Listen port (default: {DEFAULT_PORT})")
     parser.add_argument("--backend", choices=("auto", "rocm", "cuda"), default=None, help="Backend mode")
     parser.add_argument("--model-name", default=None, help="Display model ID for /v1/models")
+    parser.add_argument("--max-agent-slots", type=int, default=None, help="Max concurrent agent slots")
+    parser.add_argument("--agent-idle-ttl", type=float, default=None, help="Agent idle TTL in seconds")
+    parser.add_argument("--enforce-agent-slots", action="store_true", default=False, help="Enforce agent slot limits")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1118,6 +1204,9 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port if args.port is not None else DEFAULT_PORT,
             backend=args.backend or "auto",
             model_name=args.model_name,
+            max_agent_slots=args.max_agent_slots,
+            agent_idle_ttl=args.agent_idle_ttl,
+            enforce_agent_slots=args.enforce_agent_slots,
             foreground=args.foreground,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,
@@ -1158,6 +1247,9 @@ def main(argv: list[str] | None = None) -> int:
             "port": args.port if args.port is not None else int(saved.get("port") or DEFAULT_PORT),
             "backend": args.backend if args.backend is not None else (saved.get("backend") or "auto"),
             "model_name": args.model_name if args.model_name is not None else saved.get("model_name"),
+            "max_agent_slots": args.max_agent_slots if args.max_agent_slots is not None else saved.get("max_agent_slots"),
+            "agent_idle_ttl": args.agent_idle_ttl if args.agent_idle_ttl is not None else saved.get("agent_idle_ttl"),
+            "enforce_agent_slots": args.enforce_agent_slots if args.enforce_agent_slots else saved.get("enforce_agent_slots", False),
         }
         stop_res = stop_server(force=args.force)
         if not stop_res.get("ok"):
@@ -1179,6 +1271,9 @@ def main(argv: list[str] | None = None) -> int:
             port=cfg["port"],
             backend=cfg["backend"],
             model_name=cfg["model_name"],
+            max_agent_slots=cfg["max_agent_slots"],
+            agent_idle_ttl=cfg["agent_idle_ttl"],
+            enforce_agent_slots=cfg["enforce_agent_slots"],
             foreground=False,
             wait=not args.no_wait,
             wait_timeout=args.wait_timeout,

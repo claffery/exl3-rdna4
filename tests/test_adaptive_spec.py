@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from exl3_rdna4.adaptive_spec import (
     AdaptiveSpeculativeController,
+    EngineProfile,
     PROFILES,
     read_amd_gpu_memory_mib,
 )
@@ -66,6 +67,41 @@ class AdaptiveSpecTests(unittest.TestCase):
         self.assertEqual(PROFILES["swarm6"].checkpoint_interval, 32768)
         self.assertEqual(PROFILES["swarm6"].moe_offload_per_layer_reserved, 34)
         self.assertEqual(PROFILES["swarm6"].moe_offload_pool_slots, 1536)
+
+    def test_max_agent_slots_values(self) -> None:
+        # Every profile must have max_agent_slots >= max_batch.
+        for name, profile in PROFILES.items():
+            self.assertGreaterEqual(
+                profile.max_agent_slots,
+                profile.max_batch,
+                f"profile {name!r}: max_agent_slots ({profile.max_agent_slots}) < max_batch ({profile.max_batch})",
+            )
+        # Explicit expected values.
+        self.assertEqual(PROFILES["balanced"].max_agent_slots, 12)
+        self.assertEqual(PROFILES["swarm6"].max_agent_slots, 12)
+        self.assertEqual(PROFILES["long"].max_agent_slots, 4)
+        self.assertEqual(PROFILES["max-context"].max_agent_slots, 2)
+        self.assertEqual(PROFILES["rtx4070ti-12g"].max_agent_slots, 6)
+
+    def test_engine_profile_default_max_agent_slots(self) -> None:
+        p = EngineProfile(
+            name="test",
+            description="test",
+            ctx=4096,
+            kv_bits=4,
+            mtp_depth=4,
+            max_batch=2,
+            draft_max_rows=8,
+            sparse_head=8192,
+            chunk_size=1024,
+            shared_chunk_size=256,
+            prefill_cooldown=1,
+            cpu_cache_mib=1024,
+            state_cache_mib=512,
+            checkpoint_interval=16384,
+            moe_fused_rows=512,
+        )
+        self.assertEqual(p.max_agent_slots, 12)
 
     def test_read_amd_gpu_memory_mib_from_mock_sysfs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -139,6 +175,7 @@ class AdaptiveSpecTests(unittest.TestCase):
         }
         for key in cross_backend_keys:
             self.assertIn(key, env)
+        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "0")
 
     def test_env_overrides_default_backend_includes_rocm_only_keys(self) -> None:
         profile = PROFILES["rtx4070ti-12g"]

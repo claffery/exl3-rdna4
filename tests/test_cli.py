@@ -432,5 +432,196 @@ class ChatAndProxyTests(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class AgentSlotsTests(unittest.TestCase):
+    def test_build_serve_command_with_agent_slots(self):
+        # Test default profile max_agent_slots
+        cmd = cli.build_serve_command("/models/qwen", profile="swarm6")
+        prof = PROFILES["swarm6"]
+        self.assertIn("--max-agent-slots", cmd)
+        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], str(prof.max_agent_slots))
+        self.assertNotIn("--agent-idle-ttl", cmd)
+        self.assertNotIn("--enforce-agent-slots", cmd)
+
+        # Test explicit max_agent_slots
+        cmd = cli.build_serve_command("/models/qwen", profile="swarm6", max_agent_slots=20)
+        self.assertEqual(cmd[cmd.index("--max-agent-slots") + 1], "20")
+
+        # Test agent_idle_ttl
+        cmd = cli.build_serve_command("/models/qwen", profile="swarm6", agent_idle_ttl=300.0)
+        self.assertIn("--agent-idle-ttl", cmd)
+        self.assertEqual(cmd[cmd.index("--agent-idle-ttl") + 1], "300.0")
+
+        # Test enforce_agent_slots
+        cmd = cli.build_serve_command("/models/qwen", profile="swarm6", enforce_agent_slots=True)
+        self.assertIn("--enforce-agent-slots", cmd)
+
+    def test_format_status_summary_with_agent_slots(self):
+        # Test normal status
+        info = {
+            "state": "RUNNING",
+            "url": "http://127.0.0.1:8081/v1",
+            "pid": 1234,
+            "uptime_s": 100.0,
+            "model": "test-model",
+            "profile": "swarm6",
+            "swarm_size": 6,
+            "ctx": 65536,
+            "kv_bits": 4,
+            "moe_offload": True,
+            "moe_policy": "hybrid_pin_lru",
+            "moe_budget_gib": 6.0,
+            "vram": {"vram_used_mib": 8000, "vram_total_mib": 16000},
+            "log_file": "/tmp/test.log",
+            "agent_slots": {
+                "total": 12,
+                "occupied": 9,
+                "processing": 2,
+                "warm": 7,
+                "available": 3,
+                "is_full": False,
+                "oversubscribed": 0
+            },
+            "slots_processing": 4,
+            "max_batch": 6
+        }
+        summary = cli.format_status_summary(info)
+        self.assertIn("Agent slots: 9/12 occupied (2 processing, 7 warm, 3 free)", summary)
+        self.assertNotIn("[FULL]", summary)
+        self.assertNotIn("[OVERSUBSCRIBED", summary)
+        self.assertIn("GPU batch:   4/6 processing", summary)
+
+        # Test full status
+        info["agent_slots"]["is_full"] = True
+        summary = cli.format_status_summary(info)
+        self.assertIn("Agent slots: 9/12 occupied (2 processing, 7 warm, 3 free) [FULL]", summary)
+
+        # Test oversubscribed status
+        info["agent_slots"]["is_full"] = False
+        info["agent_slots"]["oversubscribed"] = 2
+        summary = cli.format_status_summary(info)
+        self.assertIn("Agent slots: 9/12 occupied (2 processing, 7 warm, 3 free) [OVERSUBSCRIBED +2]", summary)
+
+    def test_gui_endpoints_with_agent_slots(self):
+        server = gui.create_server(host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Mock get_status to return agent_slots
+                mock_status = {
+                    "state": "RUNNING",
+                    "running": True,
+                    "healthy": True,
+                    "pid": 1234,
+                    "host": "127.0.0.1",
+                    "port": 8081,
+                    "url": "http://127.0.0.1:8081/v1",
+                    "model": "test-model",
+                    "profile": "swarm6",
+                    "swarm_size": 6,
+                    "ctx": 65536,
+                    "kv_bits": 4,
+                    "moe_offload": True,
+                    "moe_policy": "hybrid_pin_lru",
+                    "moe_budget_gib": 6.0,
+                    "backend": "rocm",
+                    "agent_slots": {
+                        "total": 12,
+                        "occupied": 9,
+                        "processing": 2,
+                        "warm": 7,
+                        "available": 3,
+                        "is_full": False,
+                        "oversubscribed": 0
+                    },
+                    "slots_processing": 4,
+                    "max_batch": 6,
+                    "max_agent_slots": 12,
+                    "uptime_s": 100.0,
+                    "started_at": 1000.0,
+                    "vram": {"vram_used_mib": 8000, "vram_total_mib": 16000},
+                    "log_file": "/tmp/test.log",
+                    "health": {},
+                    "saved": {}
+                }
+
+                with patch("exl3_rdna4.cli.get_status", return_value=mock_status):
+                    # Test GET /api/status
+                    with urlopen(f"{base}/api/status", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(data["agent_slots"]["total"], 12)
+                        self.assertEqual(data["agent_slots"]["occupied"], 9)
+
+                    # Test GET / (index page)
+                    with urlopen(f"{base}/", timeout=3) as resp:
+                        html = resp.read().decode("utf-8")
+                        self.assertIn("agent-slots-bar", html)
+
+                # Mock start_server to check forwarding
+                with patch("exl3_rdna4.cli.start_server", return_value={"ok": True}) as mock_start:
+                    req = Request(
+                        f"{base}/api/start",
+                        data=json.dumps({
+                            "model_dir": "/models/qwen",
+                            "profile": "swarm6",
+                            "max_agent_slots": 15,
+                            "agent_idle_ttl": 600.0,
+                            "enforce_agent_slots": True
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(data["ok"])
+
+                    # Verify forwarding
+                    mock_start.assert_called_once()
+                    call_args = mock_start.call_args
+                    self.assertEqual(call_args[1]["max_agent_slots"], 15)
+                    self.assertEqual(call_args[1]["agent_idle_ttl"], 600.0)
+                    self.assertTrue(call_args[1]["enforce_agent_slots"])
+
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_start_server_resolves_auto_backend_to_cuda(self) -> None:
+        fake_torch = unittest.mock.MagicMock()
+        fake_torch.version.cuda = "12.8"
+        fake_torch.version.hip = None
+
+        with patch.dict("sys.modules", {"torch": fake_torch}), \
+             patch("exl3_rdna4.cli.get_status", return_value={"running": False}), \
+             patch("exl3_rdna4.cli.subprocess.run") as mock_run:
+            mock_run.return_value = unittest.mock.MagicMock(returncode=0)
+            res = cli.start_server("/models/qwen", profile="balanced", backend="auto", foreground=True)
+
+        self.assertTrue(res["ok"])
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "0")
+        self.assertNotIn("EXL3_ROCM_FUSED_SHGATE", env)
+
+    def test_get_status_reconciles_vram_from_health_free_vram(self) -> None:
+        saved = {"pid": 12345, "host": "127.0.0.1", "port": 8081, "profile": "balanced"}
+        health = {"status": "ok", "free_vram_mib": 582}
+        with patch("exl3_rdna4.cli._load_state", return_value=saved), \
+             patch("exl3_rdna4.cli.is_pid_running", return_value=True), \
+             patch("exl3_rdna4.cli._probe_health", return_value=health), \
+             patch(
+                 "exl3_rdna4.cli.read_gpu_memory_mib",
+                 return_value={"vram_total_mib": 16376.0, "vram_used_mib": 2248.0, "vram_free_mib": 14128.0},
+             ):
+            st = cli.get_status()
+
+        self.assertEqual(st["vram"]["vram_free_mib"], 582.0)
+        self.assertEqual(st["vram"]["vram_used_mib"], 15794.0)
+
+
 if __name__ == "__main__":
     unittest.main()

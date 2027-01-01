@@ -65,6 +65,8 @@ _INDEX_HTML = """<!doctype html>
   .kv .v { font-size: 14px; margin-top: 2px; word-break: break-all; }
   .bar { height: 8px; background: #232834; border-radius: 999px; overflow: hidden; margin-top: 8px; }
   .bar > div { height: 100%; background: var(--accent); width: 0%; transition: width .25s ease; }
+  .bar-warning > div { background: var(--warn); }
+  .bar-danger > div { background: var(--off); }
   .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   input, select {
@@ -131,6 +133,13 @@ _INDEX_HTML = """<!doctype html>
       </div>
       <div class="bar"><div id="vram-bar"></div></div>
     </div>
+    <div style="margin-top:12px">
+      <div class="row" style="font-size:12px;color:var(--muted)">
+        <span>Agent Slots</span>
+        <span id="agent-slots-text">-</span>
+      </div>
+      <div class="bar" id="agent-slots-bar-wrap"><div id="agent-slots-bar"></div></div>
+    </div>
   </div>
 
   <div class="card">
@@ -144,6 +153,9 @@ _INDEX_HTML = """<!doctype html>
       <label>KV Bits<select id="f-kv"><option value="">default</option><option value="2">Q2</option><option value="3">Q3</option><option value="4">Q4</option><option value="8">Q8</option><option value="16">FP16</option></select></label>
       <label>MoE Policy<input id="f-moe-policy" placeholder="none / hybrid_pin_lru"></label>
       <label>MoE VRAM Budget (GiB)<input id="f-moe-budget" type="number" step="0.25" placeholder="default" min="0"></label>
+      <label>Max Agent Slots<input id="f-agent-slots" type="number" placeholder="profile default" min="1"></label>
+      <label>Agent Idle TTL (s)<input id="f-agent-ttl" type="number" placeholder="180" min="1"></label>
+      <label>Enforce Agent Cap<select id="f-enforce-agents"><option value="false">report-only</option><option value="true">enforce (429)</option></select></label>
     </div>
     <div class="row" style="margin-top:12px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -200,6 +212,9 @@ function payloadFromForm() {
     kv_bits: num($("f-kv").value),
     moe_policy: $("f-moe-policy").value.trim() || null,
     moe_budget_gib: num($("f-moe-budget").value),
+    max_agent_slots: num($("f-agent-slots").value),
+    agent_idle_ttl: num($("f-agent-ttl").value),
+    enforce_agent_slots: $("f-enforce-agents").value === "true",
   };
 }
 
@@ -257,6 +272,21 @@ async function refreshStatus() {
   } else {
     $("vram-text").textContent = "-";
     $("vram-bar").style.width = "0%";
+  }
+
+  const a = s.agent_slots;
+  if (a && a.total) {
+    const pct = Math.min(100, Math.max(0, (a.occupied / a.total) * 100));
+    let status = `${a.occupied} / ${a.total} occupied (${a.processing} processing, ${a.warm} warm, ${a.available} free)`;
+    if (a.oversubscribed > 0) status += ` [OVERSUBSCRIBED +${a.oversubscribed}]`;
+    else if (a.is_full) status += ` [FULL]`;
+    $("agent-slots-text").textContent = status;
+    $("agent-slots-bar").style.width = `${pct}%`;
+    $("agent-slots-bar-wrap").className = a.oversubscribed > 0 ? "bar bar-danger" : (a.is_full ? "bar bar-warning" : "bar");
+  } else {
+    $("agent-slots-text").textContent = "-";
+    $("agent-slots-bar").style.width = "0%";
+    $("agent-slots-bar-wrap").className = "bar";
   }
 
   if (!$("f-model").value && s.model_dir) $("f-model").value = s.model_dir;
@@ -532,6 +562,9 @@ class GuiHandler(BaseHTTPRequestHandler):
                 moe_budget_gib = _opt_float(body.get("moe_budget_gib"), "moe_budget_gib")
                 backend = _opt_str(body.get("backend"), "backend") or "auto"
                 model_name = _opt_str(body.get("model_name"), "model_name")
+                max_agent_slots = _opt_int(body.get("max_agent_slots"), "max_agent_slots")
+                agent_idle_ttl = _opt_float(body.get("agent_idle_ttl"), "agent_idle_ttl")
+                enforce_agent_slots = bool(body.get("enforce_agent_slots", False))
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -548,6 +581,9 @@ class GuiHandler(BaseHTTPRequestHandler):
                 port=port,
                 backend=backend,
                 model_name=model_name,
+                max_agent_slots=max_agent_slots,
+                agent_idle_ttl=agent_idle_ttl,
+                enforce_agent_slots=enforce_agent_slots,
                 foreground=False,
                 wait=False,
             )

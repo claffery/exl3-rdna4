@@ -25,6 +25,16 @@ import urllib.parse
 import uuid
 
 from .adaptive_spec import AdaptiveSpeculativeController
+from .agent_slots import (
+    AgentSlotTracker,
+    AgentSlotsFullError,
+    DEFAULT_AGENT_IDLE_TTL_S,
+    DEFAULT_AGENT_SLOTS,
+    chat_prefix_hashes,
+    extract_explicit_agent_id,
+    extract_release_flag,
+    text_prefix_hashes,
+)
 from .tool_parser import (
     QwenStreamParser,
     build_qwen_segments,
@@ -83,16 +93,18 @@ _SERVICE_STATUS = {
 
 def validate_model(path: Path) -> None:
     files = {p.name: p for p in path.iterdir()}
-    if files.keys() != _DATA_FILES or any(p.is_symlink() or not p.is_file() for p in files.values()):
-        raise ValueError("expected the seven regular data files of the staged Qwen4 EXL3 checkpoint")
+    required = {"config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"}
+    if not required.issubset(files.keys()) or any(files[name].is_symlink() or not files[name].is_file() for name in required):
+        raise ValueError("expected config.json, tokenizer files, and model.safetensors.index.json in model directory")
     config = json.loads(files["config.json"].read_text())
-    shards = json.loads(files["model.safetensors.index.json"].read_text())["weight_map"]
+    shards = set(json.loads(files["model.safetensors.index.json"].read_text())["weight_map"].values())
     if (
-        config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]
+        not shards
+        or not shards.issubset(files.keys())
+        or any(files[name].is_symlink() or not files[name].is_file() for name in shards)
         or config.get("quantization_config", {}).get("quant_method") != "exl3"
-        or set(shards.values()) != {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
     ):
-        raise ValueError("unexpected model architecture, quantization or shards")
+        raise ValueError("unexpected model quantization or missing EXL3 safetensors shards")
 
 
 def read_free_vram_mib() -> int | None:
@@ -171,6 +183,8 @@ class RequestState:
     time_prefill: float = 0.0
     time_generate: float = 0.0
     error: Exception | None = None
+    ram_restored: bool = False
+    ssd_restored: bool = False
 
 
 class RequestHandle:
@@ -192,6 +206,8 @@ class RequestHandle:
         self.return_top_tokens = max(0, int(return_top_tokens))
         self.cancelled = False
         self.finished = False
+        self.agent_id: str | None = None
+        self._agent_released: bool = False
 
 
 def _read_proc_io_write_bytes() -> int:
@@ -342,6 +358,10 @@ class ContinuousBatchEngine:
         adaptive_draft_rows: bool | None = None,
         draft_max_rows: int | None = None,
         spec_disable_at_batch: int = 0,
+        max_agent_slots: int | None = None,
+        agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
+        enforce_agent_slots: bool = False,
+        agent_clock: Any = None,
     ) -> None:
         self.generator = generator
         self.tokenizer = tokenizer
@@ -423,8 +443,36 @@ class ContinuousBatchEngine:
         self._last_alloc_disk_pages: int = int(init_stats.get("alloc_disk_pages", 0) or 0)
         self._startup_proc_write_bytes: int = _read_proc_io_write_bytes()
         self._closed = False
+        resolved_max_agent_slots = int(max_agent_slots) if (max_agent_slots is not None and int(max_agent_slots) > 0) else max(self.max_batch_size, DEFAULT_AGENT_SLOTS)
+        tracker_kwargs: dict[str, Any] = {}
+        if agent_clock is not None:
+            tracker_kwargs["clock"] = agent_clock
+        self.agent_slots = AgentSlotTracker(
+            max_slots=resolved_max_agent_slots,
+            idle_ttl_s=agent_idle_ttl_s,
+            enforce=enforce_agent_slots,
+            **tracker_kwargs,
+        )
         self._thread = threading.Thread(target=self._loop, name="exl3-gen-loop", daemon=True)
         self._thread.start()
+
+    @property
+    def max_agent_slots(self) -> int:
+        return self.agent_slots.max_slots
+
+    @property
+    def agent_idle_ttl_s(self) -> float:
+        return self.agent_slots.idle_ttl_s
+
+    @property
+    def enforce_agent_slots(self) -> bool:
+        return self.agent_slots.enforce
+
+    def agent_slots_summary(self) -> dict[str, Any]:
+        return self.agent_slots.summary()
+
+    def agent_slots_snapshot(self) -> dict[str, Any]:
+        return self.agent_slots.snapshot()
 
     @classmethod
     def load(
@@ -455,6 +503,9 @@ class ContinuousBatchEngine:
         min_free_vram_mib: int = 300,
         spec_disable_at_batch: int = 0,
         vision_pinned: bool = False,
+        max_agent_slots: int = 0,
+        agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
+        enforce_agent_slots: bool = False,
     ) -> "ContinuousBatchEngine":
         validate_model(model_dir)
         use_offload = bool(moe_offload_policy and moe_offload_policy.lower() not in ("none", "resident", "off"))
@@ -470,8 +521,16 @@ class ContinuousBatchEngine:
         from exllamav3.model.model import Model
         from exllamav3.tokenizer.tokenizer import Tokenizer
 
-        if not torch.version.hip or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1201"):
-            raise RuntimeError("exl3-rdna4-server requires the gfx1201 ROCm runtime")
+        if not torch.cuda.is_available():
+            raise RuntimeError("exl3-rdna4-server requires a ROCm or CUDA GPU runtime")
+        if torch.version.hip:
+            arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+            if not arch.startswith("gfx1201"):
+                raise RuntimeError(f"exl3-rdna4-server ROCm runtime expects gfx1201 (found {arch or 'unknown'})")
+        else:
+            # NVIDIA CUDA uses CUDA Graph capture in BC_GatedDeltaNetSplit::run_bszN;
+            # keep fused op3+conv1d opt-in on CUDA until a wheel with graph->record_param is installed.
+            os.environ.setdefault("EXL3_ROCM_GDN_FUSE_OP3", "0")
 
         config = Config.from_directory(str(model_dir))
         config.infer_params.ngram_stream_from_disk = not engram_ram
@@ -583,7 +642,48 @@ class ContinuousBatchEngine:
             if draft_model is not None
             else {}
         )
+        if os.name == "nt" and (cpu_cache_mib > 0 or state_mib > 0):
+            try:
+                import ctypes
+
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+
+                ms = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                    avail_commit_mib = max(0, int(ms.ullAvailPageFile // MIB) - 1536)
+                    requested_mib = max(0, cpu_cache_mib) + max(0, state_mib)
+                    if requested_mib > avail_commit_mib:
+                        new_state = (
+                            min(state_mib, max(256, avail_commit_mib // 3))
+                            if avail_commit_mib >= 256
+                            else min(state_mib, avail_commit_mib)
+                        )
+                        new_cpu = max(0, min(cpu_cache_mib, avail_commit_mib - new_state))
+                        print(
+                            f"Windows commit charge low ({ms.ullAvailPageFile // MIB} MiB free); "
+                            f"clamping cpu_cache_mib {cpu_cache_mib}->{new_cpu}, state_mib {state_mib}->{new_state}",
+                            flush=True,
+                        )
+                        cpu_cache_mib = new_cpu
+                        state_mib = new_state
+            except Exception:
+                pass
         tiers = {"cpu_cache_size": cpu_cache_mib * MIB} if cpu_cache_mib > 0 else {}
+        if max_agent_slots <= 0:
+            resolved_max_agent_slots = max(max_batch, DEFAULT_AGENT_SLOTS) if cpu_cache_mib > 0 else max_batch
+        else:
+            resolved_max_agent_slots = max_agent_slots
         sched = {}
         if shared_chunk > 0:
             sched["shared_chunk_size"] = shared_chunk
@@ -639,6 +739,9 @@ class ContinuousBatchEngine:
             adaptive_draft_rows=adaptive_draft_rows,
             draft_max_rows=draft_max_rows,
             spec_disable_at_batch=spec_disable_at_batch,
+            max_agent_slots=resolved_max_agent_slots,
+            agent_idle_ttl_s=agent_idle_ttl_s,
+            enforce_agent_slots=enforce_agent_slots,
         )
 
         print("Warming up continuous-batching engine…", flush=True)
@@ -866,6 +969,7 @@ class ContinuousBatchEngine:
         embeddings: list | None = None,
         return_probs: bool = False,
         return_top_tokens: int = 0,
+        agent_id: str | None = None,
     ) -> RequestHandle:
         prompt_tokens = self.count(prompt)
         if prompt_tokens + max_tokens + 1 > self.ctx:
@@ -926,6 +1030,7 @@ class ContinuousBatchEngine:
             return_probs=return_probs,
             return_top_tokens=return_top_tokens,
         )
+        handle.agent_id = agent_id
         with self._cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
@@ -936,6 +1041,8 @@ class ContinuousBatchEngine:
                     self._slots[i] = handle
                     handle.slot_id = i
                     break
+            if agent_id is not None:
+                self.agent_slots.attach_slot(agent_id, handle.slot_id)
             self._pending_submit.append(handle)
             self._cond.notify()
         return handle
@@ -951,14 +1058,19 @@ class ContinuousBatchEngine:
     def close(self) -> None:
         with self._cond:
             self._closed = True
-            for h in self._pending_submit:
+            pending = list(self._pending_submit)
+            self._pending_submit.clear()
+            for h in pending:
                 h.cancelled = True
                 h.finished = True
-                if h.slot_id is not None and self._slots[h.slot_id] is h:
-                    self._slots[h.slot_id] = None
+                slot_id = h.slot_id
+                if slot_id is not None and self._slots[slot_id] is h:
+                    self._slots[slot_id] = None
                     h.slot_id = None
+                if h.agent_id is not None and not h._agent_released:
+                    h._agent_released = True
+                    self.agent_slots.finish_request(h.agent_id, slot_id=slot_id)
                 h.queue.put(None)
-            self._pending_submit.clear()
             for h in self._active_jobs.values():
                 h.cancelled = True
                 self._pending_cancel.append(h)
@@ -997,9 +1109,21 @@ class ContinuousBatchEngine:
 
     def _finish_handle(self, handle: RequestHandle) -> None:
         with self._cond:
-            if handle.slot_id is not None and self._slots[handle.slot_id] is handle:
-                self._slots[handle.slot_id] = None
+            slot_id = handle.slot_id
+            if slot_id is not None and self._slots[slot_id] is handle:
+                self._slots[slot_id] = None
                 handle.slot_id = None
+        if handle.agent_id is not None and not handle._agent_released:
+            handle._agent_released = True
+            self.agent_slots.finish_request(
+                handle.agent_id,
+                slot_id=slot_id,
+                prompt_tokens=handle.state.prompt_tokens,
+                decoded_tokens=handle.state.decoded_tokens,
+                cached_tokens=handle.state.cached_tokens,
+                ram_restored=handle.state.ram_restored,
+                ssd_restored=handle.state.ssd_restored,
+            )
         handle.finished = True
         handle.queue.put(None)
 
@@ -1222,6 +1346,7 @@ class ContinuousBatchEngine:
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
             "memory": read_memory_telemetry(),
+            "agent_slots": self.agent_slots_summary(),
         }
 
     def metrics_prometheus(self) -> str:
@@ -1296,6 +1421,23 @@ class ContinuousBatchEngine:
                 f"exl3:moe_predictor_dropped_batches {ovh['dropped_batches']}",
                 "# TYPE exl3:ssd_bytes_written_total counter",
                 f"exl3:ssd_bytes_written_total {ssd['total_ssd_bytes_written']}",
+            ]
+        )
+        agent_summary = self.agent_slots_summary()
+        lines.extend(
+            [
+                "# TYPE exl3:agent_slots_total gauge",
+                f"exl3:agent_slots_total {agent_summary.get('total', 0)}",
+                "# TYPE exl3:agent_slots_occupied gauge",
+                f"exl3:agent_slots_occupied {agent_summary.get('occupied', 0)}",
+                "# TYPE exl3:agent_slots_processing gauge",
+                f"exl3:agent_slots_processing {agent_summary.get('processing', 0)}",
+                "# TYPE exl3:agent_slots_warm gauge",
+                f"exl3:agent_slots_warm {agent_summary.get('warm', 0)}",
+                "# TYPE exl3:agent_slots_available gauge",
+                f"exl3:agent_slots_available {agent_summary.get('available', 0)}",
+                "# TYPE exl3:agent_slots_oversubscribed gauge",
+                f"exl3:agent_slots_oversubscribed {agent_summary.get('oversubscribed', 0)}",
             ]
         )
         return "\n".join(lines) + "\n"
@@ -1555,6 +1697,10 @@ class ContinuousBatchEngine:
                             tier_inc = 1
                         if int(event.get("ssd_pages_restored", 0) or 0) > 0:
                             disk_inc = 1
+                    if tier_inc > 0:
+                        st.ram_restored = True
+                    if disk_inc > 0:
+                        st.ssd_restored = True
                     uncached_prefill_ms = t_prefill * 1000.0
                     ttft_ms = (t_queue_wait + t_cache_restore + t_prefill) * 1000.0
                     with self._cond:
@@ -2104,10 +2250,20 @@ def make_server(
             if origin and self._is_loopback_origin(origin):
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type, X-Agent-Id, X-Session-Id, X-Agent-Release",
+                )
+                self.send_header("Access-Control-Expose-Headers", "X-Agent-Id")
 
-        def respond(self, status: int, data, content_type: str = "application/json; charset=utf-8"):
+        def respond(
+            self,
+            status: int,
+            data,
+            content_type: str = "application/json; charset=utf-8",
+            extra_headers: dict[str, str] | None = None,
+        ):
             if isinstance(data, (dict, list)):
                 data = json.dumps(data).encode()
             elif isinstance(data, str):
@@ -2118,6 +2274,9 @@ def make_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self._send_cors_headers()
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
@@ -2130,6 +2289,20 @@ def make_server(
                         "type": "server_error" if status >= 500 else "invalid_request_error",
                     }
                 },
+            )
+
+        def _respond_agent_slots_full(self, exc: AgentSlotsFullError):
+            self.respond(
+                429,
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "rate_limit_error",
+                        "code": "agent_slots_full",
+                        "agent_slots": exc.summary,
+                    }
+                },
+                extra_headers={"Retry-After": str(max(1, int(math.ceil(exc.retry_after_s))))},
             )
 
         def local(self) -> bool:
@@ -2160,6 +2333,7 @@ def make_server(
             req_path = self.path.split("?", 1)[0]
             if req_path == "/health":
                 active = eng.active_requests
+                agent_summary = eng.agent_slots_summary()
                 payload = {
                     "status": "ok",
                     "model": MODEL_ID,
@@ -2170,6 +2344,12 @@ def make_server(
                     "slots_processing": active,
                     "slots_idle": max(0, eng.max_batch_size - active),
                     "free_vram_mib": eng.free_vram_mib(),
+                    "agent_slots_total": agent_summary["total"],
+                    "agent_slots_occupied": agent_summary["occupied"],
+                    "agent_slots_processing": agent_summary["processing"],
+                    "agent_slots_warm": agent_summary["warm"],
+                    "agent_slots_available": agent_summary["available"],
+                    "agent_slots": agent_summary,
                 }
                 if getattr(eng, "moe_shadow", None) is not None:
                     payload["moe_shadow"] = {
@@ -2197,8 +2377,13 @@ def make_server(
                         "model_id": MODEL_ID,
                         "engine": "exl3-rocm",
                         "mtp": eng.mtp,
+                        "max_agent_slots": eng.max_agent_slots,
+                        "agent_idle_ttl_s": eng.agent_idle_ttl_s,
+                        "enforce_agent_slots": eng.enforce_agent_slots,
                     },
                 )
+            elif req_path == "/v1/agents":
+                self.respond(200, eng.agent_slots_snapshot())
             elif req_path == "/v1/exl3/telemetry":
                 self.respond(200, eng.exl3_telemetry())
             elif req_path == "/v1/moe/shadow":
@@ -2286,6 +2471,50 @@ def make_server(
             if not self.local():
                 return
             req_path = self.path.split("?", 1)[0]
+            if req_path in ("/v1/agents", "/v1/agents/acquire"):
+                eng = self.server.engine
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.error(400, "invalid Content-Length")
+                if size < 0 or size > MAX_BODY:
+                    return self.error(413, f"request body must be between 0 bytes and {MAX_BODY} bytes")
+                if size == 0:
+                    body = {}
+                else:
+                    if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
+                        return self.error(415, "send application/json with Content-Length")
+                    try:
+                        body = json.loads(self.rfile.read(size))
+                    except (ValueError, RecursionError):
+                        return self.error(400, "invalid JSON request")
+                    except TimeoutError:
+                        return self.error(408, "request body timed out")
+                if not isinstance(body, dict):
+                    return self.error(400, "body must be a JSON object")
+                agent_id = body.get("agent_id")
+                if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip()):
+                    return self.error(400, "agent_id must be a non-empty string")
+                ttl_s = body.get("ttl_s")
+                if ttl_s is not None and (not isinstance(ttl_s, (int, float)) or isinstance(ttl_s, bool) or ttl_s <= 0):
+                    return self.error(400, "ttl_s must be a positive number")
+                metadata = body.get("metadata")
+                if metadata is not None and not isinstance(metadata, dict):
+                    return self.error(400, "metadata must be an object")
+                try:
+                    agent, created = eng.agent_slots.acquire(agent_id, ttl_s=ttl_s, metadata=metadata)
+                except AgentSlotsFullError as exc:
+                    return self._respond_agent_slots_full(exc)
+                return self.respond(
+                    200,
+                    {
+                        "agent_id": agent["agent_id"],
+                        "created": created,
+                        "agent": agent,
+                        "agent_slots": eng.agent_slots_summary(),
+                    },
+                    extra_headers={"X-Agent-Id": agent["agent_id"]},
+                )
             if req_path not in ("/v1/chat/completions", "/v1/completions"):
                 return self.error(404, "not found")
             if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
@@ -2312,19 +2541,40 @@ def make_server(
                         allowed_models=allowed_models,
                         max_batch_size=eng.max_batch_size,
                     )
+                explicit_id, id_source = extract_explicit_agent_id(self.headers, raw_data)
+                release_on_finish = extract_release_flag(self.headers, raw_data)
+                if explicit_id is None:
+                    if req_path == "/v1/completions":
+                        prefix_hashes, min_prefix_len = text_prefix_hashes(raw_data.get("prompt"))
+                    else:
+                        prefix_hashes, min_prefix_len = chat_prefix_hashes(raw_data.get("messages") or [])
+                else:
+                    prefix_hashes, min_prefix_len = [], 1
             except (ValueError, RecursionError) as exc:
                 message = str(exc) if type(exc) is ValueError else "invalid JSON request"
                 return self.error(400, message)
             except TimeoutError:
                 return self.error(408, "request body timed out")
 
-            if req_path == "/v1/completions":
-                self._handle_legacy_completions(eng, req)
-            else:
-                self._handle_chat_completions(eng, req)
+            try:
+                agent_id = eng.agent_slots.begin_request(
+                    explicit_id=explicit_id,
+                    identity_source=id_source,
+                    prefix_hashes=prefix_hashes,
+                    min_prefix_len=min_prefix_len,
+                    release_on_finish=release_on_finish,
+                )
+            except AgentSlotsFullError as exc:
+                return self._respond_agent_slots_full(exc)
 
-        def _handle_legacy_completions(self, eng, req: dict):
+            if req_path == "/v1/completions":
+                self._handle_legacy_completions(eng, req, agent_id=agent_id)
+            else:
+                self._handle_chat_completions(eng, req, agent_id=agent_id)
+
+        def _handle_legacy_completions(self, eng, req: dict, agent_id: str | None = None):
             started = False
+            submitted = False
             handles: list[RequestHandle] = []
             start_time = time.perf_counter()
             try:
@@ -2347,8 +2597,10 @@ def make_server(
                             stop=req["stop"],
                             return_probs=(req["logprobs"] is not None),
                             return_top_tokens=(req["logprobs"] or 0),
+                            agent_id=agent_id if i == 0 else None,
                         )
                     )
+                    submitted = True
                 base = {"id": "cmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": req["model"]}
 
                 if req["stream"]:
@@ -2357,6 +2609,8 @@ def make_server(
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
+                    if agent_id is not None:
+                        self.send_header("X-Agent-Id", agent_id)
                     self._send_cors_headers()
                     self.end_headers()
                     started = True
@@ -2453,6 +2707,7 @@ def make_server(
                             "choices": choices,
                             "usage": _usage_dict_multi([h.state for h in handles]),
                         },
+                        extra_headers={"X-Agent-Id": agent_id} if agent_id is not None else None,
                     )
             except (ConnectionError, socket.timeout):
                 self.close_connection = True
@@ -2478,9 +2733,12 @@ def make_server(
                 for h in handles:
                     if not h.finished:
                         eng.cancel(h)
+                if agent_id is not None and not submitted:
+                    eng.agent_slots.finish_request(agent_id)
 
-        def _handle_chat_completions(self, eng, req: dict):
+        def _handle_chat_completions(self, eng, req: dict, agent_id: str | None = None):
             started = False
+            submitted = False
             handles: list[RequestHandle] = []
             start_time = time.perf_counter()
             try:
@@ -2520,8 +2778,11 @@ def make_server(
                             embeddings=embeddings,
                             return_probs=req["logprobs"],
                             return_top_tokens=req["top_logprobs"],
+                            agent_id=agent_id if i == 0 else None,
                         )
                     )
+                    if i == 0:
+                        submitted = True
                 base = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": req["model"]}
 
                 if req["stream"]:
@@ -2531,6 +2792,8 @@ def make_server(
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
+                    if agent_id is not None:
+                        self.send_header("X-Agent-Id", agent_id)
                     self._send_cors_headers()
                     self.end_headers()
                     started = True
@@ -2659,6 +2922,7 @@ def make_server(
                             "choices": choices,
                             "usage": _usage_dict_multi([h.state for h in handles]),
                         },
+                        extra_headers={"X-Agent-Id": agent_id} if agent_id is not None else None,
                     )
 
                 if request_metrics:
@@ -2703,6 +2967,31 @@ def make_server(
                 for h in handles:
                     if not h.finished:
                         eng.cancel(h)
+                if agent_id is not None and not submitted:
+                    eng.agent_slots.finish_request(agent_id)
+
+        def do_DELETE(self):
+            if not self.local():
+                return
+            eng = self.server.engine
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path.startswith("/v1/agents/"):
+                agent_id = urllib.parse.unquote(req_path[len("/v1/agents/"):]).strip()
+                if not agent_id:
+                    return self.error(400, "agent_id is required")
+                found, deferred = eng.agent_slots.release(agent_id)
+                if not found:
+                    return self.error(404, f"agent not found: {agent_id}")
+                return self.respond(
+                    200,
+                    {
+                        "released": True,
+                        "deferred": deferred,
+                        "agent_id": agent_id,
+                        "agent_slots": eng.agent_slots_summary(),
+                    },
+                )
+            self.error(404, "not found")
 
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -2772,6 +3061,23 @@ def main() -> int:
         default=[],
         help="Optional extra model ID alias(es), repeatable or comma-separated",
     )
+    ap.add_argument(
+        "--max-agent-slots",
+        type=int,
+        default=0,
+        help="Max logical agent slots to report/enforce (0 = auto: 12 with RAM cache, else max_batch)",
+    )
+    ap.add_argument(
+        "--agent-idle-ttl",
+        type=float,
+        default=DEFAULT_AGENT_IDLE_TTL_S,
+        help="Seconds an idle warm agent retains its agent slot before expiring",
+    )
+    ap.add_argument(
+        "--enforce-agent-slots",
+        action="store_true",
+        help="Reject new agents with HTTP 429 when all agent slots are occupied",
+    )
     args = ap.parse_args()
 
     model_aliases: list[str] = []
@@ -2827,6 +3133,9 @@ def main() -> int:
             min_free_vram_mib=args.min_free_vram_mib,
             spec_disable_at_batch=args.spec_disable_at_batch,
             vision_pinned=args.vision_pinned,
+            max_agent_slots=args.max_agent_slots,
+            agent_idle_ttl_s=args.agent_idle_ttl,
+            enforce_agent_slots=args.enforce_agent_slots,
         )
         server.engine = engine
         server.server_activate()
@@ -2837,7 +3146,8 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _stop)
         print(
             f"exl3-rdna4 server ready: http://127.0.0.1:{args.port}/ "
-            f"(ctx={args.ctx}, max_batch={args.max_batch}, mtp={args.mtp})",
+            f"(ctx={args.ctx}, max_batch={args.max_batch}, "
+            f"max_agent_slots={engine.max_agent_slots}, mtp={args.mtp})",
             flush=True,
         )
         try:

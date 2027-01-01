@@ -37,11 +37,12 @@ class EngineProfile:
     moe_offload_pool_slots: int | None = None
     moe_offload_per_layer_reserved: int = 0
     spec_disable_at_batch: int = 0
+    max_agent_slots: int = 12
 
     def env_overrides(self, backend: str = "auto") -> dict[str, str]:
         """Return recommended ExLlamaV3 RDNA 4 environment variables for this profile."""
         env = {
-            "EXL3_ROCM_GDN_FUSE_OP3": "1",
+            "EXL3_ROCM_GDN_FUSE_OP3": "0" if backend == "cuda" else "1",
             "EXL3_QSA_COMPACT_RAW_K": "1" if self.qsa_compact_raw_k else "0",
             "EXL3_QSA_SHARED_SINGLE_SEQ": "1" if self.qsa_shared_single_seq else "0",
             "EXL3_MOE_FUSED_ROWS": str(self.moe_fused_rows),
@@ -80,6 +81,7 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=1536,
         checkpoint_interval=16384,
         moe_fused_rows=512,
+        max_agent_slots=12,
     ),
     "swarm6": EngineProfile(
         name="swarm6",
@@ -102,6 +104,7 @@ PROFILES: dict[str, EngineProfile] = {
         moe_offload_pool_slots=1536,
         moe_offload_per_layer_reserved=34,
         spec_disable_at_batch=0,
+        max_agent_slots=12,
     ),
     "long": EngineProfile(
         name="long",
@@ -119,6 +122,7 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=1536,
         checkpoint_interval=32768,
         moe_fused_rows=512,
+        max_agent_slots=4,
     ),
     "max-context": EngineProfile(
         name="max-context",
@@ -136,6 +140,7 @@ PROFILES: dict[str, EngineProfile] = {
         state_cache_mib=2048,
         checkpoint_interval=32768,
         moe_fused_rows=512,
+        max_agent_slots=2,
     ),
     "rtx4070ti-12g": EngineProfile(
         name="rtx4070ti-12g",
@@ -161,6 +166,7 @@ PROFILES: dict[str, EngineProfile] = {
         moe_offload_pool_slots=1024,
         moe_offload_per_layer_reserved=20,
         spec_disable_at_batch=0,
+        max_agent_slots=6,
     ),
 }
 

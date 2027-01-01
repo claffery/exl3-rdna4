@@ -175,7 +175,7 @@ class AdaptiveSpecTests(unittest.TestCase):
         }
         for key in cross_backend_keys:
             self.assertIn(key, env)
-        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "0")
+        self.assertEqual(env["EXL3_ROCM_GDN_FUSE_OP3"], "1")
 
     def test_env_overrides_default_backend_includes_rocm_only_keys(self) -> None:
         profile = PROFILES["rtx4070ti-12g"]

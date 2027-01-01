@@ -529,8 +529,9 @@ class ContinuousBatchEngine:
                 raise RuntimeError(f"exl3-rdna4-server ROCm runtime expects gfx1201 (found {arch or 'unknown'})")
         else:
             # NVIDIA CUDA uses CUDA Graph capture in BC_GatedDeltaNetSplit::run_bszN;
-            # keep fused op3+conv1d opt-in on CUDA until a wheel with graph->record_param is installed.
-            os.environ.setdefault("EXL3_ROCM_GDN_FUSE_OP3", "0")
+            # patch 0008 records GP_conv1d_state/GP_conv1d_slots (verified on sm_89).
+            # Set EXL3_ROCM_GDN_FUSE_OP3=0 to opt out if using an older wheel.
+            os.environ.setdefault("EXL3_ROCM_GDN_FUSE_OP3", "1")
 
         config = Config.from_directory(str(model_dir))
         config.infer_params.ngram_stream_from_disk = not engram_ram

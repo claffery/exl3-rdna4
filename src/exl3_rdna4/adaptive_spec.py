@@ -44,7 +44,7 @@ class EngineProfile:
     def env_overrides(self, backend: str = "auto") -> dict[str, str]:
         """Return recommended ExLlamaV3 RDNA 4 environment variables for this profile."""
         env = {
-            "EXL3_ROCM_GDN_FUSE_OP3": "0" if backend == "cuda" else "1",
+            "EXL3_ROCM_GDN_FUSE_OP3": "1",
             "EXL3_QSA_COMPACT_RAW_K": "1" if self.qsa_compact_raw_k else "0",
             "EXL3_QSA_SHARED_SINGLE_SEQ": "1" if self.qsa_shared_single_seq else "0",
             "EXL3_MOE_FUSED_ROWS": str(self.moe_fused_rows),

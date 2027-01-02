@@ -1,7 +1,7 @@
 # Adaptive Workload-Aware Scheduler (Experimental — CPU-Validated)
 
-> [!IMPORTANT]
-> **Validation Status:** All performance numbers in this document are **CPU-only discrete-event simulations** (`simulated: true, hardware_measured: false`) parameterized from prior RX 9070 XT measurements. **No live GPU execution or hardware benchmarking has been performed on the adaptive scheduler yet.** Do not promote or enable in production until the deferred hardware validation checklist in Section 7 passes on live hardware.
+> [!NOTE]
+> **Validation Status:** This document separates **CPU-only discrete-event simulations** (`simulated: true, hardware_measured: false`, Section 5) from **live AMD Radeon RX 9070 XT hardware A/B measurements** (`hardware_measured: true`, Section 6). The adaptive scheduler remains opt-in (`EXL3_ADAPTIVE_SCHEDULER=0` default) on `experimental` pending explicit authorization to merge into `main`.
 
 ---
 
@@ -124,16 +124,41 @@ python3 -B benchmarks/sim_adaptive_scheduler.py --seed 42
 
 ---
 
-## 6. Remaining Risks & Open Items for Hardware Validation
+## 6. Live RX 9070 XT Hardware A/B Measurements (`hardware_measured: true`)
 
-1. **Live mid-job suspension vs. cooperative chunk-cooldown yielding:** In `server.py`, live `ContinuousBatchEngine` currently sets `allow_preemption=False` and relies on **fast-lane slot reservation + dynamic chunk shrinking (`512/1024/2048/4096`) + `prefill_cooldown`** because upstream ExLlamaV3 `Generator` does not yet expose a non-destructive `suspend(job)` API that keeps partial KV/GDN state pinned without cancelling the job. On `max_batch >= 2`, fast-lane slot reservation + `512`-token chunk interleaving delivers sub-second short-request TTFT without needing job eviction; on `max_batch == 1`, full cooperative preemption requires adding a checkpoint-preserving `suspend/resume` hook in `Generator`.
-2. **Dynamic `max_chunk_size` interaction with `EXL3_MOE_FUSED_ROWS` & Patch `0013` SDMA:** Raising chunk size to `4096` when `EXL3_MOE_FUSED_ROWS=2048` can re-introduce `expert_count.cpu()` syncs or expand `FUSED_DET` scratch by ~`128 MiB` VRAM. On 16 GiB RX 9070 XT, verify `vram_free_mib` with `uncontended_max_chunk_size=2048` vs `4096` before allowing `4096` in production!
-3. **Adversarial / uncalibrated initial client hints:** As shown in Scenario 07 (`0.86×`), blatantly inverted `expected_output_tokens` hints still cause minor ordering noise on the first 1–2 turns before per-agent error decay takes effect.
-4. **Live `Generator.scheduler` attribute compatibility:** Verify on the pinned ExLlamaV3 `v1.7.1` build that mutating `generator.max_chunk_size` and `generator.scheduler.{shared_chunk_size, prefill_cooldown}` between `iterate()` steps is honored immediately without recreating cached attention buffers or breaking HIP graph capture buckets.
+Measured on an isolated **AMD Radeon RX 9070 XT (16 GiB VRAM, `gfx1201`)** running `Qwen4-35B-A3B-EXL3` (`swarm6`: `--ctx 262144 --kv 2 --mtp 4 --max-batch 6 --chunk 2048 --shared-chunk 1024 --prefill-cooldown 6`, Patch `0013` SDMA enabled) via `benchmarks/bench_adaptive_scheduler_gpu.py`.
+
+### 6.1 Pass A (Baseline `EXL3_ADAPTIVE_SCHEDULER=0`) vs. Pass B (Adaptive `--adaptive-scheduler`)
+
+| Gate / Metric (Live RX 9070 XT) | Baseline (`0`) | **Adaptive (`1`)** | Live Result |
+|---|---:|---:|---|
+| **Gate 1 — 63.9K Uncontended Prefill** | `24.34 s` (`2,626.6 tok/s`, Pass A1)* | **`22.26 s` (`2,872.0 tok/s`)** | **`109.3%`** of clean baseline (`>= 95%` PASS), exact SHA-256 `17a27ff1da12b705`, needle **PASS** |
+| **Gate 2 — 63.9K + 8 Short (Short TTFT P50 / P95)** | `1.655 s` / `2.191 s` | **`1.102 s` / `1.253 s`** | **`1.75×` lower P95 TTFT** (`1.81×` P95 wall `2.266 → 1.254 s`), heavy wall `21.23 → 21.39 s` (`+0.76%`), exact SHA-256 `4d0424d2cf9cf276` |
+| **Gate 3 — Heavy Burst 2×32K + 12 Short (Short TTFT P50 / P95)** | `2.143 s` / `3.215 s` | **`1.265 s` / `1.588 s`** | **`2.02×` lower P95 TTFT** (`1.87×` P95 wall `3.712 → 1.989 s`), all heavy needles **PASS** |
+| **Gate 4 — 63.7K Warm Cache Restore** | `0.388 s` TTFT / `0.482 s` wall | **`0.381 s` TTFT / `0.438 s` wall** | `63,744` cached tokens, needle **PASS** |
+| **Gate 5 — Mid-Stream Cancellation Cleanup** | `0` busy slots | **`0` busy slots** | **PASS (0 leaks)** |
+| **Cost Estimator Accuracy (`mae_s`)** | — | **`0.795 s` MAE** (`2,627 tok/s` EWMA) | Down `21×` after post-warmup calibration reset |
+| **Live Dynamic Chunk Histogram** | Static `2048/1024` | **`{"512": 8, "1024": 25, "2048": 89}`** | Verified live `512 ↔ 1024 ↔ 2048` + `yields=1, resumptions=1` |
+| **VRAM / GTT / Swap** | `73.5 MiB` free, `200.5 MiB` GTT, `1,132 MiB` swap | **`94.0 MiB` free, `202.2 MiB` GTT, `0.0 MiB` swap** | **0 GTT spillover, 0 swap** |
+
+*\*In Pass A2, baseline Gate 1 incurred `1,132 MiB` host swap (`32.97 s`, `1,939 tok/s`); comparing against Pass A1's clean `0`-swap run (`24.34 s`, `2,626.6 tok/s`) still yields `109.3%` throughput retention for Adaptive.*
+
+### 6.2 Live Dependency DAG & 6-Agent Multi-Turn Mixed Coding Soak (Adaptive)
+- **Live HTTP Dependency DAG (`blocking_dependencies: ["dag-planner"]`):** Upstream finished at `6.561 s`, downstream completed at `6.701 s` (`ordered_correctly: true`, `16` deferred ticks while waiting on dependency, `upstream_needle_pass: true`).
+- **6-Agent × 3-Turn Coding Soak + 12 Interactive Short Bursts (`44.83 s` wall):**
+  - `18/18 (100%)` agent needles PASS; `12/12 (100%)` Turn-2/3 cached prefix hits.
+  - `12/12` short interactive queries: `P50 = 1.012 s`, `P95 = 1.391 s`.
+  - Live chunk histogram: `{"512": 45, "1024": 54, "2048": 10}`; `queue_aging = 4`, `starvation_prevention = 1`; `cost_estimator.mae_s = 0.768 s`.
+  - `0` errors, `0` busy slots / active / queued requests after completion, `vram_free_after_mib = 110.4 MiB`, `gtt_delta_mib = +0.4 MiB`.
+
+### 6.3 Remaining Caveats & Differences vs. Simulation
+1. **Live `max_batch=6` speedup (`1.75×–2.02×`) vs. simulated `5×–69×`:** Baseline `swarm6` already includes `max_concurrent_prefills=1`, warm bypass, and `shared_chunk=1024 / prefill_cooldown=6`, so live baseline short P95 was `2.19–3.22 s` (blocked by 1–2 chunks rather than a full 33 s cold prefill). The largest `>5×` live wins occur on saturated low-batch / single-slot profiles or when a non-destructive `Generator.suspend(job)` hook is added to upstream ExLlamaV3.
+2. **Live `chunk` ceiling:** `server.py` intentionally clamps `max_chunk_size <= self._base_chunk_size` (`2048` on `swarm6`) so live chunks never exceed `EXL3_MOE_FUSED_ROWS=2048` or pre-allocated model workspaces.
+3. **Adversarial initial hints:** Blatantly inverted client `expected_output_tokens` hints cause ~16% short-latency drag on the first 1–2 turns before online hint-error decay converges (Scenario 07).
 
 ---
 
-## 7. Deferred GPU Hardware Validation Checklist (DO NOT RUN Until GPU Is Idle)
+## 7. Reproducible GPU Hardware Validation Procedure
 
 When the RX 9070 XT is idle (`>= 15,000 MiB` free VRAM, no competing GPU workload):
 

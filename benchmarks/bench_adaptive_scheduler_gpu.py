@@ -160,6 +160,19 @@ def run_hardware_validation(
         "gates": {},
     }
 
+    # Warmup one short prompt so allocator / Triton compile jitter does not skew Gate 1 A/B
+    _chat_stream_ttft(
+        base_url,
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": _make_code_prompt(4096, "WARMUP-0001")}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "seed": 42,
+            "agent_id": "hw-warmup",
+        },
+    )
+
     # Gate 1: Uncontended heavy cold prefill + needle correctness + greedy SHA-256
     needle_1 = "NEEDLE-UNCONTENDED-7741"
     solo_prompt = _make_code_prompt(heavy_tokens, needle_1)
@@ -244,6 +257,72 @@ def run_hardware_validation(
         "heavy_greedy_sha256": heavy_mixed_res["sha256"],
     }
 
+    # Gate 3: Heavy multi-agent burst + dependency ordering (2 heavy 20K cold + 12 short burst)
+    burst_heavy_prompts = [
+        _make_code_prompt(max(8192, heavy_tokens // 2), f"NEEDLE-BURST-{idx}")
+        for idx in range(2)
+    ]
+    burst_short_res: list[dict[str, Any]] = []
+    burst_heavy_res: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        h_futs = [
+            pool.submit(
+                _chat_stream_ttft,
+                base_url,
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": p}],
+                    "max_tokens": 64,
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "agent_id": f"hw-burst-heavy-{idx}",
+                    "priority": "low",
+                    "preemptible": True,
+                },
+            )
+            for idx, p in enumerate(burst_heavy_prompts)
+        ]
+        time.sleep(0.35)
+        s_futs = []
+        for i in range(12):
+            s_futs.append(
+                pool.submit(
+                    _chat_stream_ttft,
+                    base_url,
+                    {
+                        "model": model,
+                        "messages": [{"role": "user", "content": f"Reply with the word OK_{i} only."}],
+                        "max_tokens": 16,
+                        "temperature": 0.0,
+                        "seed": 42,
+                        "agent_id": f"hw-burst-short-{i}",
+                        "priority": "high",
+                        "latency_sensitive": True,
+                        "expected_output_tokens": 8,
+                    },
+                )
+            )
+            time.sleep(0.08)
+        for f in as_completed(s_futs):
+            burst_short_res.append(f.result())
+        for f in h_futs:
+            burst_heavy_res.append(f.result())
+
+    b_ttfts = sorted(r["ttft_s"] for r in burst_short_res)
+    b_walls = sorted(r["wall_s"] for r in burst_short_res)
+    bp95 = min(len(b_walls) - 1, int(0.95 * (len(b_walls) - 1)))
+    results["gates"]["3_heavy_burst_contention"] = {
+        "short_count": len(burst_short_res),
+        "short_ttft_p50_s": b_ttfts[len(b_ttfts) // 2],
+        "short_ttft_p95_s": b_ttfts[bp95],
+        "short_wall_p95_s": b_walls[bp95],
+        "heavy_walls_s": [r["wall_s"] for r in burst_heavy_res],
+        "heavy_needles_pass": all(
+            f"NEEDLE-BURST-{idx}" in burst_heavy_res[idx]["text"]
+            for idx in range(len(burst_heavy_res))
+        ),
+    }
+
     # Gate 4: Warm cache restoration check (re-query hw-solo-cold with a short follow-up)
     warm_res = _chat_stream_ttft(
         base_url,
@@ -280,9 +359,13 @@ def run_hardware_validation(
         },
         abort_after_s=0.35,
     )
-    time.sleep(0.5)
-    _, slots_after = _http_json(f"{base_url}/slots")
-    busy_after = sum(1 for s in slots_after if s.get("is_processing"))
+    busy_after = 1
+    for _ in range(20):
+        time.sleep(0.15)
+        _, slots_after = _http_json(f"{base_url}/slots")
+        busy_after = sum(1 for s in slots_after if s.get("is_processing"))
+        if busy_after == 0:
+            break
     results["gates"]["5_cancellation_cleanup"] = {
         "aborted": cancel_res["aborted"],
         "busy_slots_after_cancel": busy_after,

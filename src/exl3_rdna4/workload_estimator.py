@@ -700,3 +700,25 @@ class WorkloadCostEstimator:
                     "lifetime_bias_s": round(self._bias_sum_s / n, 4) if n > 0 else 0.0,
                 },
             }
+
+    def reset_calibration(self) -> None:
+        """Reset learned throughput, output-length, and error stats (e.g., after startup warmup)."""
+        with self._lock:
+            self._prefill_tps = float(self.config.initial_prefill_tps)
+            self._decode_tps_single = float(self.config.initial_decode_tps_single)
+            self._kv_ram_ms_per_1k = float(self.config.initial_kv_ram_ms_per_1k)
+            self._kv_ssd_ms_per_1k = float(self.config.initial_kv_ssd_ms_per_1k)
+            self._gdn_unstash_ms = float(self.config.initial_gdn_unstash_ms)
+            self._prefill_samples = 0
+            self._decode_samples = 0
+            self._restore_samples = 0
+            self._agent_output_stats.clear()
+            self._bucket_output_stats.clear()
+            self._agent_hint_err_ewma.clear()
+            self._agent_hint_samples.clear()
+            self._last_hints.clear()
+            self._error_records.clear()
+            self._completions_total = 0
+            self._abs_error_sum_s = 0.0
+            self._rel_error_sum = 0.0
+            self._bias_sum_s = 0.0

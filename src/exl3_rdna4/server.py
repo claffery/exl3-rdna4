@@ -588,7 +588,10 @@ class ContinuousBatchEngine:
             else bool(adaptive_scheduler)
         )
         base_chunk_sz = max(512, int(getattr(generator, "max_chunk_size", 2048) or 2048))
+        base_cooldown = max(1, int(getattr(generator, "prefill_cooldown", 1) or 1))
         self._base_chunk_size: int = base_chunk_sz
+        self._base_prefill_cooldown: int = base_cooldown
+        self._consecutive_prefill_yields: int = 0
         self._adaptive_scheduler: AdaptiveWorkloadScheduler | None = (
             AdaptiveWorkloadScheduler(
                 SchedulerConfig(
@@ -600,7 +603,8 @@ class ContinuousBatchEngine:
                 chunk_controller=CooperativeChunkController(
                     min_chunk_size=512,
                     max_chunk_size=min(4096, max(512, base_chunk_sz)),
-                    uncontended_max_chunk_size=min(4096, max(2048, base_chunk_sz)),
+                    uncontended_max_chunk_size=min(4096, max(512, base_chunk_sz)),
+                    base_cooldown=base_cooldown,
                 ),
             )
             if self._adaptive_scheduler_enabled
@@ -1059,6 +1063,8 @@ class ContinuousBatchEngine:
         if residency_mgr is not None:
             residency_mgr.reset_stats()
         engine.capacity.reset_observations()
+        if engine._adaptive_scheduler is not None:
+            engine._adaptive_scheduler.reset_telemetry_and_calibration()
         if moe_trace is not None:
             moe_trace.begin_request()
             engine._moe_trace = moe_trace
@@ -2170,18 +2176,79 @@ class ContinuousBatchEngine:
         if self._adaptive_scheduler is None:
             return
         try:
-            decision = self._adaptive_scheduler.select_chunk_policy(
-                memory_pressure=self._current_memory_pressure(),
-                cache_pressure=0.0,
-            )
+            with self._cond:
+                active_vals = list(self._active_jobs.values())
+                has_any_prefill = any(not h.prefill_done for h in active_vals)
+                if not has_any_prefill:
+                    self._consecutive_prefill_yields = 0
+                    return
+                has_heavy_prefill = any(
+                    h.is_heavy_prefill and not h.prefill_done for h in active_vals
+                )
+                active_short_prefill = sum(
+                    1
+                    for h in active_vals
+                    if (not h.is_heavy_prefill) and (not h.prefill_done)
+                )
+                active_decode_cnt = sum(1 for h in active_vals if h.prefill_done)
+                pending_cnt = len(self._pending_submit)
+                pending_short_cnt = sum(
+                    1 for h in self._pending_submit if not h.is_heavy_prefill
+                )
+
+            if has_heavy_prefill and (active_short_prefill > 0 or pending_short_cnt > 0):
+                decision = self._adaptive_scheduler.chunk_controller.select_chunk_policy(
+                    pending_interactive_count=active_short_prefill + pending_short_cnt,
+                    pending_short_count=active_short_prefill + pending_short_cnt,
+                    pending_total=pending_cnt + active_short_prefill,
+                    active_decode_count=active_decode_cnt,
+                    memory_pressure=self._current_memory_pressure(),
+                    cache_pressure=0.0,
+                    allow_4096_uncontended=(self._base_chunk_size >= 4096),
+                )
+            else:
+                decision = self._adaptive_scheduler.select_chunk_policy(
+                    memory_pressure=self._current_memory_pressure(),
+                    cache_pressure=0.0,
+                )
+
+            # Never exceed the chunk ceiling the model/buffers were loaded with.
+            safe_chunk = min(self._base_chunk_size, max(512, int(decision.chunk_size)))
+            safe_shared = min(safe_chunk, max(512, int(decision.shared_chunk_size)))
+            safe_cooldown = max(0, int(decision.prefill_cooldown))
+
             if hasattr(self.generator, "max_chunk_size"):
-                self.generator.max_chunk_size = int(decision.chunk_size)
+                self.generator.max_chunk_size = safe_chunk
+            if hasattr(self.generator, "shared_chunk_size"):
+                self.generator.shared_chunk_size = safe_shared
+            if hasattr(self.generator, "prefill_cooldown"):
+                self.generator.prefill_cooldown = safe_cooldown
+
+            # Cooperative prefill yield when short requests are waiting or actively decoding:
+            # defer heavy prefill chunk for up to 8 decode steps so short streams finish and
+            # free slots immediately, without ever starving the heavy prefill.
+            if (
+                has_heavy_prefill
+                and active_decode_cnt > 0
+                and pending_short_cnt > 0
+                and self._consecutive_prefill_yields < 8
+                and hasattr(self.generator, "prefill_cooldown_left")
+            ):
+                if int(getattr(self.generator, "prefill_cooldown_left", 0) or 0) <= 0:
+                    self.generator.prefill_cooldown_left = 1
+                self._consecutive_prefill_yields += 1
+                self._adaptive_scheduler.chunk_controller.record_yield()
+            else:
+                if self._consecutive_prefill_yields > 0:
+                    self._adaptive_scheduler.chunk_controller.record_resumption()
+                self._consecutive_prefill_yields = 0
+
             sched_obj = getattr(self.generator, "scheduler", None)
             if sched_obj is not None:
                 if hasattr(sched_obj, "shared_chunk_size"):
-                    sched_obj.shared_chunk_size = int(decision.shared_chunk_size)
+                    sched_obj.shared_chunk_size = safe_shared
                 if hasattr(sched_obj, "prefill_cooldown"):
-                    sched_obj.prefill_cooldown = int(decision.prefill_cooldown)
+                    sched_obj.prefill_cooldown = safe_cooldown
         except Exception:
             pass
 
@@ -2476,6 +2543,12 @@ class ContinuousBatchEngine:
                 st = handle.state
                 if "prefill_tokens" in event and event["prefill_tokens"] is not None:
                     st.prompt_tokens_processed = int(event["prefill_tokens"])
+                    if st.prompt_tokens_processed >= st.prompt_tokens:
+                        handle.prefill_done = True
+                elif event.get("stage") == "prefill" and event.get("curr_progress") is not None:
+                    st.prompt_tokens_processed = max(
+                        st.prompt_tokens_processed, int(event["curr_progress"])
+                    )
                     if st.prompt_tokens_processed >= st.prompt_tokens:
                         handle.prefill_done = True
                 token_ids = event.get("token_ids")

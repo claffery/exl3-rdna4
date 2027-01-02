@@ -290,7 +290,14 @@ class CooperativeChunkController:
     ) -> ChunkDecision:
         """Choose the next safe chunk size, cooldown, and cooperative yield hint."""
         high_pressure = max(memory_pressure, cache_pressure) >= 0.75
+        critical_pressure = max(memory_pressure, cache_pressure) >= 0.90
         mod_pressure = max(memory_pressure, cache_pressure) >= 0.50
+        is_contended = (
+            pending_interactive_count > 0
+            or pending_short_count > 0
+            or pending_total > 0
+            or active_decode_count > 0
+        )
 
         if pending_interactive_count > 0 or pending_short_count > 0:
             # Minimize HoL blocking for waiting interactive/short requests
@@ -299,7 +306,7 @@ class CooperativeChunkController:
             cooldown = max(self.base_cooldown, 4)
             should_yield = True
             reason = "pending_interactive_or_short"
-        elif high_pressure:
+        elif critical_pressure or (high_pressure and is_contended):
             chunk = self.min_chunk_size  # 512
             shared = self.min_chunk_size
             cooldown = max(self.base_cooldown, 3)
@@ -312,18 +319,26 @@ class CooperativeChunkController:
             cooldown = max(self.base_cooldown, 3)
             should_yield = True
             reason = "multi_decode_itl_protection"
-        elif active_decode_count > 0 or pending_total > 0 or mod_pressure:
+        elif is_contended or (high_pressure and not is_contended):
             # Balanced interleave between prefill throughput and active decodes
-            if recent_prefill_tps < 2000.0 and active_decode_count >= 2:
-                chunk = self.min_chunk_size  # 512
+            if high_pressure:
+                chunk = self.min_chunk_size
+                shared = self.min_chunk_size
+                cooldown = max(self.base_cooldown, 3)
+                should_yield = False
+                reason = "high_memory_or_cache_pressure"
             else:
-                chunk = _nearest_allowed_chunk(1024, min_chunk=self.min_chunk_size, max_chunk=self.max_chunk_size)
-            shared = min(chunk, 1024)
-            cooldown = max(self.base_cooldown, 2 if active_decode_count > 0 else 1)
-            should_yield = active_decode_count > 0 or pending_total > 0
-            reason = "contended_balanced_interleave"
+                if recent_prefill_tps < 2000.0 and active_decode_count >= 2:
+                    chunk = self.min_chunk_size  # 512
+                else:
+                    chunk = _nearest_allowed_chunk(1024, min_chunk=self.min_chunk_size, max_chunk=self.max_chunk_size)
+                shared = min(chunk, 1024)
+                cooldown = max(self.base_cooldown, 2 if active_decode_count > 0 else 1)
+                should_yield = active_decode_count > 0 or pending_total > 0
+                reason = "contended_balanced_interleave"
         else:
-            # Completely uncontended: preserve maximum prefill throughput (>=95% baseline)
+            # Completely uncontended (even under normal steady-state "elevated" VRAM):
+            # preserve maximum prefill throughput (>=95% baseline).
             if allow_4096_uncontended and active_prefill_remaining_tokens >= 8192 and self.uncontended_max_chunk_size >= 4096:
                 chunk = 4096
             else:
@@ -353,6 +368,13 @@ class CooperativeChunkController:
     def record_resumption(self) -> None:
         with self._lock:
             self._resumptions_total += 1
+
+    def reset_stats(self) -> None:
+        with self._lock:
+            self._chunk_histogram.clear()
+            self._yields_total = 0
+            self._resumptions_total = 0
+            self._decisions_total = 0
 
     def telemetry_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -515,6 +537,35 @@ class AdaptiveWorkloadScheduler:
         self._memory_deferrals_total: int = 0
         self._max_observed_wait_s: float = 0.0
         self._last_memory_pressure: float = 0.0
+
+    def reset_telemetry_and_calibration(self) -> None:
+        """Clear startup warmup statistics while preserving active request state."""
+        self.estimator.reset_calibration()
+        self.chunk_controller.reset_stats()
+        with self._lock:
+            self._agent_service_s.clear()
+            self._decisions_total = 0
+            self._decisions_by_reason.clear()
+            self._recent_decisions.clear()
+            self._priority_dist.clear()
+            self._queue_delays_ms.clear()
+            self._ttft_ms_all.clear()
+            self._ttft_ms_short.clear()
+            self._ttft_ms_large.clear()
+            self._vram_hot_admissions = 0
+            self._ram_warm_admissions = 0
+            self._cold_admissions = 0
+            self._cache_affinity_wins = 0
+            self._aging_boosts_total = 0
+            self._starvation_promotions_total = 0
+            self._dependency_boosts_total = 0
+            self._dependency_cycles_broken = 0
+            self._preemptions_total = 0
+            self._yield_rejected_cost = 0
+            self._yield_rejected_dwell = 0
+            self._switching_cost_ms_total = 0.0
+            self._memory_deferrals_total = 0
+            self._max_observed_wait_s = 0.0
 
     # ------------------------------------------------------------------
     # Request submission & lifecycle transitions

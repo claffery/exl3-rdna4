@@ -589,6 +589,7 @@ class ContinuousBatchEngine:
         state_mib: int = 0,
         checkpoint_interval: int = 32768,
         gdn_single_fence: bool = False,
+        qsa_gfx1201_tune: bool = False,
         engram_ram: bool = False,
         moe_shadow=None,
         adaptive_draft_rows: bool | None = None,
@@ -733,6 +734,11 @@ class ContinuousBatchEngine:
         if gdn_single_fence:
             from . import gdn_restore
             gdn_restore.enable(cache)
+
+        if qsa_gfx1201_tune or os.environ.get("EXL3_QSA_GFX1201_TUNE", "0").strip().lower() in ("1", "true", "yes", "on"):
+            os.environ["EXL3_QSA_GFX1201_TUNE"] = "1"
+            from . import qsa_tuner
+            qsa_tuner.enable_gfx1201_qsa_tuning()
 
         spec = (
             dict(
@@ -1547,6 +1553,7 @@ class ContinuousBatchEngine:
             if self.moe_residency is not None
             else {"enabled": False}
         )
+        from .qsa_tuner import get_qsa_tuner_telemetry
         cap_snap = self.capacity_snapshot()
         return {
             "cache": cache_payload,
@@ -1556,6 +1563,7 @@ class ContinuousBatchEngine:
             "predictor_overhead": overhead_payload,
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
+            "qsa_tuner": get_qsa_tuner_telemetry(),
             "memory": read_memory_telemetry(),
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
@@ -3736,6 +3744,11 @@ def main() -> int:
     )
     ap.add_argument("--checkpoint-interval", type=int, default=32768)
     ap.add_argument("--gdn-single-fence", action="store_true")
+    ap.add_argument(
+        "--qsa-gfx1201-tune",
+        action="store_true",
+        help="Enable opt-in RDNA 4 (gfx1201) QSA sparse attention auto-tuner (sets EXL3_QSA_GFX1201_TUNE=1)",
+    )
     ap.add_argument("--engram-ram", action="store_true")
     ap.add_argument("--request-metrics", action="store_true")
     ap.add_argument("--moe-shadow", action="store_true", default=os.environ.get("EXL3_MOE_SHADOW") == "1")
@@ -3814,6 +3827,9 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.qsa_gfx1201_tune:
+        os.environ["EXL3_QSA_GFX1201_TUNE"] = "1"
+
     model_aliases: list[str] = []
     for item in args.model_alias:
         for part in item.split(","):
@@ -3856,6 +3872,7 @@ def main() -> int:
             state_mib=args.state_mib,
             checkpoint_interval=args.checkpoint_interval,
             gdn_single_fence=args.gdn_single_fence,
+            qsa_gfx1201_tune=args.qsa_gfx1201_tune,
             engram_ram=args.engram_ram,
             moe_shadow=shadow_predictor,
             adaptive_draft_rows=args.adaptive_draft_rows,

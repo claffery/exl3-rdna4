@@ -17,6 +17,13 @@ from .adaptive_spec import (
 from .cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
 from .gdn_restore import enable as enable_single_fence_gdn
 from .moe_shadow import MoEShadowPredictor
+from .qsa_tuner import (
+    GFX1201Spec,
+    QSALaunchConfig,
+    QSATuneCache,
+    enable_gfx1201_qsa_tuning,
+    plan_gfx1201_qsa_config,
+)
 
 
 def moe_offload_enabled() -> bool:
@@ -54,6 +61,11 @@ __all__ = [
     "WriteWindow",
     "budgeted_disk_type",
     "enable_single_fence_gdn",
+    "GFX1201Spec",
+    "QSALaunchConfig",
+    "QSATuneCache",
+    "plan_gfx1201_qsa_config",
+    "enable_gfx1201_qsa_tuning",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

@@ -215,6 +215,161 @@ class AsyncFenceGDNTests(unittest.TestCase):
         self.assertEqual(stream.sync_count, 1)
         self.assertEqual(len(stream.events), 0)
 
+    def test_active_restore_stream_context_save_and_clear(self):
+        self.assertEqual(gdn_restore.get_active_restore_stream(), (None, None))
+        s1, evs1 = _MockStream(), []
+        s2, evs2 = _MockStream(), []
+        prev1 = gdn_restore.set_active_restore_stream(s1, evs1)
+        self.assertEqual(prev1, (None, None))
+        self.assertEqual(gdn_restore.get_active_restore_stream(), (s1, evs1))
+        prev2 = gdn_restore.set_active_restore_stream(s2, evs2)
+        self.assertEqual(prev2, (s1, evs1))
+        self.assertEqual(gdn_restore.get_active_restore_stream(), (s2, evs2))
+        gdn_restore.set_active_restore_stream(*prev1)
+        self.assertEqual(gdn_restore.get_active_restore_stream(), (None, None))
+
+    def test_uncompressed_defer_sync_records_fresh_events_and_stages(self):
+        os.environ["EXL3_GDN_ASYNC_FENCE"] = "1"
+        layers, _ = self._make_layers_and_stashed(0.0)
+        stream = _MockStream()
+        event_sink = []
+
+        for step in range(4):
+            stashed = {}
+            expected = {}
+            for i, (key, _) in enumerate(layers):
+                val = float((step + 1) * 100 + i)
+                s = torch.full((1, 4, 8), val, dtype=torch.float32)
+                c = torch.full((4, 4), val + 0.25, dtype=torch.float32)
+                stashed[key] = (s, c)
+                expected[key] = (s.clone(), c.clone())
+            upload(layers, stashed, slot=step, parity=0, stream=stream, defer_sync=True, event_sink=event_sink)
+            # Mutate host buffers immediately to confirm staging ring protection.
+            for s, c in stashed.values():
+                s.zero_()
+                c.zero_()
+            row = 2 * step
+            for key, layer in layers:
+                exp_s, exp_c = expected[key]
+                self.assertTrue(torch.equal(layer.recurrent_state[row:row + 1], exp_s))
+                self.assertTrue(torch.equal(layer.conv_state[step, :, :4], exp_c))
+
+        self.assertEqual(stream.sync_count, 0)
+        self.assertEqual(len(event_sink), 4)
+        # All sink events must be distinct objects recorded on restore stream.
+        self.assertEqual(len({id(ev) for ev in event_sink}), 4)
+        for ev in event_sink:
+            self.assertEqual(ev.record_streams, [stream])
+
+    def test_gpu_compressed_defer_sync_skips_stream_sync_and_guards_pageable_cpu(self):
+        from unittest.mock import patch
+        from exl3_rdna4.gdn_compress import CompressedGDNTensor
+
+        os.environ["EXL3_GDN_ASYNC_FENCE"] = "1"
+        to_calls = []
+        copy_calls = []
+
+        class _FakeTensor:
+            def __init__(self, dev_type: str, pinned: bool = False):
+                self.device = SimpleNamespace(type=dev_type)
+                self._pinned = pinned
+
+            def is_pinned(self):
+                return self._pinned
+
+            def to(self, dst_dev, non_blocking=False):
+                to_calls.append((self.device.type, self._pinned, dst_dev.type, non_blocking))
+                return _FakeTensor(dst_dev.type, pinned=False)
+
+            def copy_(self, src, non_blocking=False):
+                copy_calls.append((src.device.type, non_blocking))
+
+            def __getitem__(self, sel):
+                return self
+
+        layer = SimpleNamespace(
+            module=SimpleNamespace(conv_kernel_size=4),
+            recurrent_state=_FakeTensor("cuda"),
+            conv_state=_FakeTensor("cuda"),
+        )
+        pageable_comp = CompressedGDNTensor(
+            data=_FakeTensor("cpu", pinned=False),
+            scales=_FakeTensor("cpu", pinned=False),
+            shape=(1, 4, 8),
+            dtype=torch.float32,
+            orig_itemsize=4,
+            mode="int8",
+            backend="torch",
+            axis=-1,
+        )
+        pinned_comp = CompressedGDNTensor(
+            data=_FakeTensor("cpu", pinned=True),
+            scales=_FakeTensor("cpu", pinned=True),
+            shape=(1, 4, 8),
+            dtype=torch.float32,
+            orig_itemsize=4,
+            mode="int8",
+            backend="torch",
+            axis=-1,
+        )
+
+        with patch.object(gdn_restore, "decompress_recurrent_state", side_effect=lambda p: p.data):
+            # 1) Deferred sync with pageable CPU tensors: no stream.sync(), blocking .to() / copy_() for pageable CPU.
+            stream = _MockStream()
+            event_sink = []
+            upload(
+                [("k", layer)],
+                {"k": (pageable_comp, _FakeTensor("cpu", pinned=False))},
+                slot=1,
+                parity=0,
+                stream=stream,
+                defer_sync=True,
+                event_sink=event_sink,
+            )
+            self.assertEqual(stream.sync_count, 0)
+            self.assertEqual(len(event_sink), 1)
+            self.assertEqual(event_sink[0].record_streams, [stream])
+            self.assertEqual(
+                to_calls,
+                [("cpu", False, "cuda", False), ("cpu", False, "cuda", False)],
+            )
+            # decompressed state is on cuda (non_blocking=True); pageable conv is cpu (non_blocking=False)
+            self.assertEqual(copy_calls, [("cuda", True), ("cpu", False)])
+
+            # 2) Deferred sync with pinned CPU tensors: non_blocking=True allowed for both .to() and conv copy_().
+            to_calls.clear()
+            copy_calls.clear()
+            stream2 = _MockStream()
+            event_sink2 = []
+            upload(
+                [("k", layer)],
+                {"k": (pinned_comp, _FakeTensor("cpu", pinned=True))},
+                slot=1,
+                parity=0,
+                stream=stream2,
+                defer_sync=True,
+                event_sink=event_sink2,
+            )
+            self.assertEqual(stream2.sync_count, 0)
+            self.assertEqual(len(event_sink2), 1)
+            self.assertEqual(
+                to_calls,
+                [("cpu", True, "cuda", True), ("cpu", True, "cuda", True)],
+            )
+            self.assertEqual(copy_calls, [("cuda", True), ("cpu", True)])
+
+            # 3) Backward compat: defer_sync=False still calls blocking stream.synchronize().
+            stream3 = _MockStream()
+            upload(
+                [("k", layer)],
+                {"k": (pageable_comp, _FakeTensor("cpu", pinned=False))},
+                slot=1,
+                parity=0,
+                stream=stream3,
+                defer_sync=False,
+            )
+            self.assertEqual(stream3.sync_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

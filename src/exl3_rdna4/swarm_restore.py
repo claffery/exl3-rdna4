@@ -92,9 +92,7 @@ class SwarmRestoreManager:
         # Async restore stream state (lazily allocated on CUDA/HIP device)
         self._restore_stream: Any = None
         self._restore_device: Any = None
-        self._in_alloc: bool = False
-        self._evicted_in_alloc: bool = False
-        self._restored_in_alloc: bool = False
+        self._tls = threading.local()
         self._pending_ready_events: list[Any] = []
 
         # Hook bookkeeping for clean detach()
@@ -174,7 +172,7 @@ class SwarmRestoreManager:
     @property
     def active_restore_stream(self) -> Any:
         """Return the dedicated async restore stream when active during job startup."""
-        if self._in_alloc and self.async_restore_stream_enabled:
+        if getattr(self._tls, "in_alloc", False) and self.async_restore_stream_enabled:
             return self._ensure_restore_stream()
         return None
 
@@ -301,13 +299,13 @@ class SwarmRestoreManager:
     # ------------------------------------------------------------------
     def _wrapped_cpu_store(self, page: Any, serial: int, protect: set | None = None) -> Any:
         assert self._saved_cpu_store is not None
-        if self._in_alloc:
-            self._evicted_in_alloc = True
+        if getattr(self._tls, "in_alloc", False):
+            self._tls.evicted_in_alloc = True
         return self._saved_cpu_store(page, serial, protect)
 
     def _wrapped_cpu_fetch(self, phash: bytes, page_index: int, serial: int) -> Any:
         assert self._saved_cpu_fetch is not None
-        if not self._in_alloc:
+        if not getattr(self._tls, "in_alloc", False):
             return self._saved_cpu_fetch(phash, page_index, serial)
 
         rstream = self._ensure_restore_stream()
@@ -315,59 +313,131 @@ class SwarmRestoreManager:
         if rstream is None or torch is None:
             return self._saved_cpu_fetch(phash, page_index, serial)
 
-        t0 = time.perf_counter()
+        cpu_tier = getattr(getattr(self.generator, "pagetable", None), "cpu_tier", None)
+        entries = getattr(cpu_tier, "entries", None) if cpu_tier is not None else None
+        # Fast batched path: defer H2D copy until end of allocate_pages() so all
+        # ~117 pages flush in ONE stream context switch after ONE eviction fence.
+        if isinstance(entries, dict) and phash in entries:
+            entry = entries[phash]
+            pending = entry.get("pending")
+            if pending is None:
+                entry["access_serial"] = serial
+                self._tls.pending_fetches.append((phash, page_index, serial))
+                return entry
+
+        # Fallback for pending disk-tier promotions or mock CPU tiers without entries dict.
         dev = self._restore_device
         cstream = torch.cuda.current_stream(dev)
-        if self._evicted_in_alloc:
+        if getattr(self._tls, "evicted_in_alloc", False):
             ev_evict = torch.cuda.Event()
             ev_evict.record(cstream)
             rstream.wait_event(ev_evict)
-            self._evicted_in_alloc = False
-
+            self._tls.evicted_in_alloc = False
+        t0 = time.perf_counter()
         with torch.cuda.stream(rstream):
             res = self._saved_cpu_fetch(phash, page_index, serial)
-
         if res is not None:
-            self._restored_in_alloc = True
             dt_ms = (time.perf_counter() - t0) * 1000.0
             with self._lock:
                 self.async_restore_pages_total += 1
                 self.async_restore_dma_ms_sum += dt_ms
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(rstream)
+            self._pending_ready_events.append(ev_ready)
         return res
+
+    def _flush_pending_fetches(self) -> int:
+        fetches = getattr(self._tls, "pending_fetches", None)
+        if not fetches:
+            return 0
+        self._tls.pending_fetches = []
+        assert self._saved_cpu_fetch is not None
+        rstream = self._ensure_restore_stream()
+        torch = self._get_torch()
+        if rstream is None or torch is None:
+            for phash, page_index, serial in fetches:
+                self._saved_cpu_fetch(phash, page_index, serial)
+            return len(fetches)
+
+        dev = self._restore_device
+        cstream = torch.cuda.current_stream(dev)
+        if getattr(self._tls, "evicted_in_alloc", False):
+            ev_evict = torch.cuda.Event()
+            ev_evict.record(cstream)
+            rstream.wait_event(ev_evict)
+            self._tls.evicted_in_alloc = False
+
+        t0 = time.perf_counter()
+        flushed = 0
+        with torch.cuda.stream(rstream):
+            for phash, page_index, serial in fetches:
+                if self._saved_cpu_fetch(phash, page_index, serial) is not None:
+                    flushed += 1
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if flushed > 0:
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(rstream)
+            self._pending_ready_events.append(ev_ready)
+            with self._lock:
+                self.async_restore_batches_total += 1
+                self.async_restore_pages_total += flushed
+                self.async_restore_dma_ms_sum += dt_ms
+        return flushed
+
+    def _join_pending_ready_events(self) -> None:
+        if not self._pending_ready_events:
+            return
+        torch = self._get_torch()
+        if torch is not None and self._restore_device is not None:
+            cstream = torch.cuda.current_stream(self._restore_device)
+            for ev in self._pending_ready_events:
+                cstream.wait_event(ev)
+            with self._lock:
+                self.async_restore_stream_joins_total += len(self._pending_ready_events)
+        self._pending_ready_events.clear()
 
     def _wrapped_allocate_pages(self, *args: Any, **kwargs: Any) -> Any:
         assert self._saved_pt_alloc is not None
-        self._in_alloc = True
-        self._evicted_in_alloc = False
-        self._restored_in_alloc = False
+        self._tls.in_alloc = True
+        self._tls.evicted_in_alloc = False
+        self._tls.pending_fetches = []
         try:
-            return self._saved_pt_alloc(*args, **kwargs)
+            out = self._saved_pt_alloc(*args, **kwargs)
+            self._flush_pending_fetches()
+            return out
         finally:
-            restored = self._restored_in_alloc
-            self._in_alloc = False
-            self._evicted_in_alloc = False
-            self._restored_in_alloc = False
-            if restored and self._restore_stream is not None:
-                torch = self._get_torch()
-                if torch is not None:
-                    ev_ready = torch.cuda.Event()
-                    ev_ready.record(self._restore_stream)
-                    self._pending_ready_events.append(ev_ready)
-                    with self._lock:
-                        self.async_restore_batches_total += 1
+            self._tls.pending_fetches = []
+            self._tls.in_alloc = False
+            self._tls.evicted_in_alloc = False
+            if not getattr(self._tls, "in_start_jobs", False):
+                self._join_pending_ready_events()
 
     def _wrapped_iterate_start_jobs(self, results: list) -> Any:
         assert self._saved_start_jobs is not None
-        out = self._saved_start_jobs(results)
-        if self._pending_ready_events:
-            torch = self._get_torch()
-            if torch is not None and self._restore_device is not None:
-                cstream = torch.cuda.current_stream(self._restore_device)
-                for ev in self._pending_ready_events:
-                    cstream.wait_event(ev)
-                with self._lock:
-                    self.async_restore_stream_joins_total += len(self._pending_ready_events)
-            self._pending_ready_events.clear()
+        self._tls.in_start_jobs = True
+        rstream = self._ensure_restore_stream()
+        prev_gdn_ctx = None
+        if rstream is not None:
+            try:
+                from . import gdn_restore
+
+                prev_gdn_ctx = gdn_restore.set_active_restore_stream(
+                    rstream, self._pending_ready_events
+                )
+            except Exception:
+                prev_gdn_ctx = None
+        try:
+            out = self._saved_start_jobs(results)
+        finally:
+            self._tls.in_start_jobs = False
+            if prev_gdn_ctx is not None:
+                try:
+                    from . import gdn_restore
+
+                    gdn_restore.set_active_restore_stream(*prev_gdn_ctx)
+                except Exception:
+                    pass
+            self._join_pending_ready_events()
         return out
 
     # ------------------------------------------------------------------
@@ -444,6 +514,16 @@ class SwarmRestoreManager:
             for h in list(self._ckpt_owners.keys()):
                 if h not in rc:
                     self._ckpt_owners.pop(h, None)
+            # Prune dead agents whose checkpoints were all evicted so _agent_ckpts never grows unbounded.
+            if len(self._agent_ckpts) > 64:
+                for aid in list(self._agent_ckpts.keys()):
+                    if aid == agent_id:
+                        continue
+                    live_h = [h for h in self._agent_ckpts[aid] if h in rc]
+                    if live_h:
+                        self._agent_ckpts[aid] = live_h
+                    else:
+                        self._agent_ckpts.pop(aid, None)
 
             # Register ownership of the latest checkpoint for this agent.
             if latest_ckpt not in prev_list:

@@ -73,12 +73,44 @@ def _get_ring(signature: tuple) -> _StagingRing:
         return ring
 
 
-def _try_decompress_on_target_device(state, dst_state):
+_RESTORE_CTX = threading.local()
+
+
+def set_active_restore_stream(stream, pending_events: list | None = None):
+    """Register (or clear when ``stream`` is ``None``) the active async restore stream."""
+    prev = (
+        getattr(_RESTORE_CTX, "stream", None),
+        getattr(_RESTORE_CTX, "pending_events", None),
+    )
+    _RESTORE_CTX.stream = stream
+    _RESTORE_CTX.pending_events = pending_events
+    return prev
+
+
+def get_active_restore_stream():
+    """Return ``(stream, pending_events)`` for the current thread, or ``(None, None)``."""
+    return (
+        getattr(_RESTORE_CTX, "stream", None),
+        getattr(_RESTORE_CTX, "pending_events", None),
+    )
+
+
+def _is_pageable_cpu(tensor) -> bool:
+    dev = getattr(tensor, "device", None)
+    if getattr(dev, "type", None) != "cpu":
+        return False
+    is_pinned = getattr(tensor, "is_pinned", None)
+    return not (callable(is_pinned) and is_pinned())
+
+
+def _try_decompress_on_target_device(state, dst_state, *, safe_pageable: bool = False):
     """Transfer compressed int8/fp8 payload to GPU and decompress on-device (~4 ms vs ~450 ms CPU).
 
     Returns a decompressed tensor on ``dst_state.device`` when both ``state`` is a
     torch-backed ``CompressedGDNTensor`` and ``dst_state`` resides on a CUDA/HIP device,
     otherwise returns ``None`` so callers fall back to CPU decompression.
+    When ``safe_pageable=True``, pageable CPU tensors are copied without
+    ``non_blocking=True`` so GC or HostPool reuse cannot free host memory mid-DMA.
     """
     if not isinstance(state, CompressedGDNTensor):
         return None
@@ -89,9 +121,16 @@ def _try_decompress_on_target_device(state, dst_state):
     if not hasattr(data, "to"):
         return None
     scales = getattr(state, "scales", None)
+    data_nb = not (safe_pageable and _is_pageable_cpu(data))
+    gpu_data = data.to(dst_dev, non_blocking=True) if data_nb else data.to(dst_dev)
+    if scales is not None and hasattr(scales, "to"):
+        scales_nb = not (safe_pageable and _is_pageable_cpu(scales))
+        gpu_scales = scales.to(dst_dev, non_blocking=True) if scales_nb else scales.to(dst_dev)
+    else:
+        gpu_scales = scales
     gpu_packed = CompressedGDNTensor(
-        data=data.to(dst_dev, non_blocking=True),
-        scales=scales.to(dst_dev, non_blocking=True) if (scales is not None and hasattr(scales, "to")) else scales,
+        data=gpu_data,
+        scales=gpu_scales,
         shape=state.shape,
         dtype=state.dtype,
         orig_itemsize=state.orig_itemsize,
@@ -100,6 +139,30 @@ def _try_decompress_on_target_device(state, dst_state):
         axis=state.axis,
     )
     return decompress_recurrent_state(gpu_packed)
+
+
+def _upload_compressed_deferred(layers, stashed, slot, parity, stream, event_sink) -> None:
+    """Enqueue GPU-compressed GDN checkpoint copies onto ``stream`` without blocking sync."""
+    row = 2 * slot + parity
+    try:
+        for key, layer in layers:
+            state, conv = stashed[key]
+            dst_state = layer.recurrent_state[row:row + 1]
+            width = layer.module.conv_kernel_size
+            dst_conv = layer.conv_state[slot, :, :width]
+            if isinstance(state, CompressedGDNTensor):
+                gpu_recon = _try_decompress_on_target_device(state, dst_state, safe_pageable=True)
+                state = gpu_recon if gpu_recon is not None else decompress_recurrent_state(state)
+            dst_state.copy_(state, non_blocking=not _is_pageable_cpu(state))
+            dst_conv.copy_(conv, non_blocking=not _is_pageable_cpu(conv))
+    except Exception:
+        stream.synchronize()
+        raise
+
+    ev = _make_event(stream)
+    ev.record(stream)
+    if event_sink is not None:
+        event_sink.append(ev)
 
 
 def _upload_blocking(layers, stashed, slot, parity, stream) -> None:
@@ -119,7 +182,7 @@ def _upload_blocking(layers, stashed, slot, parity, stream) -> None:
         stream.synchronize()
 
 
-def upload(layers, stashed, slot, parity, stream):
+def upload(layers, stashed, slot, parity, stream, defer_sync: bool = False, event_sink: list | None = None):
     """Upload GDN checkpoint tensors to device.
 
     When EXL3_GDN_ASYNC_FENCE=1 (default), copies stashed HostPool tensors into a
@@ -127,8 +190,11 @@ def upload(layers, stashed, slot, parity, stream):
     event without synchronizing compute_stream. When ``stashed`` contains
     torch-backed ``CompressedGDNTensor`` entries targeting CUDA/HIP, transfers the
     2x-smaller compressed payload over PCIe and decompresses directly on GPU (~4 ms
-    vs ~450 ms on CPU). Falls back to blocking sync when EXL3_GDN_ASYNC_FENCE=0 or
-    on any shape/dtype/device mismatch.
+    vs ~450 ms on CPU). When ``defer_sync=True`` (used with a dedicated async
+    ``restore_stream``), both uncompressed (via pinned staging ring) and
+    GPU-compressed uploads avoid blocking ``stream.synchronize()`` and append a
+    recorded CUDA event to ``event_sink``. Falls back to blocking sync when
+    EXL3_GDN_ASYNC_FENCE=0 or on any shape/dtype/device mismatch.
     """
     if not _async_fence_enabled() or not layers:
         _upload_blocking(layers, stashed, slot, parity, stream)
@@ -149,7 +215,10 @@ def upload(layers, stashed, slot, parity, stream):
                 has_gpu_compressed = True
                 break
     if has_gpu_compressed:
-        _upload_blocking(layers, stashed, slot, parity, stream)
+        if defer_sync:
+            _upload_compressed_deferred(layers, stashed, slot, parity, stream, event_sink)
+        else:
+            _upload_blocking(layers, stashed, slot, parity, stream)
         return
 
     sig_parts = []
@@ -202,6 +271,11 @@ def upload(layers, stashed, slot, parity, stream):
         ring_slot.event = _make_event(stream)
     ring_slot.event.record(stream)
     ring_slot.pending = True
+
+    if defer_sync and event_sink is not None:
+        ev = _make_event(stream)
+        ev.record(stream)
+        event_sink.append(ev)
 
 
 @lru_cache(maxsize=1)
@@ -293,6 +367,19 @@ def specialized_types():
                 if any(isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], CompressedGDNTensor) for v in stashed.values()):
                     stashed = decompress_stashed_checkpoint(stashed)
                 return super().unstash(stashed)
+            active_stream, pending_events = get_active_restore_stream()
+            if active_stream is not None:
+                with torch.cuda.stream(active_stream):
+                    upload(
+                        layers,
+                        stashed,
+                        self.slot,
+                        self.parity,
+                        active_stream,
+                        defer_sync=True,
+                        event_sink=pending_events,
+                    )
+                return
             stream = torch.cuda.current_stream(device)
             upload(layers, stashed, self.slot, self.parity, stream)
 

@@ -50,6 +50,26 @@ from .swarm_restore import (
     SwarmRestoreManager,
     attach_swarm_restore_to_generator,
 )
+from .workload_estimator import (
+    CostEstimate,
+    EstimatorConfig,
+    RequestCostInput,
+    WorkloadCostEstimator,
+    infer_workload_bucket,
+)
+from .adaptive_scheduler import (
+    ALLOWED_CHUNK_SIZES,
+    AdaptiveWorkloadScheduler,
+    ChunkDecision,
+    CooperativeChunkController,
+    RequestMetadata,
+    ScheduledRequest,
+    SchedulerConfig,
+    SchedulingDecision,
+    TELEMETRY_SCHEMA_VERSION,
+    adaptive_scheduler_enabled,
+    parse_request_metadata,
+)
 
 
 def moe_offload_enabled() -> bool:
@@ -132,6 +152,22 @@ __all__ = [
     "enable_gfx1201_qsa_tuning",
     "SwarmRestoreManager",
     "attach_swarm_restore_to_generator",
+    "CostEstimate",
+    "EstimatorConfig",
+    "RequestCostInput",
+    "WorkloadCostEstimator",
+    "infer_workload_bucket",
+    "ALLOWED_CHUNK_SIZES",
+    "AdaptiveWorkloadScheduler",
+    "ChunkDecision",
+    "CooperativeChunkController",
+    "RequestMetadata",
+    "ScheduledRequest",
+    "SchedulerConfig",
+    "SchedulingDecision",
+    "TELEMETRY_SCHEMA_VERSION",
+    "adaptive_scheduler_enabled",
+    "parse_request_metadata",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

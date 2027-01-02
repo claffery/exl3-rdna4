@@ -664,6 +664,8 @@ def inspect_safetensors_model_spec(
             if len(raw_len) < 8:
                 continue
             hdr_len = struct.unpack("<Q", raw_len)[0]
+            if hdr_len > 100 * 1024 * 1024:
+                raise ValueError(f"Safetensors header too large ({hdr_len} bytes) in {sf.name}")
             hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
         for key, meta in hdr.items():
             if key == "__metadata__" or not isinstance(meta, dict):

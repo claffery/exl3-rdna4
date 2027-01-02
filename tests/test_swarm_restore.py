@@ -240,6 +240,100 @@ class SwarmRestoreTests(unittest.TestCase):
         self.assertEqual(kv_mib % 256, 0)
         self.assertEqual(state_mib % 256, 0)
 
+    def test_preexisting_anonymous_and_rewind_mru_protection(self) -> None:
+        rc = _FakeRecurrentCache()
+        h_anon_sys = _content_hash(500)
+        h_t1 = _content_hash(501)
+        h_t2 = _content_hash(502)
+        h_mid = _content_hash(503)
+        rc.add_ckpt(h_anon_sys, 32)
+
+        gen = SimpleNamespace(recurrent_cache=rc, pagetable=None)
+        mgr = SwarmRestoreManager(gen, compact_agent_checkpoints=True, max_checkpoints_per_agent=2)
+
+        # Agent A starts Turn 1 when h_anon_sys already exists in rc (created by an anonymous request).
+        job1 = SimpleNamespace(
+            sequences=[SimpleNamespace(allocated_pages=[
+                SimpleNamespace(phash=h_anon_sys),
+                SimpleNamespace(phash=h_mid),
+                SimpleNamespace(phash=h_t1),
+            ])]
+        )
+        mgr.on_job_admitted(job1)
+        rc.add_ckpt(h_mid, 32)
+        rc.add_ckpt(h_t1, 32)
+        sup1 = mgr.on_agent_turn_complete("agent-a", job1)
+        # h_mid (created by job1) is superseded, but pre-existing h_anon_sys MUST be preserved!
+        self.assertEqual(sup1, 1)
+        self.assertIn(h_anon_sys, rc)
+        self.assertNotIn(h_mid, rc)
+        self.assertIn(h_t1, rc)
+
+        # Turn 2 extends to h_t2 (max_checkpoints_per_agent=2 keeps [h_t1, h_t2])
+        job2 = SimpleNamespace(sequences=[SimpleNamespace(allocated_pages=[SimpleNamespace(phash=h_t1), SimpleNamespace(phash=h_t2)])])
+        mgr.on_job_admitted(job2)
+        rc.add_ckpt(h_t2, 32)
+        mgr.on_agent_turn_complete("agent-a", job2)
+        self.assertEqual(mgr._agent_ckpts["agent-a"], [h_t1, h_t2])
+
+        # Conversation rewind back to h_t1 MUST move h_t1 to MRU tail ([h_t2, h_t1])
+        job_rewind = SimpleNamespace(sequences=[SimpleNamespace(allocated_pages=[SimpleNamespace(phash=h_t1)])])
+        mgr.on_job_admitted(job_rewind)
+        mgr.on_agent_turn_complete("agent-a", job_rewind)
+        self.assertEqual(mgr._agent_ckpts["agent-a"], [h_t2, h_t1])
+
+    def test_precompute_skips_multimodal_and_protects_pending_fetches(self) -> None:
+        gen = SimpleNamespace(pagetable=None, recurrent_cache=None)
+        mgr = SwarmRestoreManager(gen)
+
+        # Multimodal job with embeddings MUST be skipped (never wrap seq.prepare)
+        seq_mm = SimpleNamespace(sequence_ids=[1, 2, 3], prepare=lambda *a: "orig")
+        job_mm = SimpleNamespace(embeddings=[object()], sequences=[seq_mm])
+        self.assertEqual(mgr.precompute_job_hashes(job_mm), [])
+        self.assertFalse(getattr(seq_mm, "_swarm_prehashed", False))
+
+        # Pending deferred fetch hashes must be unioned into cpu_tier.store(..., protect=...)
+        seen_protect = []
+        log: list = []
+        ftorch = _FakeTorch(log)
+        fake_dev = SimpleNamespace(type="cuda", index=0)
+        h1 = _content_hash(901)
+
+        class _Tier:
+            _devices = [fake_dev]
+            entries = {h1: {"tokens": None}}
+            max_slots = 8
+            slot_size = 1024
+
+            def store(self, page, serial, protect=None):
+                seen_protect.append(set(protect) if protect else set())
+
+            def fetch(self, phash, page_index, serial):
+                return {"tokens": None}
+
+        tier = _Tier()
+
+        class _PT:
+            page_size = 256
+            referenced_pages = {}
+            unreferenced_pages = {}
+            cpu_tier = tier
+
+            def allocate_pages(self):
+                # Fetch h1 (deferred), then store an evicted page -> protect MUST contain h1!
+                self.cpu_tier.fetch(h1, 0, 1)
+                self.cpu_tier.store("evict", 2, set())
+                return "ok"
+
+        pt = _PT()
+        gen2 = SimpleNamespace(pagetable=pt, recurrent_cache=None, iterate_start_jobs=lambda r: pt.allocate_pages())
+        mgr2 = SwarmRestoreManager(gen2, async_restore_stream=True, torch_module=ftorch).attach()
+        gen2.iterate_start_jobs([])
+        self.assertEqual(seen_protect, [{h1}])
+        # Also verify unconditional compute->restore fence ran even without store before fetch
+        self.assertIn(("wait_event", "restore", "compute"), log)
+        mgr2.detach()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -154,7 +154,9 @@ def _upload_compressed_deferred(layers, stashed, slot, parity, stream, event_sin
                 gpu_recon = _try_decompress_on_target_device(state, dst_state, safe_pageable=True)
                 state = gpu_recon if gpu_recon is not None else decompress_recurrent_state(state)
             dst_state.copy_(state, non_blocking=not _is_pageable_cpu(state))
-            dst_conv.copy_(conv, non_blocking=not _is_pageable_cpu(conv))
+            # Copy tiny HostPool-backed conv_state synchronously so immediate HostPool
+            # recycling on eviction/compaction cannot race with async DMA.
+            dst_conv.copy_(conv, non_blocking=False)
     except Exception:
         stream.synchronize()
         raise
@@ -369,6 +371,12 @@ def specialized_types():
                 return super().unstash(stashed)
             active_stream, pending_events = get_active_restore_stream()
             if active_stream is not None:
+                # Fence compute_stream -> active_stream before writing reused GDN slot
+                # so prior occupant kernels or D2H stashes complete before H2D overwrite.
+                cstream = torch.cuda.current_stream(device)
+                ev_cstream = _make_event(cstream)
+                ev_cstream.record(cstream)
+                active_stream.wait_event(ev_cstream)
                 with torch.cuda.stream(active_stream):
                     upload(
                         layers,

@@ -88,12 +88,13 @@ class SwarmRestoreManager:
         self._agent_ckpts: dict[str, list[bytes]] = {}
         # checkpoint hash -> set of owning agent_ids
         self._ckpt_owners: dict[bytes, set[str]] = {}
+        # id(job) -> snapshot of RecurrentCache keys that already existed before the job started
+        self._job_preexisting_ckpts: dict[int, set[bytes]] = {}
 
         # Async restore stream state (lazily allocated on CUDA/HIP device)
         self._restore_stream: Any = None
         self._restore_device: Any = None
         self._tls = threading.local()
-        self._pending_ready_events: list[Any] = []
 
         # Hook bookkeeping for clean detach()
         self.attached: bool = False
@@ -219,8 +220,37 @@ class SwarmRestoreManager:
             self._saved_cpu_fetch = None
             self._saved_cpu_store = None
             self._saved_start_jobs = None
-            self._pending_ready_events.clear()
+            self._tls.pending_ready_events = []
+            self._job_preexisting_ckpts.clear()
             self.attached = False
+
+    def _tls_ready_events(self) -> list[Any]:
+        ev_list = getattr(self._tls, "pending_ready_events", None)
+        if ev_list is None:
+            ev_list = []
+            self._tls.pending_ready_events = ev_list
+        return ev_list
+
+    def on_job_admitted(self, job: Any) -> None:
+        """Record which checkpoints along ``job`` already exist in ``RecurrentCache``.
+
+        Ensures ``on_agent_turn_complete`` never drops pre-existing shared system
+        prompt or anonymous checkpoints that were already cached before this turn.
+        """
+        rc = getattr(self.generator, "recurrent_cache", None)
+        if rc is None:
+            return
+        try:
+            existing = set(rc.keys()) if hasattr(rc, "keys") else set(rc)
+        except Exception:
+            existing = set()
+        with self._lock:
+            self._job_preexisting_ckpts[id(job)] = existing
+
+    def on_job_aborted(self, job: Any) -> None:
+        """Clean up pre-existing checkpoint snapshot for a cancelled/errored job."""
+        with self._lock:
+            self._job_preexisting_ckpts.pop(id(job), None)
 
     # ------------------------------------------------------------------
     # 1. Off-loop page-hash precomputation & reuse
@@ -228,13 +258,23 @@ class SwarmRestoreManager:
     def precompute_job_hashes(self, job: Any) -> list[bytes]:
         """Compute chained page hashes off the generator loop and bind O(1) reuse.
 
+        Skips wrapping when multimodal embeddings or ``max_cached_pages`` are present
+        so vision/indexed-embedding requests never alias KV pages across inputs.
         Returns the list of page hashes for ``job.sequences[0]`` (or ``[]``).
         """
         t0 = time.perf_counter()
+        if getattr(job, "embeddings", None):
+            return []
         seqs = getattr(job, "sequences", None)
         if not seqs or not isinstance(seqs, (list, tuple)):
             return []
         seq = seqs[0]
+        if (
+            getattr(seq, "indexed_embeddings", None)
+            or getattr(seq, "mm_first_page", None) is not None
+            or getattr(seq, "max_cached_pages", None) is not None
+        ):
+            return []
         existing = getattr(seq, "page_hashes", None)
         if isinstance(existing, list) and existing:
             return existing
@@ -279,8 +319,14 @@ class SwarmRestoreManager:
 
             def _fast_prepare(has_prefix_token: bool, max_new_tokens: int):
                 cur_len = len(seq.sequence_ids)
-                if cur_len == pre_seq_len:
-                    max_len = cur_len + max_new_tokens + (1 if has_prefix_token else 0)
+                if (
+                    cur_len == pre_seq_len
+                    and not has_prefix_token
+                    and getattr(seq, "max_cached_pages", None) is None
+                    and getattr(seq, "mm_first_page", None) is None
+                    and not getattr(seq, "indexed_embeddings", None)
+                ):
+                    max_len = cur_len + max_new_tokens
                     total_pages = (max_len + page_size - 1) // page_size
                     seq.page_hashes = list(pre_hashes)
                     seq.new_unique_pages = total_pages - context_pages
@@ -300,7 +346,10 @@ class SwarmRestoreManager:
     def _wrapped_cpu_store(self, page: Any, serial: int, protect: set | None = None) -> Any:
         assert self._saved_cpu_store is not None
         if getattr(self._tls, "in_alloc", False):
-            self._tls.evicted_in_alloc = True
+            pending = getattr(self._tls, "pending_fetches", None)
+            if pending:
+                pending_hashes = {h for h, _, _ in pending}
+                protect = pending_hashes if protect is None else (set(protect) | pending_hashes)
         return self._saved_cpu_store(page, serial, protect)
 
     def _wrapped_cpu_fetch(self, phash: bytes, page_index: int, serial: int) -> Any:
@@ -316,7 +365,7 @@ class SwarmRestoreManager:
         cpu_tier = getattr(getattr(self.generator, "pagetable", None), "cpu_tier", None)
         entries = getattr(cpu_tier, "entries", None) if cpu_tier is not None else None
         # Fast batched path: defer H2D copy until end of allocate_pages() so all
-        # ~117 pages flush in ONE stream context switch after ONE eviction fence.
+        # ~117 pages flush in ONE stream context switch after ONE compute->restore fence.
         if isinstance(entries, dict) and phash in entries:
             entry = entries[phash]
             pending = entry.get("pending")
@@ -326,13 +375,13 @@ class SwarmRestoreManager:
                 return entry
 
         # Fallback for pending disk-tier promotions or mock CPU tiers without entries dict.
+        # Unconditionally fence compute_stream -> restore_stream to prevent WAR/WAW races
+        # with prior-step kernels or dying-page D2H copies on reclaimed VRAM pages.
         dev = self._restore_device
         cstream = torch.cuda.current_stream(dev)
-        if getattr(self._tls, "evicted_in_alloc", False):
-            ev_evict = torch.cuda.Event()
-            ev_evict.record(cstream)
-            rstream.wait_event(ev_evict)
-            self._tls.evicted_in_alloc = False
+        ev_compute = torch.cuda.Event()
+        ev_compute.record(cstream)
+        rstream.wait_event(ev_compute)
         t0 = time.perf_counter()
         with torch.cuda.stream(rstream):
             res = self._saved_cpu_fetch(phash, page_index, serial)
@@ -343,7 +392,7 @@ class SwarmRestoreManager:
                 self.async_restore_dma_ms_sum += dt_ms
             ev_ready = torch.cuda.Event()
             ev_ready.record(rstream)
-            self._pending_ready_events.append(ev_ready)
+            self._tls_ready_events().append(ev_ready)
         return res
 
     def _flush_pending_fetches(self) -> int:
@@ -356,28 +405,30 @@ class SwarmRestoreManager:
         torch = self._get_torch()
         if rstream is None or torch is None:
             for phash, page_index, serial in fetches:
-                self._saved_cpu_fetch(phash, page_index, serial)
+                if self._saved_cpu_fetch(phash, page_index, serial) is None:
+                    raise RuntimeError("Deferred CPUPageCache fetch failed: page disappeared before flush")
             return len(fetches)
 
+        # Unconditionally fence compute_stream -> restore_stream before H2D writes so
+        # prior-step kernels or cross-job D2H evictions on reclaimed pages complete first.
         dev = self._restore_device
         cstream = torch.cuda.current_stream(dev)
-        if getattr(self._tls, "evicted_in_alloc", False):
-            ev_evict = torch.cuda.Event()
-            ev_evict.record(cstream)
-            rstream.wait_event(ev_evict)
-            self._tls.evicted_in_alloc = False
+        ev_compute = torch.cuda.Event()
+        ev_compute.record(cstream)
+        rstream.wait_event(ev_compute)
 
         t0 = time.perf_counter()
         flushed = 0
         with torch.cuda.stream(rstream):
             for phash, page_index, serial in fetches:
-                if self._saved_cpu_fetch(phash, page_index, serial) is not None:
-                    flushed += 1
+                if self._saved_cpu_fetch(phash, page_index, serial) is None:
+                    raise RuntimeError("Deferred CPUPageCache fetch failed: page evicted before flush")
+                flushed += 1
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if flushed > 0:
             ev_ready = torch.cuda.Event()
             ev_ready.record(rstream)
-            self._pending_ready_events.append(ev_ready)
+            self._tls_ready_events().append(ev_ready)
             with self._lock:
                 self.async_restore_batches_total += 1
                 self.async_restore_pages_total += flushed
@@ -385,21 +436,21 @@ class SwarmRestoreManager:
         return flushed
 
     def _join_pending_ready_events(self) -> None:
-        if not self._pending_ready_events:
+        ev_list = self._tls_ready_events()
+        if not ev_list:
             return
         torch = self._get_torch()
         if torch is not None and self._restore_device is not None:
             cstream = torch.cuda.current_stream(self._restore_device)
-            for ev in self._pending_ready_events:
+            for ev in ev_list:
                 cstream.wait_event(ev)
             with self._lock:
-                self.async_restore_stream_joins_total += len(self._pending_ready_events)
-        self._pending_ready_events.clear()
+                self.async_restore_stream_joins_total += len(ev_list)
+        ev_list.clear()
 
     def _wrapped_allocate_pages(self, *args: Any, **kwargs: Any) -> Any:
         assert self._saved_pt_alloc is not None
         self._tls.in_alloc = True
-        self._tls.evicted_in_alloc = False
         self._tls.pending_fetches = []
         try:
             out = self._saved_pt_alloc(*args, **kwargs)
@@ -408,7 +459,6 @@ class SwarmRestoreManager:
         finally:
             self._tls.pending_fetches = []
             self._tls.in_alloc = False
-            self._tls.evicted_in_alloc = False
             if not getattr(self._tls, "in_start_jobs", False):
                 self._join_pending_ready_events()
 
@@ -422,7 +472,7 @@ class SwarmRestoreManager:
                 from . import gdn_restore
 
                 prev_gdn_ctx = gdn_restore.set_active_restore_stream(
-                    rstream, self._pending_ready_events
+                    rstream, self._tls_ready_events()
                 )
             except Exception:
                 prev_gdn_ctx = None
@@ -525,23 +575,36 @@ class SwarmRestoreManager:
                     else:
                         self._agent_ckpts.pop(aid, None)
 
-            # Register ownership of the latest checkpoint for this agent.
-            if latest_ckpt not in prev_list:
-                prev_list.append(latest_ckpt)
+            # Consume pre-existing checkpoint snapshot for this job (protects shared
+            # system-prompt or anonymous checkpoints that existed before this turn started).
+            preexisting = self._job_preexisting_ckpts.pop(id(job), None)
+
+            # Register ownership of the latest checkpoint in strict MRU order (handles
+            # conversation rewinds/edits where latest_ckpt was already in prev_list).
+            if latest_ckpt in prev_list:
+                prev_list.remove(latest_ckpt)
+            prev_list.append(latest_ckpt)
             self._ckpt_owners.setdefault(latest_ckpt, set()).add(agent_id)
 
             # Candidate checkpoints to supersede:
-            #   (a) intermediate prefill checkpoints on this same chain (not owned by others)
+            #   (a) intermediate prefill checkpoints newly created by THIS turn (never
+            #       pre-existing shared/anonymous checkpoints, and never owned by others)
             #   (b) prior turn checkpoints for this agent beyond max_checkpoints_per_agent
             keep_set = set(prev_list[-self.max_checkpoints_per_agent :])
             keep_set.add(latest_ckpt)
 
             to_drop: list[bytes] = []
             for h in intermediate_ckpts:
-                if h not in keep_set:
-                    owners = self._ckpt_owners.get(h)
-                    if not owners or owners == {agent_id}:
-                        to_drop.append(h)
+                if h in keep_set:
+                    continue
+                owners = self._ckpt_owners.get(h)
+                if owners and owners != {agent_id}:
+                    continue
+                # If a checkpoint already existed before this turn started and was NOT
+                # explicitly owned by this agent, preserve it (shared prefix / anonymous).
+                if preexisting is not None and h in preexisting and owners != {agent_id}:
+                    continue
+                to_drop.append(h)
 
             for h in prev_list:
                 if h not in keep_set and h not in to_drop:
@@ -593,14 +656,22 @@ class SwarmRestoreManager:
             for coll_name in ("referenced_pages", "unreferenced_pages"):
                 coll = getattr(pagetable, coll_name, None)
                 if isinstance(coll, dict):
-                    for h, p in coll.items():
+                    try:
+                        items = list(coll.items())
+                    except RuntimeError:
+                        items = []
+                    for h, p in items:
                         if getattr(p, "kv_position", 0) == page_size and _is_content_hash(h):
                             vram_hashes.add(h)
             cpu_tier = getattr(pagetable, "cpu_tier", None)
             if cpu_tier is not None:
                 entries = getattr(cpu_tier, "entries", None)
                 if isinstance(entries, dict):
-                    for h in entries.keys():
+                    try:
+                        keys = list(entries.keys())
+                    except RuntimeError:
+                        keys = []
+                    for h in keys:
                         if _is_content_hash(h):
                             ram_hashes.add(h)
                 cpu_slots_max = int(getattr(cpu_tier, "max_slots", 0) or 0)

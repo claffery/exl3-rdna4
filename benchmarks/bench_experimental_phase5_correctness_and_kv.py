@@ -24,13 +24,14 @@ import sys
 import time
 import urllib.request
 
-BASE = "http://127.0.0.1:8081"
-VENV_PY = "/home/cole/Projects/qwen4-exl3-performance-lab/.local/runtime-prod/venv/bin/python"
-MODEL_DIR = "/home/cole/Models/EXL3-staging/Qwen4-35B-A3B-EXL3-v3-16GB-197e5d7"
-SHADOW_PATH = "/home/cole/.local/state/exl3-prod/moe-shadow-state.json.gz"
-EXP_SRC = "/home/cole/Projects/exl3-rdna4/.worktrees/experimental/src"
-TRITON_DIR = "/home/cole/Projects/qwen4-exl3-performance-lab/.local/triton"
-OUT_PATH = Path("/home/cole/.gemini/antigravity-cli/brain/6eeee5d8-a075-4140-b171-2ec9fe247ffa/scratch/phase5_correctness_kv_results.json")
+_REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
+BASE = os.environ.get("EXL3_BASE_URL", "http://127.0.0.1:8081")
+VENV_PY = os.environ.get("EXL3_VENV_PY", sys.executable)
+MODEL_DIR = os.environ.get("EXL3_MODEL_DIR", "")
+SHADOW_PATH = os.environ.get("EXL3_SHADOW_STATE", "")
+EXP_SRC = os.environ.get("EXL3_EXP_SRC", _REPO_SRC)
+TRITON_DIR = os.environ.get("TRITON_CACHE_DIR", str(Path.home() / ".cache" / "triton"))
+OUT_PATH = Path(os.environ.get("EXL3_BENCH_OUT", "phase5_correctness_kv_results.json"))
 
 
 def read_host_mem_mib() -> dict[str, float]:
@@ -127,8 +128,7 @@ def start_server(
     env = os.environ.copy()
     env.update({
         "PYTHONPATH": EXP_SRC,
-        "ROCM_PATH": "/opt/rocm",
-        "EXL3_RUNTIME_ROOT": "/home/cole/Projects/qwen4-exl3-performance-lab/.local/runtime-prod",
+        "ROCM_PATH": os.environ.get("ROCM_PATH", "/opt/rocm"),
         "EXL3_MODEL_DIR": MODEL_DIR,
         "EXL3_QSA_COMPACT_RAW_K": "1",
         "EXL3_QSA_SHARED_SINGLE_SEQ": "1",

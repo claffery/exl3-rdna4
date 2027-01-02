@@ -2214,6 +2214,8 @@ class ContinuousBatchEngine:
 
             for handle in cancels:
                 job_id = id(handle.job)
+                if self._swarm_restore is not None:
+                    self._swarm_restore.on_job_aborted(handle.job)
                 if job_id in self._active_jobs:
                     try:
                         self.generator.cancel(handle.job)
@@ -2243,8 +2245,12 @@ class ContinuousBatchEngine:
                     self._finish_handle(handle)
                     continue
                 try:
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_admitted(handle.job)
                     self.generator.enqueue(handle.job)
                 except Exception as exc:
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_aborted(handle.job)
                     handle.state.error = exc
                     with self._cond:
                         self._active_jobs.pop(id(handle.job), None)
@@ -2278,11 +2284,8 @@ class ContinuousBatchEngine:
                     handle.state.error = RuntimeError("EXL3 generation job failed") if err is None else err
                     with self._cond:
                         self._active_jobs.pop(id(job), None)
-                    if self._swarm_restore is not None and handle.agent_id is not None:
-                        try:
-                            self._swarm_restore.on_agent_turn_complete(handle.agent_id, job)
-                        except Exception:
-                            pass
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_aborted(job)
                     try:
                         self.generator.cancel(job)
                     except Exception:

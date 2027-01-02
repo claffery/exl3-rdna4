@@ -55,7 +55,7 @@ python3 scripts/verify_install.py --check-gpu
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Full environment details are in [docs/installation.md](docs/installation.md).
+Full environment details are in [docs/installation.md](docs/installation.md), and 16 GiB VRAM / multi-agent profile recipes are in [docs/tuning.md](docs/tuning.md).
 
 ## OpenAI / Open WebUI-Compatible Server
 
@@ -135,7 +135,7 @@ exl3-rdna4/
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary
 ├── tests/            # CPU unit tests for engine modules & patch integrity
-└── docs/             # architecture.md, installation.md, benchmarking.md, limitations.md
+└── docs/             # architecture.md, installation.md, tuning.md, benchmarking.md, limitations.md, windows.md
 ```
 
 ---

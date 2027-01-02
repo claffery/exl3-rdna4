@@ -589,6 +589,7 @@ class ContinuousBatchEngine:
         state_mib: int = 0,
         checkpoint_interval: int = 32768,
         gdn_single_fence: bool = False,
+        gdn_ckpt_compress: str | None = None,
         engram_ram: bool = False,
         moe_shadow=None,
         adaptive_draft_rows: bool | None = None,
@@ -612,6 +613,9 @@ class ContinuousBatchEngine:
         validate_model(model_dir)
         use_offload = bool(moe_offload_policy and moe_offload_policy.lower() not in ("none", "resident", "off"))
         os.environ["EXL3_MOE_OFFLOAD"] = "1" if use_offload else "0"
+        if gdn_ckpt_compress is not None:
+            from .gdn_compress import normalize_compress_mode
+            os.environ["EXL3_GDN_CKPT_COMPRESS"] = normalize_compress_mode(gdn_ckpt_compress)
         import torch
         from exllamav3.cache import CacheLayer_quant
         from exllamav3.cache.cache import Cache
@@ -760,6 +764,7 @@ class ContinuousBatchEngine:
                 max_history=(max(4, mtp) if mtp else 0),
                 vram_used_before_mib=hw_before_load.vram_used_mib,
                 vram_used_after_mib=hw_after_load.vram_used_mib,
+                gdn_compress_mode=gdn_ckpt_compress,
             )
             auto_cpu, auto_state = auto_size_host_caches(
                 hw_after_load,
@@ -1547,6 +1552,7 @@ class ContinuousBatchEngine:
             if self.moe_residency is not None
             else {"enabled": False}
         )
+        from .gdn_compress import get_compression_stats
         cap_snap = self.capacity_snapshot()
         return {
             "cache": cache_payload,
@@ -1556,6 +1562,7 @@ class ContinuousBatchEngine:
             "predictor_overhead": overhead_payload,
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
+            "gdn_compress": get_compression_stats(),
             "memory": read_memory_telemetry(),
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
@@ -3736,6 +3743,13 @@ def main() -> int:
     )
     ap.add_argument("--checkpoint-interval", type=int, default=32768)
     ap.add_argument("--gdn-single-fence", action="store_true")
+    ap.add_argument(
+        "--gdn-ckpt-compress",
+        type=str,
+        choices=("off", "int8_per_head", "int8_per_channel", "fp8_e4m3"),
+        default=None,
+        help="Compress stashed GDN recurrent checkpoints (default: env EXL3_GDN_CKPT_COMPRESS or off)",
+    )
     ap.add_argument("--engram-ram", action="store_true")
     ap.add_argument("--request-metrics", action="store_true")
     ap.add_argument("--moe-shadow", action="store_true", default=os.environ.get("EXL3_MOE_SHADOW") == "1")
@@ -3856,6 +3870,7 @@ def main() -> int:
             state_mib=args.state_mib,
             checkpoint_interval=args.checkpoint_interval,
             gdn_single_fence=args.gdn_single_fence,
+            gdn_ckpt_compress=args.gdn_ckpt_compress,
             engram_ram=args.engram_ram,
             moe_shadow=shadow_predictor,
             adaptive_draft_rows=args.adaptive_draft_rows,

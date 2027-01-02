@@ -25,6 +25,22 @@ def moe_offload_enabled() -> bool:
 
 
 def __getattr__(name: str):
+    if name in (
+        "CompressedGDNTensor",
+        "VALID_COMPRESS_MODES",
+        "compress_recurrent_state",
+        "compress_stashed_checkpoint",
+        "compressed_gdn_bytes_multiplier",
+        "decompress_recurrent_state",
+        "decompress_stashed_checkpoint",
+        "get_compression_stats",
+        "get_gdn_compress_mode",
+        "measure_reconstruction_quality",
+        "normalize_compress_mode",
+        "reset_compression_stats",
+    ):
+        from . import gdn_compress
+        return getattr(gdn_compress, name)
     if name in ("MoEExpertResidencyManager", "ResidencyConfig"):
         from . import moe_residency
         return getattr(moe_residency, name)
@@ -54,6 +70,18 @@ __all__ = [
     "WriteWindow",
     "budgeted_disk_type",
     "enable_single_fence_gdn",
+    "CompressedGDNTensor",
+    "VALID_COMPRESS_MODES",
+    "compress_recurrent_state",
+    "compress_stashed_checkpoint",
+    "compressed_gdn_bytes_multiplier",
+    "decompress_recurrent_state",
+    "decompress_stashed_checkpoint",
+    "get_compression_stats",
+    "get_gdn_compress_mode",
+    "measure_reconstruction_quality",
+    "normalize_compress_mode",
+    "reset_compression_stats",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

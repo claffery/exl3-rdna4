@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 
 from .adaptive_spec import read_amd_gpu_memory_mib, read_nvidia_smi_memory_mib
+from .gdn_compress import compressed_gdn_bytes_multiplier
 
 _MIB = float(1 << 20)
 _KIB_TO_MIB = 1.0 / 1024.0
@@ -503,6 +504,7 @@ def discover_cache_geometry(
     max_history: int = 0,
     vram_used_before_mib: float | None = None,
     vram_used_after_mib: float | None = None,
+    gdn_compress_mode: str | None = None,
 ) -> CacheGeometry:
     """Inspect live model/cache/generator objects to derive cache memory geometry.
 
@@ -654,6 +656,7 @@ def discover_cache_geometry(
         else:
             # Generic fallback when a recurrent cache exists without explicit per-slot dimensions.
             gdn_state_bytes_per_agent = 64.0 * _MIB
+        gdn_state_bytes_per_agent *= compressed_gdn_bytes_multiplier(gdn_compress_mode, base_bytes_per_elem=2)
 
     model_weight_vram_mib = 0.0
     if vram_used_before_mib is not None and vram_used_after_mib is not None:

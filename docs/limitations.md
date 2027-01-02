@@ -27,6 +27,9 @@ Many of the largest measured gains in `exl3-rdna4` target the specific architect
 7. **Text-only verification:**
    - Although Qwen4-35B-A3B EXL3 checkpoints may include vision projector weights (`model.visual.*`), all patches and benchmarks in this release were validated on text-only inference.
 
-## 3. AI-Assisted Development Disclosure
+## 3. Vibe-Coded Development & Fast-Moving Release Cadence
 
-Significant portions of the profiling harnesses, C++/HIP kernel prototypes, Python engine modules, unit tests, and documentation in this repository were developed with AI coding-assistant collaboration (frontier reasoning models and local coding models). Every retained kernel patch and engine feature was independently compiled for `gfx1201`, verified with automated unit tests and GPU numerical/greedy-parity checks against upstream fallbacks, and benchmarked on physical RX 9070 XT hardware before inclusion. Rejected experiments and unverified prototypes were excluded from this release.
+Be fully aware going in: **this repository is vibe-coded to all hell.** The vast majority of the C++/HIP kernel patches, profiling harnesses, Python engine modules, continuous-batching server, unit tests, and documentation were written and iterated rapidly using AI coding agents (frontier reasoning models and local coding models).
+
+- **Expect fast-moving pushes and regressions:** New capabilities, kernel experiments, and multi-agent features are pushed rapidly to `main`. Breakage, edge-case bugs, CLI/API churn, and temporary performance or memory regressions are to be expected as functionality expands.
+- **Verification is point-in-time, not a stability guarantee:** Retained patches and engine features are compiled for `gfx1201`, checked with unit tests and GPU parity/benchmark runs on an RX 9070 XT when introduced, and guarded with environment-variable fallbacks where possible — but fast iteration means things can still regress between commits. Pin a commit or tag if you want a fixed snapshot.

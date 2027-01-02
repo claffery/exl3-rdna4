@@ -1,5 +1,8 @@
 # Benchmarks
 
+> [!WARNING]
+> **Heavily vibe-coded & fast-moving:** These benchmark scripts and harnesses are vibe-coded right alongside the engine and updated frequently as new features land. Expect CLI flags, defaults, and measured numbers to shift — and expect temporary regressions across fast-moving pushes on `main`.
+
 All benchmarks run directly against the patched ExLlamaV3 engine. Set `EXL3_MODEL_DIR` or pass `--model-dir /path/to/model`.
 
 ```bash

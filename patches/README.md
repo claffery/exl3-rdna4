@@ -1,4 +1,7 @@
-# Verified ExLlamaV3 ROCm/HIP Patch Stack (`0001..0013`)
+# ExLlamaV3 ROCm/HIP Patch Stack (`0001..0013`)
+
+> [!WARNING]
+> **Heavily vibe-coded & fast-moving:** These patches are vibe-coded aggressively with AI coding agents and pushed rapidly as features expand. Expect rough edges, rebase friction, and occasional performance or correctness regressions on `main` — every behavior-changing patch includes an environment-variable kill-switch below so you can bisect or fall back to upstream if something breaks.
 
 - **Upstream Repository:** `https://github.com/turboderp-org/exllamav3`
 - **Pinned Tag / Commit:** `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`)

@@ -2,7 +2,14 @@
 
 **RDNA 4 (`gfx1201`) ROCm/HIP kernel optimizations, QSA compact KV caching, and adaptive MoE expert residency for ExLlamaV3.**
 
-`exl3-rdna4` is a standalone, MIT-licensed set of verified ROCm/HIP patches (pinned to upstream [ExLlamaV3 `v1.7.1`](https://github.com/turboderp-org/exllamav3), commit `0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) and portable Python engine modules targeting **AMD Radeon RX 9070 XT (16 GiB VRAM, `gfx1201`)**.
+> [!WARNING]
+> **Heavily Vibe-Coded & Fast-Moving — Expect Breakage and Regressions**
+>
+> - **Vibe-coded to all hell:** Almost the entire codebase — HIP/C++ kernel patches, residency managers, server/scheduler code, benchmarks, and docs — is heavily vibe-coded with AI coding agents iterating rapidly on live hardware. Do not expect clean, hand-crafted, battle-hardened production engineering.
+> - **Fast-moving pushes & expected regressions:** `main` receives frequent, aggressive pushes as new functionality, kernels, and multi-agent features are bolted on and refactored. **Regressions (performance drops, broken flags, VRAM/GTT spikes, server bugs, or broken builds) are expected** as capabilities expand.
+> - **Use at your own risk:** Pin a known-good commit/tag if you need repeatability, keep an eye on the environment-variable kill-switches below when something acts up, and treat everything here as an experimental sandbox.
+
+`exl3-rdna4` is a standalone, MIT-licensed set of experimental ROCm/HIP patches (pinned to upstream [ExLlamaV3 `v1.7.1`](https://github.com/turboderp-org/exllamav3), commit `0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) and portable Python engine modules targeting **AMD Radeon RX 9070 XT (16 GiB VRAM, `gfx1201`)**.
 
 It contains **only** reusable inference engine improvements, build/patch tooling, benchmarks, and unit tests.
 
@@ -116,4 +123,4 @@ exl3-rdna4/
 
 - **License:** MIT License ([LICENSE](LICENSE)).
 - **Upstream ExLlamaV3:** Patches modify [ExLlamaV3](https://github.com/turboderp-org/exllamav3) `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`), MIT License, Copyright (c) 2025 Turboderp. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- **Experimental preview:** `v0.1.0` is an experimental preview release; performance, correctness, and API stability are not guaranteed.
+- **Experimental & heavily vibe-coded:** This project is vibe-coded to all hell and moves fast on `main`. Functionality is actively expanding and regressions, broken edge cases, and API/flag churn are expected — performance, correctness, and stability are not guaranteed. See [docs/limitations.md](docs/limitations.md) for full caveats and disclosure.

@@ -1154,6 +1154,39 @@ class TestServerIntegration(unittest.TestCase):
                         srv.main()
             self.assertEqual(os.environ.get(ENV_ENABLE), "1")
 
+    def test_offload_split_overlap_bsz_cap_and_cpp_mgr_detection(self):
+        class _FakeMoEResidency:
+            enabled = True
+            detached = False
+            _cpp_mgr = object()
+
+            def stats(self):
+                return {"cpp_zero_sync": True, "pool_slots": 1536}
+
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4, 8, 12, 16),
+            backend=backend,
+            env={"EXL3_MOE_OFFLOAD": "1", "EXL3_MOE_CPP_RESIDENCY": "1", "EXL3_MOE_SPLIT_OVERLAP": "1"},
+        )
+        model = _FakeModel(qsa_threshold=None, cpu_embed=False)
+        hook = attach_hip_graphs_to_model(model, mgr, moe_residency=_FakeMoEResidency(), advance_fn=_fake_advance)
+
+        # bsz=1 should capture and replay cleanly via _cpp_mgr detection
+        p1 = _make_model_params(bsz=1, seqlen=10)
+        model.forward([[5]], p1)
+        model.forward([[6]], p1)
+        self.assertEqual(mgr.telemetry()["captures"], 1)
+        self.assertEqual(mgr.telemetry()["replays"], 2)
+
+        # bsz=4 with EXL3_MOE_SPLIT_OVERLAP=1 cleanly falls back to eager Patch 0012
+        p4 = _make_model_params(bsz=4, seqlen=10)
+        model.forward([[1], [2], [3], [4]], p4)
+        self.assertIn("moe_split_overlap_bsz_gt_1", mgr.telemetry()["fallback_reasons"])
+        hook.detach()
+
 
 if __name__ == "__main__":
     unittest.main()

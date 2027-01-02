@@ -1334,24 +1334,32 @@ def _discover_qsa_threshold(model: Any) -> int | None:
 
 
 def _embedding_split_idx(model: Any) -> int:
-    """Return index of first GPU block when prefix embedding runs on CPU."""
-    if not (
-        hasattr(model, "run_section")
-        and hasattr(model, "fwd_modules")
-        and hasattr(model, "first_block_idx")
-    ):
+    """Return index of first pure-GPU block after any CPU embedding / PLELayer prefix."""
+    if not (hasattr(model, "run_section") and hasattr(model, "fwd_modules")):
         return 0
-    first_idx = model.first_block_idx
     fwd_mods = model.fwd_modules
-    if not isinstance(first_idx, int) or not fwd_mods or first_idx <= 0 or first_idx >= len(fwd_mods):
+    if not fwd_mods or len(fwd_mods) < 2:
         return 0
-    for entry in fwd_mods[:first_idx]:
+    first_idx = getattr(model, "first_block_idx", 0)
+    last_host_idx = -1
+    for idx, entry in enumerate(fwd_mods[:-1]):
         mod = entry[0] if isinstance(entry, tuple) else entry
         dev = getattr(mod, "device", None)
         caps = getattr(mod, "caps", None) or {}
-        if (dev is not None and str(dev) == "cpu") or caps.get("prefer_cpu") or caps.get("x_cpu"):
-            return first_idx
-    return 0
+        is_ple = type(mod).__name__ == "PLELayer" or hasattr(mod, "ple_embedding")
+        if (
+            (dev is not None and str(dev) == "cpu")
+            or caps.get("prefer_cpu")
+            or caps.get("x_cpu")
+            or is_ple
+        ):
+            last_host_idx = idx
+    if last_host_idx < 0:
+        return 0
+    split_idx = last_host_idx + 1
+    if isinstance(first_idx, int) and first_idx > split_idx and first_idx < len(fwd_mods):
+        split_idx = first_idx
+    return split_idx if 0 < split_idx < len(fwd_mods) else 0
 
 
 def _infer_target_device(model: Any, split_idx: int, x: Any, manager_device: Any) -> tuple[Any, bool]:
@@ -1407,11 +1415,29 @@ def _populate_dev_cache(
     static_cache_seqlens: Any = None,
     static_host_seqlens: Any = None,
 ) -> None:
+    dev_keys: list[Any] = []
+    if device is not None:
+        dev_keys.append(device)
+        dev_keys.append(str(device))
+        try:
+            import torch
+
+            td = torch.device(device)
+            dev_keys.append(td)
+            if td.type == "cuda" and td.index is not None:
+                dev_keys.append(td.index)
+        except Exception:
+            pass
     for t in static_tensors:
         if t is None:
             continue
-        if device is not None:
-            dev_cache[(id(t), device)] = (t, t)
+        tid = id(t)
+        for dk in dev_keys:
+            dev_cache[(tid, dk)] = (t, t)
+        t_dev = getattr(t, "device", None)
+        if t_dev is not None:
+            dev_cache[(tid, t_dev)] = (t, t)
+            dev_cache[(tid, str(t_dev))] = (t, t)
     if static_cache_seqlens is not None and static_host_seqlens is not None:
         dev_cache[(id(static_cache_seqlens), "cpu")] = (static_cache_seqlens, static_host_seqlens)
         try:
@@ -1632,17 +1658,53 @@ class ModelForwardHIPGraphHook:
             mr_active = bool(getattr(mr, "enabled", True)) and not bool(getattr(mr, "detached", False))
             if mr_active:
                 moe_offload = True
-                moe_cpp_residency = bool(getattr(mr, "cpp_residency", False))
+                cpp_attr = getattr(mr, "cpp_residency", None)
+                if cpp_attr is not None:
+                    moe_cpp_residency = bool(cpp_attr)
+                elif getattr(mr, "_cpp_mgr", None) is not None:
+                    moe_cpp_residency = True
+                else:
+                    moe_cpp_residency = False
                 pool_slots = getattr(mr, "pool_slots", None)
+                if pool_slots is None and hasattr(mr, "stats"):
+                    try:
+                        mr_st = mr.stats()
+                        if not moe_cpp_residency:
+                            moe_cpp_residency = bool(mr_st.get("cpp_zero_sync", False))
+                        raw_ps = mr_st.get("pool_slots")
+                        if raw_ps is not None:
+                            pool_slots = int(raw_ps)
+                    except Exception:
+                        pass
+
+        eff_moe_offload = (
+            self.manager._default_moe_offload if moe_offload is None else moe_offload
+        )
+        eff_offload_on = (
+            _env_truthy(ENV_MOE_OFFLOAD, default=False, env=self.manager._env)
+            if eff_moe_offload is None
+            else bool(eff_moe_offload)
+        )
+        if eff_offload_on:
+            env_map = self.manager._env if self.manager._env is not None else os.environ
+            split_on = _env_truthy("EXL3_MOE_SPLIT_OVERLAP", default=True, env=env_map)
+            if split_on:
+                raw_cap = env_map.get("EXL3_HIP_GRAPH_OFFLOAD_MAX_BSZ", "1")
+                try:
+                    offload_max_bsz = int(str(raw_cap).strip())
+                except ValueError:
+                    offload_max_bsz = 1
+                if offload_max_bsz > 0 and bsz > offload_max_bsz:
+                    return GraphEligibility(
+                        False, f"moe_split_overlap_bsz_gt_{offload_max_bsz}"
+                    )
 
         return check_decode_eligibility(
             num_rows=num_rows,
             max_bucket=self.manager.max_bucket,
             tp=bool(getattr(self.model, "loaded_tp", False)),
             is_prefill=bool(params.get("prefill", False)),
-            moe_offload=(
-                self.manager._default_moe_offload if moe_offload is None else moe_offload
-            ),
+            moe_offload=eff_moe_offload,
             moe_cpp_residency=(
                 self.manager._default_moe_cpp_residency
                 if moe_cpp_residency is None
@@ -1859,12 +1921,18 @@ class ModelForwardHIPGraphHook:
             if do_eager:
                 return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
 
-            # Run CPU embedding prefix eagerly when Embedding resides on host.
+            # Run CPU embedding / PLE prefix eagerly when present before GPU layers.
             x_gpu_in = x
             if split_idx > 0:
                 for m in getattr(self.model, "_get_prefetch_layers", ()):
                     m.prefetch(x, params)
                 x_gpu_in = self.model.run_section(x, params, 0, split_idx, False)
+                _flush_hc_if_available(params)
+                params.pop("_gr_export_next", None)
+                params.pop("resid_defer", None)
+                pending_pre = params.pop("resid_pending", None)
+                if pending_pre is not None:
+                    x_gpu_in = x_gpu_in + pending_pre
 
             if do_capture:
                 return self._capture_and_replay(
@@ -1922,6 +1990,17 @@ class ModelForwardHIPGraphHook:
                 entry.total_replay_ms += replay_ms
                 self.manager._replays += 1
                 self.manager._replay_ms_sum += replay_ms
+            # Keep GDNLayerState.spec_shape synchronized on host after graph replay so
+            # subsequent MTP draft rewinds (replay_job) see the replayed (bsz, q_len, 1).
+            if key.recurrent_history:
+                rs = params.get("recurrent_states")
+                if rs:
+                    rcache = getattr(rs[0], "cache", None)
+                    if rcache is not None and hasattr(rcache, "get_all_recurrent_layers"):
+                        spec_shape = (key.bsz, key.q_len, 1)
+                        for rsl in rcache.get_all_recurrent_layers().values():
+                            if hasattr(rsl, "spec_shape"):
+                                rsl.spec_shape = spec_shape
             self._advance_fn(input_ids, params, self.model)
             return out
         except Exception as exc:

@@ -307,6 +307,9 @@ class PerStreamSpecController:
         self.cooldown_interval = max(1, int(cooldown_interval))
         self.min_dwell_steps = int(min_dwell_steps)
         self._jobs: dict[Any, _StreamState] = {}
+        self._completed_steps: int = 0
+        self._completed_proposed: int = 0
+        self._completed_accepted: int = 0
 
     def _get_or_create(self, job_id: Any) -> _StreamState:
         st = self._jobs.get(job_id)
@@ -454,13 +457,19 @@ class PerStreamSpecController:
 
     def remove_job(self, job_id: Any) -> bool:
         """Remove tracked state for a completed/cancelled job."""
-        return self._jobs.pop(job_id, None) is not None
+        st = self._jobs.pop(job_id, None)
+        if st is None:
+            return False
+        self._completed_steps += st.total_steps
+        self._completed_proposed += st.total_proposed
+        self._completed_accepted += st.total_accepted
+        return True
 
     def telemetry(self) -> dict[str, Any]:
         n = len(self._jobs)
-        total_steps = sum(s.total_steps for s in self._jobs.values())
-        total_prop = sum(s.total_proposed for s in self._jobs.values())
-        total_acc = sum(s.total_accepted for s in self._jobs.values())
+        total_steps = self._completed_steps + sum(s.total_steps for s in self._jobs.values())
+        total_prop = self._completed_proposed + sum(s.total_proposed for s in self._jobs.values())
+        total_acc = self._completed_accepted + sum(s.total_accepted for s in self._jobs.values())
         mean_ewma = (sum(s.ewma_accept for s in self._jobs.values()) / n) if n > 0 else None
         mean_depth = (sum(s.target_depth for s in self._jobs.values()) / n) if n > 0 else None
         return {

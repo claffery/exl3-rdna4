@@ -16,6 +16,11 @@ from .adaptive_spec import (
 )
 from .cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
 from .gdn_restore import enable as enable_single_fence_gdn
+from .hybrid_spec import (
+    HybridDraftArbiter,
+    PerStreamSpecController,
+    PromptLookupDrafter,
+)
 from .moe_shadow import MoEShadowPredictor
 
 
@@ -54,6 +59,9 @@ __all__ = [
     "WriteWindow",
     "budgeted_disk_type",
     "enable_single_fence_gdn",
+    "HybridDraftArbiter",
+    "PerStreamSpecController",
+    "PromptLookupDrafter",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

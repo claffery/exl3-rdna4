@@ -240,6 +240,10 @@ class WorkloadCostEstimator:
         # Per-agent and per-workload-bucket expected output length trackers
         self._agent_output_stats: dict[str, _RollingStat] = {}
         self._bucket_output_stats: dict[str, _RollingStat] = {}
+        # Online client-hint reliability tracker (maps agent_id -> EWMA relative hint error)
+        self._agent_hint_err_ewma: dict[str, float] = {}
+        self._agent_hint_samples: dict[str, int] = {}
+        self._last_hints: dict[int | str, float] = {}
 
         # Predicted vs. actual completion tracking
         self._error_records: deque[tuple[float, float]] = deque(maxlen=max(16, int(self.config.error_window)))
@@ -368,11 +372,18 @@ class WorkloadCostEstimator:
 
         if req.expected_output_tokens is not None and req.expected_output_tokens > 0:
             hint = float(min(max_toks, max(1, int(req.expected_output_tokens))))
-            # Trust explicit hint strongly when we lack agent history, blend when history exists
-            hint_w = 6.0 if (agent_stat is None or agent_stat.count < 3) else 3.0
+            self._last_hints[req.request_id] = hint
+            # Automatically discount client hints that historically mispredict actual length
+            hint_err = self._agent_hint_err_ewma.get(req.agent_id, 0.0) if req.agent_id else 0.0
+            hint_n = self._agent_hint_samples.get(req.agent_id, 0) if req.agent_id else 0
+            if hint_n >= 1 and hint_err > 0.5:
+                # Bad/adversarial hint -> decay weight aggressively so observed history dominates
+                hint_w = max(0.15, 1.5 / (1.0 + 4.0 * hint_err * hint_err))
+            else:
+                hint_w = 5.0 if (agent_stat is None or agent_stat.count < 2) else 2.0
             weighted_sum += hint * hint_w
             total_weight += hint_w
-            evidence_samples += 4
+            evidence_samples += 4 if hint_w >= 1.5 else 1
 
         predicted = max(1.0, min(float(max_toks), weighted_sum / total_weight))
 
@@ -607,9 +618,21 @@ class WorkloadCostEstimator:
                             key=lambda kv: kv[1].last_seen,
                         )[0]
                         self._agent_output_stats.pop(oldest, None)
+                        self._agent_hint_err_ewma.pop(oldest, None)
+                        self._agent_hint_samples.pop(oldest, None)
                     astat = _RollingStat()
                     self._agent_output_stats[agent_id] = astat
                 astat.update(float(out_toks), alpha_out, now)
+                if estimate is not None and estimate.request_id in self._last_hints:
+                    hint_val = self._last_hints.pop(estimate.request_id)
+                    rel_h_err = abs(hint_val - float(out_toks)) / max(16.0, float(out_toks))
+                    prev_e = self._agent_hint_err_ewma.get(agent_id)
+                    self._agent_hint_err_ewma[agent_id] = (
+                        rel_h_err if prev_e is None else 0.5 * prev_e + 0.5 * rel_h_err
+                    )
+                    self._agent_hint_samples[agent_id] = self._agent_hint_samples.get(agent_id, 0) + 1
+            elif estimate is not None:
+                self._last_hints.pop(estimate.request_id, None)
 
             # 5. Record predicted vs. actual execution time error
             if estimate is not None:

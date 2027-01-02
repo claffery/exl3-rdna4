@@ -992,19 +992,22 @@ class AdaptiveWorkloadScheduler:
                 for sc, reason, rec in scored:
                     is_heavy = self._is_heavy_prefill(rec)
                     is_starving = reason == "starvation_prevention"
-                    if is_heavy and not is_starving:
+                    if is_heavy:
+                        # Always respect max_concurrent_prefills so multiple heavy cold prefills
+                        # do not pile into active slots and serialize/starve each other.
                         if cfg.max_concurrent_prefills > 0 and active_heavy >= cfg.max_concurrent_prefills:
                             continue
-                        if reserve_fast_lane and active_count > 0:
-                            # Keep last slot reserved for short/warm/interactive fast lane
-                            # unless no other work is active
-                            continue
-                        if (
-                            self._last_memory_pressure >= cfg.memory_pressure_defer_threshold
-                            and active_count > 0
-                        ):
-                            self._memory_deferrals_total += 1
-                            continue
+                        if not is_starving:
+                            if reserve_fast_lane and active_count > 0:
+                                # Keep last slot reserved for short/warm/interactive fast lane
+                                # unless no other work is active or a heavy job is starving
+                                continue
+                            if (
+                                self._last_memory_pressure >= cfg.memory_pressure_defer_threshold
+                                and active_count > 0
+                            ):
+                                self._memory_deferrals_total += 1
+                                continue
                     chosen = (sc, reason, rec)
                     break
 

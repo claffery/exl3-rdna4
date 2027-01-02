@@ -32,7 +32,9 @@ from exl3_rdna4.tool_parser import (
     format_raon_messages,
 )
 
-RAON_MODEL_DIR = Path(os.environ.get("RAON_MODEL_DIR", "/home/cole/Models/KRAFTON/Raon-1-nano"))
+RAON_MODEL_DIR = Path(
+    os.environ.get("RAON_MODEL_DIR", str(Path.home() / "Models" / "KRAFTON" / "Raon-1-nano"))
+)
 HAS_RAON_WEIGHTS = (RAON_MODEL_DIR / "config.json").is_file() and (
     RAON_MODEL_DIR / "model-00001-of-00002.safetensors"
 ).is_file()

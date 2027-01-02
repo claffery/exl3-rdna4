@@ -24,7 +24,7 @@ Example usage:
   # Run PLE bitrate ablation reusing a completed 4.0bpw work dir
   python scripts/raon1_nano/quantize_raon.py --ple-ablation \\
       --ple-bits-list 2,3,4,6,16 \\
-      --reuse-work-dir /home/cole/Models/EXL3-staging/raon1-nano-work-4.0bpw
+      --reuse-work-dir ~/Models/EXL3-staging/raon1-nano-work-4.0bpw
 """
 from __future__ import annotations
 
@@ -42,12 +42,10 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_IN_DIR = Path("/home/cole/Models/KRAFTON/Raon-1-nano")
-DEFAULT_OUT_ROOT = Path("/home/cole/Models/KRAFTON")
-DEFAULT_WORK_ROOT = Path("/home/cole/Models/EXL3-staging")
-DEFAULT_PYTHON = Path(
-    "/home/cole/Projects/qwen4-exl3-performance-lab/.local/runtime-dev/venv/bin/python"
-)
+DEFAULT_IN_DIR = Path.home() / "Models" / "KRAFTON" / "Raon-1-nano"
+DEFAULT_OUT_ROOT = Path.home() / "Models" / "KRAFTON"
+DEFAULT_WORK_ROOT = Path.home() / "Models" / "EXL3-staging"
+DEFAULT_PYTHON = Path(sys.executable)
 
 # Priority order: 4.0bpw primary -> 6.0bpw -> 3.0bpw -> 8.0bpw.
 PRESETS: dict[str, dict[str, Any]] = {

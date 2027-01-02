@@ -35,11 +35,11 @@ for _p in (REPO_ROOT / "third_party" / "exllamav3", REPO_ROOT / "src"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-DEFAULT_MODEL_DIR = Path("/home/cole/Models/KRAFTON/Raon-1-nano")
+DEFAULT_MODEL_DIR = Path.home() / "Models" / "KRAFTON" / "Raon-1-nano"
 
 
 # ---------------------------------------------------------------------------------------------
-# Pure-PyTorch reference matching /home/cole/Models/KRAFTON/Raon-1-nano/modeling_raon1_nano.py
+# Pure-PyTorch reference matching KRAFTON/Raon-1-nano/modeling_raon1_nano.py
 # ---------------------------------------------------------------------------------------------
 @dataclasses.dataclass
 class RefRaonConfig:

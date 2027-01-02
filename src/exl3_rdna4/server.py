@@ -34,6 +34,7 @@ from .adaptive_capacity import (
     discover_hardware,
 )
 from .adaptive_spec import AdaptiveSpeculativeController
+from .hip_graphs import HIPGraphDecodeManager
 from .agent_slots import (
     AgentSlotTracker,
     AgentSlotsFullError,
@@ -372,6 +373,7 @@ class ContinuousBatchEngine:
         moe_shadow=None,
         moe_trace=None,
         moe_residency=None,
+        hip_graphs: HIPGraphDecodeManager | None = None,
         adaptive_draft_rows: bool | None = None,
         draft_max_rows: int | None = None,
         spec_disable_at_batch: int = 0,
@@ -409,6 +411,22 @@ class ContinuousBatchEngine:
         self.moe_shadow = moe_shadow
         self._moe_trace = moe_trace
         self.moe_residency = moe_residency
+        if hip_graphs is not None:
+            self.hip_graphs: HIPGraphDecodeManager = hip_graphs
+        else:
+            res_pool_slots = None
+            if moe_residency is not None and hasattr(moe_residency, "stats"):
+                try:
+                    raw_ps = moe_residency.stats().get("pool_slots")
+                    if raw_ps is not None:
+                        res_pool_slots = int(raw_ps)
+                except Exception:
+                    res_pool_slots = None
+            self.hip_graphs = HIPGraphDecodeManager.from_env(
+                device=None,
+                moe_offload=True if moe_residency is not None else None,
+                pool_slots=res_pool_slots,
+            )
         self._spec_disable_at_batch = max(0, int(spec_disable_at_batch))
         self._base_draft_max_rows: int = (
             max(0, int(draft_max_rows))
@@ -1556,6 +1574,7 @@ class ContinuousBatchEngine:
             "predictor_overhead": overhead_payload,
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
+            "hip_graphs": self.hip_graphs.telemetry(),
             "memory": read_memory_telemetry(),
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
@@ -3753,6 +3772,11 @@ def main() -> int:
     ap.add_argument("--moe-offload-pool-slots", type=int, default=None)
     ap.add_argument("--moe-offload-per-layer-reserved", type=int, default=0)
     ap.add_argument("--moe-offload-shadow-state", type=Path, default=None)
+    ap.add_argument(
+        "--hip-graphs",
+        action="store_true",
+        help="Enable bucketed HIP Graph capture/replay for zero-sync decode (sets EXL3_HIP_GRAPH_DECODE=1)",
+    )
     ap.add_argument("--min-free-vram-mib", type=int, default=300)
     ap.add_argument("--spec-disable-at-batch", type=int, default=0)
     ap.add_argument(
@@ -3813,6 +3837,8 @@ def main() -> int:
         help="Adaptive agent-slot multiplier over --max-batch (default: 4; env: EXL3_GPU_BATCH_OVERSUBSCRIPTION)",
     )
     args = ap.parse_args()
+    if args.hip_graphs:
+        os.environ["EXL3_HIP_GRAPH_DECODE"] = "1"
 
     model_aliases: list[str] = []
     for item in args.model_alias:

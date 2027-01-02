@@ -23,8 +23,11 @@ It contains **only** reusable inference engine improvements, build/patch tooling
   - Compacts QSA `raw_k` from `(num_pages, 256, D)` to a 32-row intra-page ring (`800 -> 100 MiB` at 320K, `1,280 -> 160 MiB` at 512K) with bit-exact pooled keys, and cuts cold single-request MTP Triton compile stalls (`2,999 -> 1,266 ms`).
 - **Zero-Sync GPU-Autonomous MoE Expert Residency, Split Hit/Miss Overlap & Hardware SDMA Prefill Prefetch (`patches/0006, 0009, 0011, 0012, 0013` + `src/exl3_rdna4/moe_residency.py`):**
   - Zero-pruning dynamic expert offloading (`EXL3_MOE_OFFLOAD=0` default kill-switch) with compacted per-layer pinned GPU slabs (reclaiming `+1.49 to +2.77 GiB` real VRAM), **per-layer cache reservations**, **prefill transient-slot isolation (`EXL3_MOE_PREFILL_ISOLATE=1`)**, **pure GPU-autonomous C++/HIP clock-LRU + multi-WGP `int4` zero-copy PCIe fills (`12.5–14.34 GB/s`, completely eliminating `selected_experts.cpu()`)**, **bit-exact split hit/miss decode overlap (`0012`)**, and **Hardware SDMA contiguous double-buffered layer-ahead MoE prefill prefetching (`0013`, `EXL3_MOE_PREFILL_SDMA=1`)** — streaming Layer `L+1`'s entire offloaded expert slab via `0`-WGP hardware SDMA while Layer `L` runs uncontended 32-WGP `exl3_moe` + Layer `L+1` Attention/GDN (cutting exposed 42K prefill PCIe stall by **99.75%**, `10,828 ms -> 26.8 ms`, lifting 42K prefill from `1,608 -> 3,683 tok/s`, **2.29× faster** with 100% bit-exact parity).
-- **Adaptive Capacity, Multi-Agent Slots, Shared-Prefix Queue Promotion & RAM-First Caching (`patches/0010` + `src/exl3_rdna4/`):**
-  - Hardware-agnostic `AdaptiveCapacityManager` (`adaptive_capacity.py`) with exact target+draft KV/GDN cache geometry (`4,576 B/tok` VRAM / `4,224 B/tok` RAM for Q2 QSA), auto-sized host RAM caches, configurable `--gpu-batch-oversubscription` for low-batch 1M+ RAM-context swarms (`deep2`), persistent `AgentSlotTracker` (`agent_slots.py`), loopback-only OpenAI-compatible `exl3-rdna4-server` (`server.py`, `tool_parser.py`) with warm-priority prefill-capped admission and live **shared-prefix KV/GDN queue promotion**, fine-grained 7-phase cache restoration telemetry (`0010`), non-blocking 2-slot pinned staging ring + `torch.cuda.Event` GDN unstash (`gdn_restore.py`, `EXL3_GDN_ASYNC_FENCE=1`), budgeted checkpoint-only disk persistence (`cache_persistence.py`), strictly observational shadow-mode MoE predictor (`moe_shadow.py`), and batch-adaptive `draft_max_rows` controller (`adaptive_spec.py`).
+- **Swarm Context Scaling, Live Hybrid Speculation, Resident HIP Graphs & Optional GDN Compression (`patches/0010, 0014` + `src/exl3_rdna4/`):**
+  - Hardware-agnostic `AdaptiveCapacityManager` (`adaptive_capacity.py`) with exact target+draft KV/GDN cache geometry (`4,576 B/tok` VRAM / `4,224 B/tok` RAM for Q2 QSA; `7,392` / `7,040 B/tok` for Q4), geometry-aware auto-sized host RAM caches, configurable `--gpu-batch-oversubscription`, persistent `AgentSlotTracker` (`agent_slots.py`), and loopback-only OpenAI-compatible `exl3-rdna4-server` (`server.py`, `tool_parser.py`).
+  - **`SwarmRestoreManager` (`swarm_restore.py`, default ON):** Per-agent GDN checkpoint compaction (retaining latest checkpoint + shared prefixes), off-loop page hashing, batched asynchronous `restore_stream` KV DMA + deferred-sync GPU GDN upload (`gdn_restore.py`), and 3-tier cache-affinity scheduling (`vram_hot` > `ram_warm` > `cold`) — validated at **`50 × 30K` (`1.51M`) and `64 × 30K` (`1.93M`)** logical distributed context tokens across 6 active slots (`192/192` genuine cached restorations, `0` re-prefills, `0` leaks).
+  - **Opt-in Adaptive Workload-Aware Scheduler (`workload_estimator.py`, `adaptive_scheduler.py`, `EXL3_ADAPTIVE_SCHEDULER=0`):** Zero-LLM self-tuning request cost estimator, hybrid SRPT + cache-affinity + fast-lane + dependency-DAG + aging/fairness scheduler, safe cooperative chunked prefill (`512/1024/2048/4096`) between `Generator.iterate()` steps, OpenAI-compatible optional metadata (`priority`, `expected_output_tokens`, `latency_sensitive`, `preemptible`, `blocking_dependencies`), and versioned telemetry (`schema_version: "1.0"`). See [docs/adaptive_scheduler.md](docs/adaptive_scheduler.md).
+  - **Opt-in Experimental Accelerators (all `0`/`off` by default):** Live `ModelForwardHIPGraphHook` bucketed HIP graph capture/replay (`hip_graphs.py`, strictly resident-only unless `EXL3_HIP_GRAPH_ALLOW_OFFLOAD=1`), live `LiveHybridSpecHook` prompt-lookup n-gram + per-stream adaptive speculative decoding (`hybrid_spec.py`), GPU-side compressed GDN checkpoints (`gdn_compress.py`, `int8_per_channel` / `fp8_e4m3`, `~2.0×` smaller, opt-in lossy), RDNA 4 QSA split-K auto-tuner (`qsa_tuner.py`), oversized MoE planner (`oversized_moe.py`), and Patch `0014` decode speculative MoE prefetch (`decode_prefetch.py`).
 
 ---
 
@@ -44,6 +47,9 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 | **6-stream 256K–448K Q2 (`swarm6`)** | 6 slots (`262K` default @ `7.25G`; `448K` decode @ `6.75G`), `pool=1536`, MTP4 (`0011..0013`) | **300.9–312.6 tok/s** sustained (**`50.2–52.7`/agent**, `320.4–336.2` 4s, Jain `0.9999–1.0000`, P95 `39.2–41.4 ms`, 0 GTT spillover) |
 | **6 × 64K independent populated contexts** | `393,216` live tokens across 6 slots, Q2 KV (`0011`) | **259.9 tok/s** (`44.2`/agent, P95 `38.7 ms`, `98.30%` dec hit), **6/6** deep needles PASS, **0** leaks |
 | **8 × 64K RAM-tier overflow (`524K > 458.7K`)** | `2,048 MiB` `CPUPageCache`, `ckpt=32768`, `EXL3_GDN_ASYNC_FENCE=1` | **0.299–0.348 s TTFT** (`196.5–204.9 ms` RAM restore, `512` RAM pages, `0.107 s` VRAM, **0** SSD bytes) (measured vs uncached 64K prefill baseline; see docs/benchmarking.md) |
+| **50 × 30K / 64 × 30K Swarm (`SwarmRestoreManager`)** | 6 active slots, `8 GiB` Q2 RAM KV + `1.5 GiB` `int8` GDN, `30K` exact tok/agent | **`1.51M` / `1.93M` logical tok**, **`192/192` (`100%`)** genuine cached restores, `0` re-prefills, `P50 4.00–4.17 s` / `P95 6.90–7.53 s`, `48/49 (98.0%)` 30K tool calls, `0` leaks, `9.61–9.86 GiB` RAM free |
+| **Live Hybrid Spec + Resident HIP Graphs** | Opt-in (`EXL3_HYBRID_SPEC=1`; `EXL3_HIP_GRAPH_DECODE=1` resident 32K Q2) | Hybrid spec offload: **`228.1` (`+7.8%`)** 1s code (exact SHA) / **`112.3` (`+20.0%`)** prose; resident + HIP graphs: **`237.7`** 1s code / **`247.0`** isolated (`+73.3%` A/B), `0.166 ms` avg replay |
+| **Adaptive Workload-Aware Scheduler** | Opt-in (`--adaptive-scheduler`), live `swarm6` A/B (63.9K + bursts) | **`1.75×–2.02×`** lower short P95 TTFT (`2.19→1.25 s`, `3.22→1.59 s`), **`109.3%`** uncontended 63.9K prefill (`2,872 tok/s`), `0.795 s` MAE, `100%` bit-exact SHA-256 & `18/18` soak needles, `0` leaks/swap/GTT spill |
 | Zero-sync + split-overlap + SDMA parity | 10/10 single-stream arms + 6/6 multi-stream `6×32K` SDMA A/B | **100% bit-exact SHA-256** (`8.0G` = **197.2 tok/s**, `92.9%` of resident; `6×32K` SDMA = **6/6 exact stream match**) |
 
 ---
@@ -97,6 +103,15 @@ Every behavior-changing patch preserves the original upstream ExLlamaV3 path beh
 | `EXL3_MOE_FUSED_ROWS` | `512` | Set `>= chunk_size` (e.g. `2048` for `chunk=2048`) to eliminate 40 GPU→CPU syncs/chunk |
 | `EXL3_GPU_BATCH_OVERSUBSCRIPTION` | `4` | Adaptive agent-slot multiplier over `max_batch` (e.g. `6` for 12 RAM agents on `max_batch=2`) |
 | `EXL3_GDN_ASYNC_FENCE` | `1` | Event-fenced 2-slot pinned staging ring for GDN unstash (`0` = blocking sync) |
+| `EXL3_SWARM_COMPACT_CKPTS` | `1` | Per-agent GDN checkpoint compaction preserving shared prefixes (`0` = disabled) |
+| `EXL3_SWARM_ASYNC_RESTORE` | `1` | Batched async `restore_stream` KV DMA + deferred-sync GDN upload (`0` = sync) |
+| `EXL3_GDN_CKPT_COMPRESS` | `off` | Opt-in lossy GDN RAM checkpoint compression (`off` / `int8_per_channel` / `fp8_e4m3`) |
+| `EXL3_HYBRID_SPEC` | `0` | Opt-in live prompt-lookup + per-stream adaptive speculative decoding (`1` = enable) |
+| `EXL3_HIP_GRAPH_DECODE` | `0` | Opt-in live bucketed HIP graph decode capture/replay (resident-only by default) |
+| `EXL3_HIP_GRAPH_ALLOW_OFFLOAD` | `0` | Keep `0`: blocks HIP graphs when `EXL3_MOE_OFFLOAD=1` to prevent offload regressions |
+| `EXL3_QSA_GFX1201_TUNE` | `0` | Opt-in RDNA 4 QSA split-K auto-tuner (`1` = enable) |
+| `EXL3_MOE_DECODE_SPEC_PREFETCH` | `0` | Opt-in Patch `0014` layer-ahead decode speculative MoE prefetch (`1` = enable) |
+| `EXL3_ADAPTIVE_SCHEDULER` | `0` | Opt-in Adaptive Workload-Aware Scheduler & cooperative chunked prefill (`1` = enable) |
 
 ---
 
@@ -109,12 +124,12 @@ exl3-rdna4/
 ├── THIRD_PARTY_NOTICES.md
 ├── CHANGELOG.md
 ├── pyproject.toml
-├── patches/          # Verified patches 0001..0013 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
-├── src/exl3_rdna4/   # Continuous-batching server, tool parser, adaptive capacity, agent slots, MoE residency, shadow predictor, cache persistence, GDN restore, adaptive spec
+├── patches/          # Verified patches 0001..0014 + UPSTREAM_PIN (v1.7.1 / 0ae901ba)
+├── src/exl3_rdna4/   # Continuous-batching server, SwarmRestoreManager, live HIP graphs, hybrid spec, GDN compress, adaptive capacity, agent slots, MoE residency, QSA tuner, oversized MoE
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary
 ├── tests/            # CPU unit tests for engine modules & patch integrity
-└── docs/             # architecture.md, installation.md, tuning.md, benchmarking.md, limitations.md
+└── docs/             # architecture.md, adaptive_scheduler.md, installation.md, tuning.md, benchmarking.md, limitations.md
 ```
 
 ---

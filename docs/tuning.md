@@ -92,15 +92,21 @@ For `deep2` (12 RAM-backed agent slots on `max_batch=2`), add `--max-batch 2 --d
 - **Seed with passive shadow telemetry (`--moe-shadow` / `--moe-offload-shadow-state`):** frequency-seeded `hybrid_pin_lru` pins the hottest experts globally across layers, keeping decode hit rates high even at `6.70–7.00 GiB`.
 
 ### Host RAM KV Tier & GDN Checkpoints
-- **RAM KV (`--cpu-cache-mib`):** `4,224 B/tok` for Q2 QSA (11 layers, omitting `raw_k`):
-  - `2,048 MiB` → `~508K` RAM tokens
-  - `3,072 MiB` → `~762K` RAM tokens (auto-sized default on 32 GiB RAM)
-  - `4,096 MiB` → `~1.016M` RAM tokens
-  - Set `--cpu-cache-mib 0 --state-mib 0` to let `auto_size_host_caches()` scale automatically from available system RAM.
-- **GDN Recurrent State (`--state-mib` & `--checkpoint-interval`):**
-  - Each stashed Qwen4 GDN checkpoint is **`32.02 MiB`** (`1,280 MiB` holds ~`40` checkpoints; `2,048 MiB` holds ~`63`). For 6+ concurrent multi-turn agents with `--checkpoint-interval 8192`, set `--state-mib 2048` (or let `auto_size_host_caches()` allocate its 62%/38% KV/state split on ample RAM) to avoid recurrent-cache evictions.
+- **RAM KV (`--cpu-cache-mib`):** `4,224 B/tok` for Q2 QSA (`7,040 B/tok` for Q4 QSA, 11 layers omitting `raw_k`):
+  - `2,048 MiB` → `~508K` Q2 RAM tokens (`~770K` total with 262K VRAM)
+  - `3,072 MiB` → `~762K` Q2 RAM tokens (auto-sized baseline on 32 GiB RAM)
+  - `4,096 MiB` → `~1.016M` Q2 RAM tokens (`~1.28M` total with 262K VRAM)
+  - `8,192 MiB` → `~2.03M` Q2 RAM tokens (`~2.30M` total — verified up to `64 × 30K = 1.93M` logical tokens with `9.61 GiB` host RAM free)
+  - Set `--cpu-cache-mib 0 --state-mib 0` to let `auto_size_host_caches()` scale automatically using exact discovered KV/GDN geometry (`adaptive_capacity.py`).
+- **GDN Recurrent State (`--state-mib`, `--checkpoint-interval` & `SwarmRestoreManager`):**
+  - Each uncompressed Qwen4 GDN checkpoint is **`32.01 MiB`** (`1,280 MiB` holds ~`40` checkpoints; `2,048 MiB` holds ~`63`). With `SwarmRestoreManager` (`EXL3_SWARM_COMPACT_CKPTS=1`, default ON), superseded intermediate per-agent checkpoints are automatically compacted while keeping each agent's latest checkpoint and shared prefixes intact.
+  - Opt-in lossy GDN compression (`EXL3_GDN_CKPT_COMPRESS=int8_per_channel` or `fp8_e4m3`) cuts checkpoint size nearly in half (`17.18` / `16.94 MiB`, `~5.1–5.9 ms` GPU unstash) for 50–64+ persistent agents, but remains **off by default** (`off`) so production stays lossless unless explicitly opted in.
   - Hybrid GDN models can only resume cached KV prefixes up to the latest page that **also has a stashed GDN checkpoint**.
   - **`--checkpoint-interval 8192`** is the sweet spot for multi-agent swarms: it cuts worst-case shared-prefix replay from `32K -> 8K` tokens (and fits `6 × 64K` independent sessions inside `2,048 MiB`), whereas `256` thrashes `RecurrentCache` and `32768` misses 12K–30K shared prefixes.
+
+### Opt-In Experimental Accelerators (Live HIP Graphs & Hybrid Speculation)
+- **Live Hybrid Speculative Decoding (`EXL3_HYBRID_SPEC=1`):** Enables prompt-lookup n-gram drafting + per-stream adaptive depth inside `Generator.iterate()` (`+7.8%` 1s code / `+20.0%` 1s prose with exact greedy SHA-256 parity). Safe on both resident and MoE-offload profiles.
+- **Live Bucketed HIP Graph Decode (`EXL3_HIP_GRAPH_DECODE=1`):** Recommended **only on 100% resident profiles (`EXL3_MOE_OFFLOAD=0`)**, where it delivers up to `+73.3%` 1s / `+11.8%` 4s isolated steady-state decode gains (`0.166 ms` avg replay). Leave `EXL3_HIP_GRAPH_ALLOW_OFFLOAD=0` (default) so MoE-offload servers automatically guard against graph replay regressions.
 
 ### Ephemeral UI Helpers & Agent Slot Cleanup
 - Stateless background helper calls without an explicit agent ID (such as Open WebUI's `### Task:` title, tags, follow-up, search-query, autocomplete, and emoji generators) are automatically detected and released immediately upon completion (`agent_slots.ephemeral_auto_released_total`), keeping **1 chat = 1 warm agent slot** instead of 4.

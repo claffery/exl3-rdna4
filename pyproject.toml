@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exl3-rdna4"
-version = "0.1.0"
+version = "0.3.0"
 description = "RDNA 4 (gfx1201) ROCm/HIP kernel patches and inference engine extensions for ExLlamaV3"
 readme = "README.md"
 license = "MIT"

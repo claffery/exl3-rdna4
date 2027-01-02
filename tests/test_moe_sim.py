@@ -29,9 +29,18 @@ class AdaptiveSimTests(unittest.TestCase):
             prefetch_k=4,
             layer_compute_us=50.0,
         )
-        self.assertEqual(len(report['results']), 4 * len(budgets))
+        self.assertEqual(len(report['results']), 5 * len(budgets))
         policies = {r['policy'] for r in report['results']}
-        self.assertEqual(policies, {'lru', 'frequency-pinned', 'hybrid-pin-lru', 'predictive-prefetch'})
+        self.assertEqual(
+            policies,
+            {
+                'lru',
+                'frequency-pinned',
+                'hybrid-pin-lru',
+                'predictive-prefetch',
+                'online-repin-prefetch',
+            },
+        )
 
         for row in report['results']:
             self.assertLessEqual(row['peak_resident_bytes'], row['budget_bytes'])

@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 
 from .adaptive_spec import read_amd_gpu_memory_mib, read_nvidia_smi_memory_mib
+from .gdn_compress import compressed_gdn_bytes_multiplier
 
 _MIB = float(1 << 20)
 _KIB_TO_MIB = 1.0 / 1024.0
@@ -51,6 +52,7 @@ class HardwareSnapshot:
     gtt_used_mib: float | None = None
     ram_total_mib: float = 0.0
     ram_available_mib: float = 0.0
+    gpu_reclaim_mib: float = 0.0
     swap_total_mib: float = 0.0
     swap_used_mib: float = 0.0
     process_rss_mib: float = 0.0
@@ -77,6 +79,7 @@ class CacheGeometry:
     has_recurrent_state: bool
     host_kv_precommitted: bool = False
     host_kv_exact_tokens: int | None = None
+    vision_vram_mib: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -159,6 +162,7 @@ def _read_linux_host_memory() -> dict[str, Any]:
         swap_used_kb = max(0, swap_total_kb - swap_free_kb)
         info["ram_total_mib"] = round(mem_total_kb * _KIB_TO_MIB, 1)
         info["ram_available_mib"] = round(mem_avail_kb * _KIB_TO_MIB, 1)
+        info["gpu_reclaim_mib"] = round(meminfo.get("GPUReclaim", 0) * _KIB_TO_MIB, 1)
         info["swap_total_mib"] = round(swap_total_kb * _KIB_TO_MIB, 1)
         info["swap_used_mib"] = round(swap_used_kb * _KIB_TO_MIB, 1)
 
@@ -282,6 +286,7 @@ def discover_hardware(sysfs_device: Path | str | None = None) -> HardwareSnapsho
         gtt_used_mib=gtt_used_mib,
         ram_total_mib=float(host.get("ram_total_mib", 0.0)),
         ram_available_mib=float(host.get("ram_available_mib", 0.0)),
+        gpu_reclaim_mib=float(host.get("gpu_reclaim_mib", 0.0)),
         swap_total_mib=float(host.get("swap_total_mib", 0.0)),
         swap_used_mib=float(host.get("swap_used_mib", 0.0)),
         process_rss_mib=float(host.get("process_rss_mib", 0.0)),
@@ -503,6 +508,8 @@ def discover_cache_geometry(
     max_history: int = 0,
     vram_used_before_mib: float | None = None,
     vram_used_after_mib: float | None = None,
+    gdn_compress_mode: str | None = None,
+    vision_vram_mib: float = 0.0,
 ) -> CacheGeometry:
     """Inspect live model/cache/generator objects to derive cache memory geometry.
 
@@ -654,6 +661,7 @@ def discover_cache_geometry(
         else:
             # Generic fallback when a recurrent cache exists without explicit per-slot dimensions.
             gdn_state_bytes_per_agent = 64.0 * _MIB
+        gdn_state_bytes_per_agent *= compressed_gdn_bytes_multiplier(gdn_compress_mode, base_bytes_per_elem=2)
 
     model_weight_vram_mib = 0.0
     if vram_used_before_mib is not None and vram_used_after_mib is not None:
@@ -677,6 +685,7 @@ def discover_cache_geometry(
         has_recurrent_state=has_recurrent_state,
         host_kv_precommitted=host_kv_precommitted,
         host_kv_exact_tokens=host_kv_exact_tokens,
+        vision_vram_mib=round(max(0.0, float(vision_vram_mib)), 1),
     )
 
 
@@ -718,8 +727,20 @@ def auto_size_host_caches(
         if total_auto_budget < _AUTO_MIN_CACHE_MIB:
             return 0, 0
         if has_recurrent_state:
-            kv_raw = total_auto_budget * 0.62
-            state_raw = total_auto_budget * 0.38
+            # Derive the KV vs GDN-state split from measured per-agent byte geometry
+            # (targeting 1 compacted checkpoint per ~30K-token agent) rather than a
+            # rigid 62/38 split, so long-context Q2 KV swarms get proportional RAM KV
+            # headroom while scaling GDN checkpoints independently.
+            if host_kv_bytes_per_token > 0.0 and gdn_state_bytes_per_agent > 0.0:
+                ref_kv_bytes = 30000.0 * float(host_kv_bytes_per_token)
+                raw_state_share = float(gdn_state_bytes_per_agent) / (
+                    float(gdn_state_bytes_per_agent) + ref_kv_bytes
+                )
+                state_share = max(0.16, min(0.38, raw_state_share))
+            else:
+                state_share = 0.38
+            kv_raw = total_auto_budget * (1.0 - state_share)
+            state_raw = total_auto_budget * state_share
             kv_mib = _round_down_align(kv_raw)
             state_mib = _round_down_align(state_raw)
             if total_auto_budget >= _AUTO_MIN_CACHE_MIB * 2:
@@ -1283,6 +1304,7 @@ class AdaptiveCapacityManager:
                 "has_recurrent_state": bool(self._geometry.has_recurrent_state),
                 "model_weight_vram_mib": round(self._geometry.model_weight_vram_mib, 1),
                 "inference_workspace_mib": round(self._geometry.inference_workspace_mib, 1),
+                "vision_vram_mib": round(float(self._geometry.vision_vram_mib), 1),
             },
             "performance": {
                 "restore_ms_ewma": round(self._restore_ms_ewma, 2)

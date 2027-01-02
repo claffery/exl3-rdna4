@@ -26,6 +26,7 @@ It contains **only** reusable inference engine improvements, build/patch tooling
 - **Swarm Context Scaling, Live Hybrid Speculation, Resident HIP Graphs & Optional GDN Compression (`patches/0010, 0014` + `src/exl3_rdna4/`):**
   - Hardware-agnostic `AdaptiveCapacityManager` (`adaptive_capacity.py`) with exact target+draft KV/GDN cache geometry (`4,576 B/tok` VRAM / `4,224 B/tok` RAM for Q2 QSA; `7,392` / `7,040 B/tok` for Q4), geometry-aware auto-sized host RAM caches, configurable `--gpu-batch-oversubscription`, persistent `AgentSlotTracker` (`agent_slots.py`), and loopback-only OpenAI-compatible `exl3-rdna4-server` (`server.py`, `tool_parser.py`).
   - **`SwarmRestoreManager` (`swarm_restore.py`, default ON):** Per-agent GDN checkpoint compaction (retaining latest checkpoint + shared prefixes), off-loop page hashing, batched asynchronous `restore_stream` KV DMA + deferred-sync GPU GDN upload (`gdn_restore.py`), and 3-tier cache-affinity scheduling (`vram_hot` > `ram_warm` > `cold`) — validated at **`50 × 30K` (`1.51M`) and `64 × 30K` (`1.93M`)** logical distributed context tokens across 6 active slots (`192/192` genuine cached restorations, `0` re-prefills, `0` leaks).
+  - **Opt-in Adaptive Workload-Aware Scheduler (`workload_estimator.py`, `adaptive_scheduler.py`, `EXL3_ADAPTIVE_SCHEDULER=0`):** Zero-LLM self-tuning request cost estimator, hybrid SRPT + cache-affinity + fast-lane + dependency-DAG + aging/fairness scheduler, safe cooperative chunked prefill (`512/1024/2048/4096`) between `Generator.iterate()` steps, OpenAI-compatible optional metadata (`priority`, `expected_output_tokens`, `latency_sensitive`, `preemptible`, `blocking_dependencies`), and versioned telemetry (`schema_version: "1.0"`). See [docs/adaptive_scheduler.md](docs/adaptive_scheduler.md).
   - **Opt-in Experimental Accelerators (all `0`/`off` by default):** Live `ModelForwardHIPGraphHook` bucketed HIP graph capture/replay (`hip_graphs.py`, strictly resident-only unless `EXL3_HIP_GRAPH_ALLOW_OFFLOAD=1`), live `LiveHybridSpecHook` prompt-lookup n-gram + per-stream adaptive speculative decoding (`hybrid_spec.py`), GPU-side compressed GDN checkpoints (`gdn_compress.py`, `int8_per_channel` / `fp8_e4m3`, `~2.0×` smaller, opt-in lossy), RDNA 4 QSA split-K auto-tuner (`qsa_tuner.py`), oversized MoE planner (`oversized_moe.py`), and Patch `0014` decode speculative MoE prefetch (`decode_prefetch.py`).
 
 ---
@@ -48,6 +49,7 @@ Tested on **Qwen4-35B-A3B EXL3 (`2.5 bpw` H2 MoE, MTP4)**, Linux 7.4, PyTorch `2
 | **8 × 64K RAM-tier overflow (`524K > 458.7K`)** | `2,048 MiB` `CPUPageCache`, `ckpt=32768`, `EXL3_GDN_ASYNC_FENCE=1` | **0.299–0.348 s TTFT** (`196.5–204.9 ms` RAM restore, `512` RAM pages, `0.107 s` VRAM, **0** SSD bytes) (measured vs uncached 64K prefill baseline; see docs/benchmarking.md) |
 | **50 × 30K / 64 × 30K Swarm (`SwarmRestoreManager`)** | 6 active slots, `8 GiB` Q2 RAM KV + `1.5 GiB` `int8` GDN, `30K` exact tok/agent | **`1.51M` / `1.93M` logical tok**, **`192/192` (`100%`)** genuine cached restores, `0` re-prefills, `P50 4.00–4.17 s` / `P95 6.90–7.53 s`, `48/49 (98.0%)` 30K tool calls, `0` leaks, `9.61–9.86 GiB` RAM free |
 | **Live Hybrid Spec + Resident HIP Graphs** | Opt-in (`EXL3_HYBRID_SPEC=1`; `EXL3_HIP_GRAPH_DECODE=1` resident 32K Q2) | Hybrid spec offload: **`228.1` (`+7.8%`)** 1s code (exact SHA) / **`112.3` (`+20.0%`)** prose; resident + HIP graphs: **`237.7`** 1s code / **`247.0`** isolated (`+73.3%` A/B), `0.166 ms` avg replay |
+| **Adaptive Workload-Aware Scheduler** | Opt-in (`--adaptive-scheduler`), live `swarm6` A/B (63.9K + bursts) | **`1.75×–2.02×`** lower short P95 TTFT (`2.19→1.25 s`, `3.22→1.59 s`), **`109.3%`** uncontended 63.9K prefill (`2,872 tok/s`), `0.795 s` MAE, `100%` bit-exact SHA-256 & `18/18` soak needles, `0` leaks/swap/GTT spill |
 | Zero-sync + split-overlap + SDMA parity | 10/10 single-stream arms + 6/6 multi-stream `6×32K` SDMA A/B | **100% bit-exact SHA-256** (`8.0G` = **197.2 tok/s**, `92.9%` of resident; `6×32K` SDMA = **6/6 exact stream match**) |
 
 ---
@@ -109,6 +111,7 @@ Every behavior-changing patch preserves the original upstream ExLlamaV3 path beh
 | `EXL3_HIP_GRAPH_ALLOW_OFFLOAD` | `0` | Keep `0`: blocks HIP graphs when `EXL3_MOE_OFFLOAD=1` to prevent offload regressions |
 | `EXL3_QSA_GFX1201_TUNE` | `0` | Opt-in RDNA 4 QSA split-K auto-tuner (`1` = enable) |
 | `EXL3_MOE_DECODE_SPEC_PREFETCH` | `0` | Opt-in Patch `0014` layer-ahead decode speculative MoE prefetch (`1` = enable) |
+| `EXL3_ADAPTIVE_SCHEDULER` | `0` | Opt-in Adaptive Workload-Aware Scheduler & cooperative chunked prefill (`1` = enable) |
 
 ---
 
@@ -126,7 +129,7 @@ exl3-rdna4/
 ├── scripts/          # apply_patches.py, build_rocm.py, verify_install.py
 ├── benchmarks/       # Reproducible GPU benchmarks + verified RX 9070 XT JSON summary
 ├── tests/            # CPU unit tests for engine modules & patch integrity
-└── docs/             # architecture.md, installation.md, tuning.md, benchmarking.md, limitations.md
+└── docs/             # architecture.md, adaptive_scheduler.md, installation.md, tuning.md, benchmarking.md, limitations.md
 ```
 
 ---

@@ -2,6 +2,18 @@
 
 All notable changes to `exl3-rdna4` are documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+Added the opt-in **Adaptive Workload-Aware Scheduler**, self-tuning **WorkloadCostEstimator**, safe **CooperativeChunkController**, OpenAI-compatible scheduling metadata, versioned scheduler telemetry (`schema_version: "1.0"`), a 10-scenario CPU discrete-event simulator, and live RX 9070 XT A/B hardware validation.
+
+### New Opt-In Scheduling Subsystem (`EXL3_ADAPTIVE_SCHEDULER=0` Default)
+- **`WorkloadCostEstimator` (`src/exl3_rdna4/workload_estimator.py`):** Zero-LLM online cost and remaining-work model incorporating tokenizer prompt/uncached counts, cache tier (`vram_hot`/`ram_warm`/`ssd_warm`/`cold`), KV/GDN restore latency, EWMA prefill/decode throughput, per-agent & per-bucket output length learning (bounded by `max_tokens`), client-hint reliability decay, and post-warmup calibration reset.
+- **`AdaptiveWorkloadScheduler` & `CooperativeChunkController` (`src/exl3_rdna4/adaptive_scheduler.py`):** Hybrid SRPT + cache-affinity + fast-lane reservation + decode-first protection + explicit priority + dependency DAG ordering (with cycle breaking & upstream blocker boost) + continuous aging/starvation promotion + fairness guard + memory-pressure deferral + adaptive dwell & switching-cost-aware cooperative yielding, plus dynamic `{512, 1024, 2048, 4096}` chunk adaptation between `Generator.iterate()` steps (clamped to loaded `max_chunk_size`).
+- **HTTP Metadata & Versioned Telemetry (`src/exl3_rdna4/server.py`):** Accepts optional `agent_id`, `priority`, `expected_output_tokens`, `latency_sensitive`, `preemptible`, and `blocking_dependencies` via JSON body or HTTP headers (works automatically with standard OpenAI clients sending zero metadata); exposes `"adaptive_scheduler"` (`schema_version: "1.0"`) on `/v1/exl3/telemetry`.
+- **Verification (`benchmarks/sim_adaptive_scheduler.py`, `benchmarks/bench_adaptive_scheduler_gpu.py`, `docs/adaptive_scheduler.md`):**
+  - CPU discrete-event simulation (10 fixed-seed scenarios): `69.57×` (S01) / `9.87×` (S05) short P95 speedup under heavy contention, `100.96%` uncontended prefill retention, `0` starvation events, `0` leaks/deadlocks/invalid transitions/dependency violations (`56 → 0` deadline violations).
+  - Live RX 9070 XT `swarm6` A/B hardware validation: `1.75×–2.02×` lower short P95 TTFT (`2.19 → 1.25 s` mixed 63.9K, `3.22 → 1.59 s` heavy 2×32K burst), `109.3%` uncontended 63.9K prefill (`2,872 tok/s`), `0.795 s` estimator MAE, exact greedy SHA-256 parity (`17a27ff1da12b705`, `4d0424d2cf9cf276`), verified live dependency-DAG ordering, `18/18` 6-agent soak needles, `12/12` Turn-2/3 cached hits, `0` leaks/swap/GTT spillover; **304 CPU unit tests passing**.
+
 ## [0.2.0] - 2027-01-02
 
 Validated 1.51M–1.93M distributed coding-swarm context scaling (`50×30K` and `64×30K` persistent agents on 6 active slots with `192/192` genuine cached restorations and zero re-prefills), plus opt-in live HIP graph capture/replay, opt-in live hybrid speculative decoding, opt-in GPU-accelerated GDN checkpoint compression, RDNA 4 QSA auto-tuning, oversized MoE planning, and Patch `0014` decode speculative MoE prefetch.

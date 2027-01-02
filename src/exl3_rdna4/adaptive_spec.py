@@ -195,6 +195,8 @@ class AdaptiveSpeculativeController:
         low_concurrency_cap: int = 8,
         low_concurrency_max_jobs: int = 2,
         spec_disable_at_batch: int = 0,
+        per_stream_controller: Any = None,
+        enable_per_stream: bool | None = None,
     ) -> None:
         self.generator = generator
         if base_draft_max_rows is None:
@@ -206,26 +208,77 @@ class AdaptiveSpeculativeController:
         self.low_concurrency_cap = max(1, int(low_concurrency_cap))
         self.low_concurrency_max_jobs = max(1, int(low_concurrency_max_jobs))
         self.spec_disable_at_batch = max(0, int(spec_disable_at_batch))
+        if per_stream_controller is not None:
+            self.per_stream_controller = per_stream_controller
+        elif enable_per_stream is True:
+            from .hybrid_spec import PerStreamSpecController
 
-    def target_draft_max_rows(self, active_jobs: int) -> int:
+            self.per_stream_controller = PerStreamSpecController()
+        elif enable_per_stream is None:
+            from .hybrid_spec import (
+                PerStreamSpecController,
+                adaptive_per_stream_depth_enabled,
+            )
+
+            self.per_stream_controller = (
+                PerStreamSpecController()
+                if adaptive_per_stream_depth_enabled()
+                else None
+            )
+        else:
+            self.per_stream_controller = None
+
+    def target_draft_max_rows(
+        self,
+        active_jobs: int,
+        active_job_ids: list[Any] | tuple[Any, ...] | None = None,
+    ) -> int:
         jobs = max(0, int(active_jobs))
         if self.spec_disable_at_batch > 0 and jobs >= self.spec_disable_at_batch:
             # In ExLlamaV3 Generator.row_limited(), draft_max_rows=0 disables the
             # ceiling; draft_max_rows=1 forces floor(1/rows)-1 = 0 (disables drafting).
             return 1
+        if self.per_stream_controller is not None and active_job_ids is not None:
+            return int(
+                self.per_stream_controller.batch_draft_max_rows(
+                    active_job_ids,
+                    base_draft_max_rows=self.base_draft_max_rows,
+                    low_concurrency_cap=self.low_concurrency_cap,
+                )
+            )
         if self.adaptive and self.base_draft_max_rows > self.low_concurrency_cap:
             if jobs <= self.low_concurrency_max_jobs:
                 return self.low_concurrency_cap
         return self.base_draft_max_rows
 
-    def update(self, active_jobs: int) -> int | None:
+    def update(
+        self,
+        active_jobs: int,
+        active_job_ids: list[Any] | tuple[Any, ...] | None = None,
+    ) -> int | None:
         """Apply the target `draft_max_rows` to `self.generator` if supported."""
         if not hasattr(self.generator, "draft_max_rows"):
             return None
-        target = self.target_draft_max_rows(active_jobs)
+        target = self.target_draft_max_rows(active_jobs, active_job_ids=active_job_ids)
         if getattr(self.generator, "draft_max_rows", None) != target:
             self.generator.draft_max_rows = target
         return target
+
+    def telemetry(self) -> dict[str, Any]:
+        """Return speculative controller telemetry snapshot."""
+        return {
+            "adaptive": self.adaptive,
+            "base_draft_max_rows": self.base_draft_max_rows,
+            "low_concurrency_cap": self.low_concurrency_cap,
+            "low_concurrency_max_jobs": self.low_concurrency_max_jobs,
+            "spec_disable_at_batch": self.spec_disable_at_batch,
+            "per_stream_enabled": self.per_stream_controller is not None,
+            "per_stream": (
+                self.per_stream_controller.telemetry()
+                if self.per_stream_controller is not None
+                else None
+            ),
+        }
 
 
 def read_amd_gpu_memory_mib(sysfs_device: Path | str | None = None) -> dict[str, float]:

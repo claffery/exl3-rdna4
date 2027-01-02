@@ -34,6 +34,13 @@ from .adaptive_capacity import (
     discover_hardware,
 )
 from .adaptive_spec import AdaptiveSpeculativeController
+from .hybrid_spec import (
+    HybridDraftArbiter,
+    PerStreamSpecController,
+    adaptive_per_stream_depth_enabled,
+    hybrid_spec_enabled,
+    prompt_lookup_enabled,
+)
 from .agent_slots import (
     AgentSlotTracker,
     AgentSlotsFullError,
@@ -375,6 +382,8 @@ class ContinuousBatchEngine:
         adaptive_draft_rows: bool | None = None,
         draft_max_rows: int | None = None,
         spec_disable_at_batch: int = 0,
+        prompt_lookup: bool | None = None,
+        adaptive_per_stream_spec: bool | None = None,
         max_agent_slots: int | None = None,
         agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
         enforce_agent_slots: bool = False,
@@ -420,11 +429,35 @@ class ContinuousBatchEngine:
             if adaptive_draft_rows is None
             else bool(adaptive_draft_rows)
         )
+        self._prompt_lookup_enabled: bool = (
+            prompt_lookup_enabled() if prompt_lookup is None else bool(prompt_lookup)
+        )
+        self._adaptive_per_stream_spec_enabled: bool = (
+            adaptive_per_stream_depth_enabled()
+            if adaptive_per_stream_spec is None
+            else bool(adaptive_per_stream_spec)
+        )
+        self._hybrid_spec_enabled: bool = (
+            hybrid_spec_enabled()
+            or self._prompt_lookup_enabled
+            or self._adaptive_per_stream_spec_enabled
+        )
+        self._per_stream_spec: PerStreamSpecController | None = (
+            PerStreamSpecController(base_depth=max(0, int(mtp)))
+            if self._adaptive_per_stream_spec_enabled
+            else None
+        )
+        self._hybrid_arbiter: HybridDraftArbiter | None = (
+            HybridDraftArbiter(use_lookup=self._prompt_lookup_enabled)
+            if (self._hybrid_spec_enabled or self._prompt_lookup_enabled)
+            else None
+        )
         self._spec_controller = AdaptiveSpeculativeController(
             generator,
             base_draft_max_rows=self._base_draft_max_rows,
             adaptive=self._adaptive_draft_rows,
             spec_disable_at_batch=self._spec_disable_at_batch,
+            per_stream_controller=self._per_stream_spec,
         )
         self._job_params, self._job_has_varkw = _inspect_sig(job_cls)
         self._job_accepts_decode_special = (
@@ -600,6 +633,8 @@ class ContinuousBatchEngine:
         moe_offload_shadow_state: Path | None = None,
         min_free_vram_mib: int = 300,
         spec_disable_at_batch: int = 0,
+        prompt_lookup: bool | None = None,
+        adaptive_per_stream_spec: bool | None = None,
         vision_pinned: bool = False,
         max_agent_slots: int = 0,
         agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
@@ -895,6 +930,8 @@ class ContinuousBatchEngine:
             adaptive_draft_rows=adaptive_draft_rows,
             draft_max_rows=draft_max_rows,
             spec_disable_at_batch=spec_disable_at_batch,
+            prompt_lookup=prompt_lookup,
+            adaptive_per_stream_spec=adaptive_per_stream_spec,
             max_agent_slots=resolved_max_agent_slots,
             agent_idle_ttl_s=agent_idle_ttl_s,
             enforce_agent_slots=enforce_agent_slots,
@@ -1567,6 +1604,21 @@ class ContinuousBatchEngine:
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
             "capacity": cap_snap,
+            "hybrid_spec": {
+                "enabled": self._hybrid_spec_enabled,
+                "prompt_lookup_enabled": self._prompt_lookup_enabled,
+                "adaptive_per_stream_spec_enabled": self._adaptive_per_stream_spec_enabled,
+                "per_stream": (
+                    self._per_stream_spec.telemetry()
+                    if self._per_stream_spec is not None
+                    else None
+                ),
+                "arbiter": (
+                    self._hybrid_arbiter.telemetry()
+                    if self._hybrid_arbiter is not None
+                    else None
+                ),
+            },
         }
 
     def metrics_prometheus(self) -> str:
@@ -3770,6 +3822,16 @@ def main() -> int:
     ap.add_argument("--min-free-vram-mib", type=int, default=300)
     ap.add_argument("--spec-disable-at-batch", type=int, default=0)
     ap.add_argument(
+        "--prompt-lookup",
+        action="store_true",
+        help="Enable zero-cost suffix n-gram prompt lookup drafter (opt-in; env EXL3_PROMPT_LOOKUP=1)",
+    )
+    ap.add_argument(
+        "--adaptive-per-stream-spec",
+        action="store_true",
+        help="Enable per-stream EWMA acceptance-rate speculative depth controller (opt-in; env EXL3_ADAPTIVE_PER_STREAM_DEPTH=1)",
+    )
+    ap.add_argument(
         "--vision-pinned",
         action="store_true",
         help="Load vision encoder pinned in host memory when the model provides a vision tower",
@@ -3881,6 +3943,8 @@ def main() -> int:
             moe_offload_shadow_state=args.moe_offload_shadow_state or args.moe_shadow_state,
             min_free_vram_mib=args.min_free_vram_mib,
             spec_disable_at_batch=args.spec_disable_at_batch,
+            prompt_lookup=True if args.prompt_lookup else None,
+            adaptive_per_stream_spec=True if args.adaptive_per_stream_spec else None,
             vision_pinned=args.vision_pinned,
             max_agent_slots=args.max_agent_slots,
             agent_idle_ttl_s=args.agent_idle_ttl,

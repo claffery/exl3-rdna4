@@ -703,12 +703,25 @@ index bfe549c..f403acd 100644
                  module.unload()
              capture_H = None
              config.stc.close()
+diff --git a/exllamav3/loader/safetensors_alt.py b/exllamav3/loader/safetensors_alt.py
+index 388e9d3..1749524 100644
+--- a/exllamav3/loader/safetensors_alt.py
++++ b/exllamav3/loader/safetensors_alt.py
+@@ -50,7 +50,7 @@ def _tensor_bytes_view(t: torch.Tensor) -> memoryview:
+     except TypeError:
+         if t.dtype is torch.bfloat16:
+             arr_u8 = t.view(torch.uint8).numpy()  # zero-copy
+-            return memoryview(arr_u8)             # already bytes
++            return memoryview(arr_u8).cast("B")   # 1D byte view
+         else:
+             arr = t.numpy()  # zero-copy view for CPU contiguous tensors
+             return memoryview(arr).cast("B")
 diff --git a/exllamav3/modules/arch_specific/raon1_nano.py b/exllamav3/modules/arch_specific/raon1_nano.py
 new file mode 100644
-index 0000000..e60529f
+index 0000000..162d3d4
 --- /dev/null
 +++ b/exllamav3/modules/arch_specific/raon1_nano.py
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,606 @@
 +from __future__ import annotations
 +from typing_extensions import override
 +import math
@@ -1027,6 +1040,9 @@ index 0000000..e60529f
 +        self.caps.update({
 +            "retain_during_quant": True,
 +        })
++        self._ep_weight_fp16 = None
++        self._layer_cache_idx: int | None = None
++        self._layer_cache: dict[int, torch.Tensor] = {}
 +
 +    @override
 +    def optimizer_targets(self):
@@ -1049,6 +1065,9 @@ index 0000000..e60529f
 +        self.table.unload()
 +        self.embedding_projection.unload()
 +        self.projection_norm.unload()
++        self._ep_weight_fp16 = None
++        self._layer_cache_idx = None
++        self._layer_cache.clear()
 +        self.device = None
 +
 +    @override
@@ -1082,16 +1101,92 @@ index 0000000..e60529f
 +        rows = rows.to(proj.device).view(bsz, seqlen, self.num_layers, self.ple_dim) * self._table_scale
 +        return ((proj + rows) * self._inv_sqrt2).to(torch.half)
 +
++    def _table_lookup_single_layer(self, layer_idx: int, input_ids: torch.Tensor) -> torch.Tensor:
++        """Fast single-layer [B, T, ple_dim] lookup (24x less gather/H2D/dequant during conversion)."""
++        from ..embedding import TableEmbedding
++        from ..quant.exl3_lib.ngram_codec import GROUP_DIM, dequant_rows
++
++        bsz, seqlen = input_ids.shape
++        d = self.ple_dim
++        emb_impl = self.table.embedding
++        if (
++            isinstance(emb_impl, TableEmbedding)
++            and emb_impl.signs is not None
++            and len(emb_impl.table.stores) == 1
++            and not emb_impl.table.on_disk
++            and emb_impl.groups == self.num_layers
++            and d == GROUP_DIM
++        ):
++            wpg = emb_impl.table.row_words // emb_impl.groups
++            c0, c1 = layer_idx * wpg, (layer_idx + 1) * wpg
++            ids_cpu = input_ids.to("cpu", torch.int64).contiguous()
++            uids, inv = torch.unique(ids_cpu.view(-1), return_inverse = True)
++            rings = emb_impl.table.stores[0].index_select(0, uids)[:, c0:c1].contiguous()
++            U = uids.numel()
++            if self.device is not None and torch.device(self.device).type == "cuda":
++                rings_d = rings.to(self.device, non_blocking = True)
++                sign_l = emb_impl.signs[layer_idx : layer_idx + 1].contiguous()
++                out_u = torch.empty((U, GROUP_DIM), dtype = torch.half, device = self.device)
++                ext.ngram_dequant(rings_d, emb_impl.K, None, sign_l, out_u, True)
++                inv_d = inv.to(self.device, non_blocking = True)
++                return out_u.index_select(0, inv_d).view(bsz, seqlen, d).float()
++            out_u = dequant_rows(rings, emb_impl.K, emb_impl.codebook, signs = emb_impl.signs[layer_idx : layer_idx + 1].repeat(U, 1)).half()
++            return out_u.index_select(0, inv).view(bsz, seqlen, d).float()
++
++        if hasattr(emb_impl, "weight"):
++            w = emb_impl.weight
++            ids_d = input_ids.to(w.device)
++            return F.embedding(ids_d, w[:, layer_idx * d : (layer_idx + 1) * d]).to(self.device).float()
++
++        # Fallback: full table lookup
++        rows = self.table.forward(input_ids, {}, out_dtype = torch.float)
++        return rows.to(self.device).view(bsz, seqlen, self.num_layers, d)[:, :, layer_idx]
++
++    def _get_ep_weight_fp16(self) -> torch.Tensor:
++        if self._ep_weight_fp16 is None:
++            inner = self.embedding_projection.inner
++            if hasattr(inner, "get_weight_tensor"):
++                self._ep_weight_fp16 = inner.get_weight_tensor()
++            elif hasattr(inner, "reconstruct"):
++                self._ep_weight_fp16 = inner.reconstruct()
++            else:
++                # Generic fallback via identity matrix
++                eye = torch.eye(self.hidden_size, dtype = torch.half, device = self.device)
++                self._ep_weight_fp16 = self.embedding_projection.forward(eye, {})
++        return self._ep_weight_fp16
++
 +    def compute_layer(self, layer_idx: int, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
 +        """
 +        Compute layer `layer_idx`'s [B, T, ple_dim] PLE tensor on demand from `input_ids`
-+        (used during layer-by-layer quantization so we never buffer [250, 2048, 24, 256] in RAM).
++        (used during layer-by-layer quantization). Decodes only group `layer_idx` (24x less work)
++        and caches the current layer's 256-dim PLE outputs across capture->advance (2x fewer calls).
 +        """
 +        assert self.embed_source is not None, "RaonPerLayerInputs.compute_layer requires embed_source"
++        if self._layer_cache_idx != layer_idx:
++            self._layer_cache.clear()
++            self._layer_cache_idx = layer_idx
++
++        cache_key = input_ids.data_ptr()
++        cached = self._layer_cache.get(cache_key)
++        if cached is not None:
++            return cached.to(self.device, non_blocking = True)
++
++        bsz, seqlen = input_ids.shape
++        d = self.ple_dim
 +        emb = self.embed_source.forward(input_ids, {}, out_dtype = torch.half)
 +        emb = emb.to(self.device)
-+        all_ple = self._compute_all(input_ids, emb, params)
-+        return all_ple[:, :, layer_idx].contiguous()
++        w_ep = self._get_ep_weight_fp16()
++        w_slice = w_ep[:, layer_idx * d : (layer_idx + 1) * d]
++        proj = torch.matmul(emb.to(w_slice.dtype), w_slice)
++        proj = self._norm_ple(proj.view(bsz, seqlen, d), params)
++
++        rows = self._table_lookup_single_layer(layer_idx, input_ids) * self._table_scale
++        ple_l = ((proj + rows) * self._inv_sqrt2).to(torch.half).contiguous()
++
++        # Cache on CPU (~1 MiB/row -> ~250 MiB total for the active layer only)
++        if "capture" in params or "quant_preserve" in params:
++            self._layer_cache[cache_key] = ple_l.cpu()
++        return ple_l
 +
 +    @override
 +    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
@@ -1134,7 +1229,7 @@ index 0000000..e60529f
 +            key = f"{key}.gate",
 +            in_features = hidden_size,
 +            out_features = ple_dim,
-+            qmap = qmap,
++            qmap = (qmap + ".gate") if qmap else None,
 +            out_dtype = torch.float,
 +            select_hq_bits = select_hq_bits,
 +        )
@@ -1143,7 +1238,7 @@ index 0000000..e60529f
 +            key = f"{key}.projection",
 +            in_features = ple_dim,
 +            out_features = hidden_size,
-+            qmap = qmap,
++            qmap = (qmap + ".proj") if qmap else None,
 +            out_dtype = torch.half,
 +            select_hq_bits = select_hq_bits,
 +        )

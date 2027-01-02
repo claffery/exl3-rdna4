@@ -78,6 +78,7 @@ class CacheGeometry:
     has_recurrent_state: bool
     host_kv_precommitted: bool = False
     host_kv_exact_tokens: int | None = None
+    vision_vram_mib: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -505,6 +506,7 @@ def discover_cache_geometry(
     vram_used_before_mib: float | None = None,
     vram_used_after_mib: float | None = None,
     gdn_compress_mode: str | None = None,
+    vision_vram_mib: float = 0.0,
 ) -> CacheGeometry:
     """Inspect live model/cache/generator objects to derive cache memory geometry.
 
@@ -680,6 +682,7 @@ def discover_cache_geometry(
         has_recurrent_state=has_recurrent_state,
         host_kv_precommitted=host_kv_precommitted,
         host_kv_exact_tokens=host_kv_exact_tokens,
+        vision_vram_mib=round(max(0.0, float(vision_vram_mib)), 1),
     )
 
 
@@ -1286,6 +1289,7 @@ class AdaptiveCapacityManager:
                 "has_recurrent_state": bool(self._geometry.has_recurrent_state),
                 "model_weight_vram_mib": round(self._geometry.model_weight_vram_mib, 1),
                 "inference_workspace_mib": round(self._geometry.inference_workspace_mib, 1),
+                "vision_vram_mib": round(float(self._geometry.vision_vram_mib), 1),
             },
             "performance": {
                 "restore_ms_ewma": round(self._restore_ms_ewma, 2)

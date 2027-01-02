@@ -27,6 +27,13 @@ from .hybrid_spec import (
     PromptLookupDrafter,
 )
 from .moe_shadow import MoEShadowPredictor
+from .oversized_moe import (
+    MixedPrecisionExpertTier,
+    MoEModelSpec,
+    OversizedPlan,
+    estimate_vision_vram_mib,
+    plan_oversized_moe,
+)
 from .qsa_tuner import (
     GFX1201Spec,
     QSALaunchConfig,
@@ -115,6 +122,11 @@ __all__ = [
     "moe_offload_enabled",
     "MoEShadowPredictor",
     "MoETrace",
+    "MixedPrecisionExpertTier",
+    "MoEModelSpec",
+    "OversizedPlan",
+    "estimate_vision_vram_mib",
+    "plan_oversized_moe",
     "ContinuousBatchEngine",
     "make_server",
     "QwenStreamParser",

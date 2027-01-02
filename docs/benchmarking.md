@@ -134,3 +134,61 @@ Verified 42K-token prefill progression on RX 9070 XT (`gfx1201`) comparing basel
 - **RAM-first branch switching (22K × 2, 32K pool):** `75.4–77.1 ms` steady-state, 0 SSD writes.
 - **RAM host restore (128K context, 468 pages):** `509.2 ms` (`76.8×` faster than cold prefill, exact parity).
 - **Budgeted cross-restart disk restoration (single-open CRC32 `fast_read` + single-fence GDN):** `278.7 ms` at 16K, `324.0 ms` at 32K (`32.5×` faster than cold prefill, exact parity, 0 bytes written on unchanged shutdown).
+
+---
+
+## 7. Phase 3–5 Live Experimental Optimizations & 1.5M–1.93M Swarm Scaling (Measured vs. Projected)
+
+All numbers in sections 7.1–7.3 were **physically measured** on the RX 9070 XT testbed (`Qwen4-35B-A3B EXL3 2.5 bpw`, `32 GiB` host RAM, 6 active slots). Section 7.4 explicitly separates **unmeasured projections**.
+
+### 7.1 Phase 3 Combined Optimization Matrix (`benchmarks/bench_experimental_phase3.py`)
+
+| Configuration | 1s Code | 1s Prose | 2s Agg | 4s Agg | 6s Agg | 16K–128K Prefill | Exact Greedy Parity / Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Production baseline (`main` `swarm6`) | `211.5` | `93.6` | `162.7` | `208.5` | `159.7` | `3,451–3,693 tok/s` | Baseline SHA-256 `d2894c8ca70bdde2` |
+| `hybrid_spec_only` (`EXL3_HYBRID_SPEC=1`) | **`228.1`** (`+7.8%`) | **`112.3`** (`+20.0%`) | **`202.5`** | `198.2` | **`164.2`** | `3,647.6 tok/s` (16K) | Exact SHA-256, `85.6%` lookup accept |
+| `all_experimental` (offload, HIP auto-guarded) | **`227.0`** (`+7.3%`) | **`112.6`** | — | — | — | **`3,511–3,677 tok/s`** | Exact SHA-256, `1.969×` GDN compress |
+| `resident_hip_and_hybrid` (`EXL3_MOE_OFFLOAD=0`, 32K Q2) | **`237.7`** (`0.186 s` TTFT) | **`133.2`** | — | **`239.7`** | — | **`3,995.8 tok/s`** (16K) | Exact SHA-256; `9` captures, `186` replays (`0.166 ms` avg); isolated steady-state HIP graph A/B: `+73.3%` 1s (`142.5 -> 247.0`), `+11.8%` 4s (`308.3 -> 344.8`) |
+
+### 7.2 Phase 4 & Phase 5 Correctness and KV/GDN Geometry (`benchmarks/bench_experimental_phase4_swarm.py`, `phase5_correctness_and_kv.py`)
+
+- **Measured byte geometry (Qwen4-35B-A3B, 55 archive tensors/page):**
+  - `Q2` KV: `4,576 B/tok` VRAM, `4,224 B/tok` RAM (`1,081,344 B/page`).
+  - `Q4` KV: `7,392 B/tok` VRAM, `7,040 B/tok` RAM (`1,802,240 B/page`).
+  - GDN checkpoint: `32.01 MiB` uncompressed, `17.18 MiB` `int8_per_channel` (`1.969×`), `16.94 MiB` `fp8_e4m3` (`2.000×`).
+- **Phase 4 swarm (`6 -> 64` persistent agents, mean `6.45K` tok, `413K` aggregate):** `154/154 (100%)` retrieval, `0` leaks, `0` GTT spillover, verified HTTP `429` + `Retry-After: 30` admission control.
+- **Phase 5A correctness matrix (`39,285` actual tokenizer-measured tokens):**
+
+| Variant | 39K Retrieval | 34.5K Needle | Strict Tool Calls (39K) | Turn-2 Wall | Cached Prefix |
+|---|---:|---|---:|---:|---:|
+| `uncompressed_gdn_q2` | `4/4` | PASS | `2/4` | `0.703 s` | `39,168 / 39,285` (`99.7%`) |
+| `int8_gdn_q2` | `4/4` | PASS | `2/4` | `0.914 s` | `39,168 / 39,285` (`99.7%`) |
+| `fp8_gdn_q2` | `4/4` | PASS | `2/4` | `0.818 s` | `39,168 / 39,285` (`99.7%`) |
+| **`uncompressed_gdn_q4`** | **`4/4`** | **PASS** | **`4/4` (`100%`)** | `0.854 s` | `39,168 / 39,285` (`99.7%`) |
+
+- **Phase 5B progressive RAM KV sweep (`Q2`, 38.9K cached restore, 152 pages):**
+
+| RAM KV Budget | Total Retained Capacity | Batched Async KV DMA | GPU GDN Unstash | Host RAM Free |
+|---:|---:|---:|---:|---:|
+| `2 GiB` | `770K` tokens | `30.2–32.4 ms` | `5.1–5.9 ms` | `17.28 GiB` |
+| `4 GiB` | `1.28M` tokens | `30.2–32.4 ms` | `5.1–5.9 ms` | `15.17 GiB` |
+| `6 GiB` | `1.79M` tokens | `30.2–32.4 ms` | `5.1–5.9 ms` | `13.12 GiB` |
+| `8 GiB` | `2.30M` tokens | `30.2–32.4 ms` | `5.1–5.9 ms` | `11.06 GiB` |
+
+### 7.3 Phase 5C Long-Context Swarm (`benchmarks/bench_experimental_phase5_1p5m_swarm.py`)
+
+Six active execution slots (`--max-batch 6`), `262K` VRAM Q2 KV + `8 GiB` RAM Q2 KV + `1.5 GiB` `int8_per_channel` GDN checkpoints + `SwarmRestoreManager`, with unique realistic coding histories of `~30,000` **actual tokenizer-measured tokens** per agent and randomized multi-turn switching:
+
+| Swarm Tier | Logical Context | Retained KV | Genuine Cached Restores | Full Re-Prefills | Cached Hit % | Restore Latency (P50 / P95 / P99) | Tool Calls | Leaks | Host RAM Free |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| **`50 × 30K`** | **`1,509,549` tok** | `1,545,728` tok | **`50/50` (`100%`)** | **`0`** | `99.39%` | `4.00 s` / `7.53 s` / `7.81 s` | `13/13` (`100%`) | `0` | `9.86 GiB` |
+| **`64 × 30K`** | **`1,934,459` tok** | `1,969,408` tok | **`64/64` (`100%`)** (`192/192` all tiers) | **`0`** | `99.42%` | `4.17 s` / `6.90 s` / `10.72 s` | `48/49` (`98.0%` overall) | `0` | `9.61 GiB` |
+
+*Note: Restore wall-clock latencies above include end-to-end HTTP queueing across 6 concurrent slots, ~180–200 uncached new-turn tokens, KV/GDN DMA (`~35–40 ms`), and generation of the response tokens (`max_tokens=128`).*
+
+### 7.4 Projected Configurations (Not Hardware-Measured)
+
+The following configurations are **arithmetic projections** derived from measured per-token byte densities (`7,040 B/tok` RAM for Q4, `4,224 B/tok` RAM for Q2) and have **not** yet been run end-to-end on hardware:
+- **`50 × 30K` with lossless `Q4` KV + uncompressed GDN:** Requires `~10.1 GiB` RAM KV (`1.5M × 7,040 B`) + `~1.6 GiB` GDN (`50 × 32 MiB`), feasible on 32 GiB RAM with higher tool-call precision (`4/4` at 39K vs `2/4` for Q2) at slightly lower total agent headroom.
+- **`10 GiB` Q2 RAM KV (~`2.8M` tokens):** Projected ~`85–90 × 30K` agents on 32 GiB RAM while retaining `>= 6–7 GiB` desktop headroom.
+- **`3 × 120K` multi-turn warm-RAM switching (`swarm3` + `4–8 GiB` RAM KV):** Projected to hold 3 active 120K VRAM sessions plus 6–16 additional 120K sessions in host RAM (~`120 ms` projected async DMA per 120K restore).

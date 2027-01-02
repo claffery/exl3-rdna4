@@ -2,6 +2,28 @@
 
 All notable changes to `exl3-rdna4` are documented in this file.
 
+## [0.2.0] - 2027-01-02
+
+Validated 1.51M–1.93M distributed coding-swarm context scaling (`50×30K` and `64×30K` persistent agents on 6 active slots with `192/192` genuine cached restorations and zero re-prefills), plus opt-in live HIP graph capture/replay, opt-in live hybrid speculative decoding, opt-in GPU-accelerated GDN checkpoint compression, RDNA 4 QSA auto-tuning, oversized MoE planning, and Patch `0014` decode speculative MoE prefetch.
+
+### Verified Default-On Architectural Improvements
+- **`SwarmRestoreManager` (`src/exl3_rdna4/swarm_restore.py`, `EXL3_SWARM_COMPACT_CKPTS=1`, `EXL3_SWARM_ASYNC_RESTORE=1`):**
+  - Per-agent GDN checkpoint compaction retaining each agent's latest checkpoint plus shared prefixes, with pre-existing anonymous/shared checkpoint protection (`on_job_admitted` / `on_job_aborted`) and MRU-safe conversation rewind handling.
+  - Off-loop page hashing (`precompute_job_hashes`, skipping multimodal/vision jobs to prevent KV aliasing) and batched asynchronous `restore_stream` KV DMA + deferred-sync GPU GDN upload with unconditional compute-to-restore event fencing and pending-fetch eviction protection.
+  - 3-tier cache-affinity scheduling (`vram_hot` > `ram_warm` > `cold`) and geometry-aware host RAM KV/state auto-sizing (`adaptive_capacity.py`).
+  - Hardware-verified on RX 9070 XT across `6 -> 12 -> 24 -> 36 -> 50 -> 64` persistent agents at 30,000 exact tokenizer-measured tokens each (`8 GiB` Q2 RAM KV + `1.5 GiB` `int8` GDN): `50×30K` (`1.51M` logical) and `64×30K` (`1.93M` logical) achieved `192/192 (100%)` genuine cached restorations, `0` full re-prefills, `99.4%` cached prefix hits, `48/49 (98.0%)` 30K tool calls, `0` cross-session leaks, and `9.61–9.86 GiB` host RAM free.
+
+### Opt-In Experimental Modules & Patches (Disabled by Default)
+- **Live Bucketed HIP Graph Decode (`src/exl3_rdna4/hip_graphs.py`, `EXL3_HIP_GRAPH_DECODE=0`, `EXL3_HIP_GRAPH_ALLOW_OFFLOAD=0`):** Integrated `ModelForwardHIPGraphHook` directly into `Model.forward()` with PLE split, GDN `spec_shape` sync, automatic offload guard (blocks HIP graph capture when `EXL3_MOE_OFFLOAD=1`), and eager fallback. Resident 32K Q2 achieved `237.7 tok/s` live 1s code (`0.166 ms` avg replay, exact SHA-256) and `+73.3%` 1s / `+11.8%` 4s in isolated steady-state A/B.
+- **Live Hybrid Speculative Decoding (`src/exl3_rdna4/hybrid_spec.py`, `EXL3_HYBRID_SPEC=0`, `EXL3_PROMPT_LOOKUP=0`, `EXL3_ADAPTIVE_PER_STREAM_DEPTH=0`):** Integrated `LiveHybridSpecHook` into `Generator.iterate()` combining zero-cost prompt-lookup n-gram drafting with per-stream adaptive speculative depth. Measured `+7.8%` 1s code (`228.1 tok/s`, exact SHA-256, `85.6%` lookup accept) and `+20.0%` 1s prose (`112.3 tok/s`) on `swarm6`.
+- **GPU-Accelerated Lossy GDN Checkpoint Compression (`src/exl3_rdna4/gdn_compress.py`, `gdn_restore.py`, `EXL3_GDN_CKPT_COMPRESS=off`):** Opt-in `int8_per_channel` (`17.18 MiB`, `1.969×`) and `fp8_e4m3` (`16.94 MiB`, `2.000×`) compression with `~5.1–5.9 ms` GPU-side dequantizing unstash and synchronous `conv` upload safety. Remains strictly opt-in due to lossy quantization sensitivity on repetitive synthetic prompts.
+- **Patch `0014` (`patches/0014-rocm-decode-spec-prefetch-and-repin.patch`, `src/exl3_rdna4/decode_prefetch.py`, `EXL3_MOE_DECODE_SPEC_PREFETCH=0`):** Opt-in layer-ahead decode speculative MoE prefetch and online re-pinning.
+- **RDNA 4 QSA Auto-Tuner & Oversized MoE Planner (`src/exl3_rdna4/qsa_tuner.py`, `oversized_moe.py`):** Opt-in `EXL3_QSA_GFX1201_TUNE=0` split-K planner and `>16 GiB` oversized MoE / PLE-aware safetensors tiering planner (with `100 MiB` header-size guard).
+
+### Release Audit & Hardening
+- Fixed all 5 blocking concurrency/GPU-lifecycle audit findings (unconditional compute-to-restore event fencing, pre-existing anonymous checkpoint protection + rewind MRU ordering, multimodal hash bypass, pending-fetch eviction guard, and synchronous tiny `conv` H2D copy).
+- Added Phase 3–5 reproducible benchmark scripts (`benchmarks/bench_experimental_phase3.py`, `phase4_swarm.py`, `phase5_correctness_and_kv.py`, `phase5_1p5m_swarm.py`) with portable env-var paths and expanded CPU unit test coverage (`284` CPU tests).
+
 ## [0.1.0] - 2027-01-01
 
 Experimental preview release extracted from RDNA 4 (`gfx1201`) ExLlamaV3 optimization work, pinned to upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`). Adds zero-sync GPU-autonomous C++/HIP MoE residency, bit-exact split hit/miss decode overlap, hardware SDMA layer-ahead double-buffered MoE prefill prefetching, hardware-agnostic adaptive capacity + multi-agent slot tracking with shared-prefix queue promotion, non-blocking event-fenced GDN unstash, honest 7-phase cache restoration telemetry, and multi-session `checkpoint_interval` tuning.

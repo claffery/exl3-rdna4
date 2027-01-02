@@ -170,6 +170,58 @@ PROFILES: dict[str, EngineProfile] = {
         spec_disable_at_batch=0,
         max_agent_slots=6,
     ),
+    "oversized-80b-16g": EngineProfile(
+        name="oversized-80b-16g",
+        description="Experimental 16 GiB VRAM recipe for ~80B-class MoE (aggressive offload + striped SDMA + 32K Q2 KV)",
+        ctx=32768,
+        kv_bits=2,
+        mtp_depth=2,
+        max_batch=1,
+        draft_max_rows=4,
+        sparse_head=4096,
+        chunk_size=512,
+        shared_chunk_size=256,
+        prefill_cooldown=4,
+        cpu_cache_mib=4096,
+        state_cache_mib=1024,
+        checkpoint_interval=16384,
+        moe_fused_rows=256,
+        qsa_compact_raw_k=True,
+        qsa_shared_single_seq=True,
+        gdn_single_fence=True,
+        moe_offload_policy="hybrid_pin_lru",
+        moe_offload_budget_gib=9.5,
+        moe_offload_pool_slots=256,
+        moe_offload_per_layer_reserved=64,
+        spec_disable_at_batch=2,
+        max_agent_slots=2,
+    ),
+    "qwen4-highbpw-16g": EngineProfile(
+        name="qwen4-highbpw-16g",
+        description="Experimental 16 GiB VRAM recipe for 3.5-4.0 bpw Qwen4-35B-A3B with dynamic MoE offload + 128K Q2 KV",
+        ctx=131072,
+        kv_bits=2,
+        mtp_depth=4,
+        max_batch=2,
+        draft_max_rows=8,
+        sparse_head=8192,
+        chunk_size=1024,
+        shared_chunk_size=512,
+        prefill_cooldown=2,
+        cpu_cache_mib=4096,
+        state_cache_mib=1536,
+        checkpoint_interval=32768,
+        moe_fused_rows=512,
+        qsa_compact_raw_k=True,
+        qsa_shared_single_seq=True,
+        gdn_single_fence=True,
+        moe_offload_policy="hybrid_pin_lru",
+        moe_offload_budget_gib=9.0,
+        moe_offload_pool_slots=768,
+        moe_offload_per_layer_reserved=96,
+        spec_disable_at_batch=0,
+        max_agent_slots=4,
+    ),
 }
 
 
@@ -195,6 +247,8 @@ class AdaptiveSpeculativeController:
         low_concurrency_cap: int = 8,
         low_concurrency_max_jobs: int = 2,
         spec_disable_at_batch: int = 0,
+        per_stream_controller: Any = None,
+        enable_per_stream: bool | None = None,
     ) -> None:
         self.generator = generator
         if base_draft_max_rows is None:
@@ -206,26 +260,77 @@ class AdaptiveSpeculativeController:
         self.low_concurrency_cap = max(1, int(low_concurrency_cap))
         self.low_concurrency_max_jobs = max(1, int(low_concurrency_max_jobs))
         self.spec_disable_at_batch = max(0, int(spec_disable_at_batch))
+        if per_stream_controller is not None:
+            self.per_stream_controller = per_stream_controller
+        elif enable_per_stream is True:
+            from .hybrid_spec import PerStreamSpecController
 
-    def target_draft_max_rows(self, active_jobs: int) -> int:
+            self.per_stream_controller = PerStreamSpecController()
+        elif enable_per_stream is None:
+            from .hybrid_spec import (
+                PerStreamSpecController,
+                adaptive_per_stream_depth_enabled,
+            )
+
+            self.per_stream_controller = (
+                PerStreamSpecController()
+                if adaptive_per_stream_depth_enabled()
+                else None
+            )
+        else:
+            self.per_stream_controller = None
+
+    def target_draft_max_rows(
+        self,
+        active_jobs: int,
+        active_job_ids: list[Any] | tuple[Any, ...] | None = None,
+    ) -> int:
         jobs = max(0, int(active_jobs))
         if self.spec_disable_at_batch > 0 and jobs >= self.spec_disable_at_batch:
             # In ExLlamaV3 Generator.row_limited(), draft_max_rows=0 disables the
             # ceiling; draft_max_rows=1 forces floor(1/rows)-1 = 0 (disables drafting).
             return 1
+        if self.per_stream_controller is not None and active_job_ids is not None:
+            return int(
+                self.per_stream_controller.batch_draft_max_rows(
+                    active_job_ids,
+                    base_draft_max_rows=self.base_draft_max_rows,
+                    low_concurrency_cap=self.low_concurrency_cap,
+                )
+            )
         if self.adaptive and self.base_draft_max_rows > self.low_concurrency_cap:
             if jobs <= self.low_concurrency_max_jobs:
                 return self.low_concurrency_cap
         return self.base_draft_max_rows
 
-    def update(self, active_jobs: int) -> int | None:
+    def update(
+        self,
+        active_jobs: int,
+        active_job_ids: list[Any] | tuple[Any, ...] | None = None,
+    ) -> int | None:
         """Apply the target `draft_max_rows` to `self.generator` if supported."""
         if not hasattr(self.generator, "draft_max_rows"):
             return None
-        target = self.target_draft_max_rows(active_jobs)
+        target = self.target_draft_max_rows(active_jobs, active_job_ids=active_job_ids)
         if getattr(self.generator, "draft_max_rows", None) != target:
             self.generator.draft_max_rows = target
         return target
+
+    def telemetry(self) -> dict[str, Any]:
+        """Return speculative controller telemetry snapshot."""
+        return {
+            "adaptive": self.adaptive,
+            "base_draft_max_rows": self.base_draft_max_rows,
+            "low_concurrency_cap": self.low_concurrency_cap,
+            "low_concurrency_max_jobs": self.low_concurrency_max_jobs,
+            "spec_disable_at_batch": self.spec_disable_at_batch,
+            "per_stream_enabled": self.per_stream_controller is not None,
+            "per_stream": (
+                self.per_stream_controller.telemetry()
+                if self.per_stream_controller is not None
+                else None
+            ),
+        }
 
 
 def read_amd_gpu_memory_mib(sysfs_device: Path | str | None = None) -> dict[str, float]:

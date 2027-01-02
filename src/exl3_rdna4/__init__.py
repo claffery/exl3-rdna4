@@ -16,7 +16,40 @@ from .adaptive_spec import (
 )
 from .cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
 from .gdn_restore import enable as enable_single_fence_gdn
+from .hip_graphs import (
+    GraphEligibility,
+    HIPGraphDecodeManager,
+    ModelForwardHIPGraphHook,
+    attach_hip_graphs_to_model,
+    check_decode_eligibility,
+)
+from .hybrid_spec import (
+    HybridDraftArbiter,
+    LiveHybridSpecHook,
+    PerStreamSpecController,
+    PromptLookupDrafter,
+    attach_hybrid_spec_to_generator,
+)
 from .moe_shadow import MoEShadowPredictor
+from .oversized_moe import (
+    MixedPrecisionExpertTier,
+    MoEModelSpec,
+    OversizedPlan,
+    estimate_vision_vram_mib,
+    inspect_safetensors_model_spec,
+    plan_oversized_moe,
+)
+from .qsa_tuner import (
+    GFX1201Spec,
+    QSALaunchConfig,
+    QSATuneCache,
+    enable_gfx1201_qsa_tuning,
+    plan_gfx1201_qsa_config,
+)
+from .swarm_restore import (
+    SwarmRestoreManager,
+    attach_swarm_restore_to_generator,
+)
 
 
 def moe_offload_enabled() -> bool:
@@ -25,6 +58,22 @@ def moe_offload_enabled() -> bool:
 
 
 def __getattr__(name: str):
+    if name in (
+        "CompressedGDNTensor",
+        "VALID_COMPRESS_MODES",
+        "compress_recurrent_state",
+        "compress_stashed_checkpoint",
+        "compressed_gdn_bytes_multiplier",
+        "decompress_recurrent_state",
+        "decompress_stashed_checkpoint",
+        "get_compression_stats",
+        "get_gdn_compress_mode",
+        "measure_reconstruction_quality",
+        "normalize_compress_mode",
+        "reset_compression_stats",
+    ):
+        from . import gdn_compress
+        return getattr(gdn_compress, name)
     if name in ("MoEExpertResidencyManager", "ResidencyConfig"):
         from . import moe_residency
         return getattr(moe_residency, name)
@@ -54,11 +103,46 @@ __all__ = [
     "WriteWindow",
     "budgeted_disk_type",
     "enable_single_fence_gdn",
+    "CompressedGDNTensor",
+    "VALID_COMPRESS_MODES",
+    "compress_recurrent_state",
+    "compress_stashed_checkpoint",
+    "compressed_gdn_bytes_multiplier",
+    "decompress_recurrent_state",
+    "decompress_stashed_checkpoint",
+    "get_compression_stats",
+    "get_gdn_compress_mode",
+    "measure_reconstruction_quality",
+    "normalize_compress_mode",
+    "reset_compression_stats",
+    "GraphEligibility",
+    "HIPGraphDecodeManager",
+    "ModelForwardHIPGraphHook",
+    "attach_hip_graphs_to_model",
+    "check_decode_eligibility",
+    "HybridDraftArbiter",
+    "LiveHybridSpecHook",
+    "PerStreamSpecController",
+    "PromptLookupDrafter",
+    "attach_hybrid_spec_to_generator",
+    "GFX1201Spec",
+    "QSALaunchConfig",
+    "QSATuneCache",
+    "plan_gfx1201_qsa_config",
+    "enable_gfx1201_qsa_tuning",
+    "SwarmRestoreManager",
+    "attach_swarm_restore_to_generator",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",
     "MoEShadowPredictor",
     "MoETrace",
+    "MixedPrecisionExpertTier",
+    "MoEModelSpec",
+    "OversizedPlan",
+    "estimate_vision_vram_mib",
+    "inspect_safetensors_model_spec",
+    "plan_oversized_moe",
     "ContinuousBatchEngine",
     "make_server",
     "QwenStreamParser",

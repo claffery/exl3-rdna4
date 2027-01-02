@@ -34,6 +34,16 @@ from .adaptive_capacity import (
     discover_hardware,
 )
 from .adaptive_spec import AdaptiveSpeculativeController
+from .hip_graphs import HIPGraphDecodeManager, attach_hip_graphs_to_model
+from .hybrid_spec import (
+    HybridDraftArbiter,
+    PerStreamSpecController,
+    adaptive_per_stream_depth_enabled,
+    attach_hybrid_spec_to_generator,
+    hybrid_spec_enabled,
+    prompt_lookup_enabled,
+)
+from .swarm_restore import SwarmRestoreManager, attach_swarm_restore_to_generator
 from .agent_slots import (
     AgentSlotTracker,
     AgentSlotsFullError,
@@ -222,6 +232,7 @@ class RequestHandle:
         self.submitted_at: float = time.monotonic()
         self.admitted_at: float | None = None
         self.estimated_uncached_tokens: int = prompt_tokens
+        self.cache_tier_hint: str = "cold"
         self.is_heavy_prefill: bool = False
         self.prefill_done: bool = False
         self._page_hashes: list[bytes] | None = None
@@ -372,9 +383,12 @@ class ContinuousBatchEngine:
         moe_shadow=None,
         moe_trace=None,
         moe_residency=None,
+        hip_graphs: HIPGraphDecodeManager | None = None,
         adaptive_draft_rows: bool | None = None,
         draft_max_rows: int | None = None,
         spec_disable_at_batch: int = 0,
+        prompt_lookup: bool | None = None,
+        adaptive_per_stream_spec: bool | None = None,
         max_agent_slots: int | None = None,
         agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
         enforce_agent_slots: bool = False,
@@ -409,6 +423,22 @@ class ContinuousBatchEngine:
         self.moe_shadow = moe_shadow
         self._moe_trace = moe_trace
         self.moe_residency = moe_residency
+        if hip_graphs is not None:
+            self.hip_graphs: HIPGraphDecodeManager = hip_graphs
+        else:
+            res_pool_slots = None
+            if moe_residency is not None and hasattr(moe_residency, "stats"):
+                try:
+                    raw_ps = moe_residency.stats().get("pool_slots")
+                    if raw_ps is not None:
+                        res_pool_slots = int(raw_ps)
+                except Exception:
+                    res_pool_slots = None
+            self.hip_graphs = HIPGraphDecodeManager.from_env(
+                device=None,
+                moe_offload=True if moe_residency is not None else None,
+                pool_slots=res_pool_slots,
+            )
         self._spec_disable_at_batch = max(0, int(spec_disable_at_batch))
         self._base_draft_max_rows: int = (
             max(0, int(draft_max_rows))
@@ -420,12 +450,68 @@ class ContinuousBatchEngine:
             if adaptive_draft_rows is None
             else bool(adaptive_draft_rows)
         )
+        self._prompt_lookup_enabled: bool = (
+            prompt_lookup_enabled() if prompt_lookup is None else bool(prompt_lookup)
+        )
+        self._adaptive_per_stream_spec_enabled: bool = (
+            adaptive_per_stream_depth_enabled()
+            if adaptive_per_stream_spec is None
+            else bool(adaptive_per_stream_spec)
+        )
+        self._hybrid_spec_enabled: bool = (
+            hybrid_spec_enabled()
+            or self._prompt_lookup_enabled
+            or self._adaptive_per_stream_spec_enabled
+        )
+        self._per_stream_spec: PerStreamSpecController | None = (
+            PerStreamSpecController(
+                base_depth=max(0, int(mtp)),
+                low_accept_threshold=0.18,
+                min_dwell_steps=5,
+            )
+            if self._adaptive_per_stream_spec_enabled
+            else None
+        )
+        self._hybrid_arbiter: HybridDraftArbiter | None = (
+            HybridDraftArbiter(use_lookup=self._prompt_lookup_enabled)
+            if (self._hybrid_spec_enabled or self._prompt_lookup_enabled)
+            else None
+        )
         self._spec_controller = AdaptiveSpeculativeController(
             generator,
             base_draft_max_rows=self._base_draft_max_rows,
             adaptive=self._adaptive_draft_rows,
             spec_disable_at_batch=self._spec_disable_at_batch,
+            per_stream_controller=self._per_stream_spec,
         )
+        self._hip_graph_hook = None
+        gen_model = getattr(generator, "model", None)
+        if (
+            self.hip_graphs.enabled
+            and gen_model is not None
+            and hasattr(gen_model, "forward")
+        ):
+            self._hip_graph_hook = attach_hip_graphs_to_model(
+                gen_model,
+                self.hip_graphs,
+                cache=getattr(generator, "cache", None),
+                moe_residency=self.moe_residency,
+            )
+        self._hybrid_spec_hook = None
+        if self._hybrid_spec_enabled and hasattr(generator, "iterate"):
+            self._hybrid_spec_hook = attach_hybrid_spec_to_generator(
+                generator,
+                prompt_lookup=self._prompt_lookup_enabled,
+                adaptive_per_stream=self._adaptive_per_stream_spec_enabled,
+                moe_residency=self.moe_residency,
+                base_draft_max_rows=self._base_draft_max_rows or None,
+                base_depth=max(0, int(mtp)),
+                controller=self._per_stream_spec,
+                arbiter=self._hybrid_arbiter,
+            )
+        self._swarm_restore: SwarmRestoreManager | None = None
+        if hasattr(generator, "pagetable") or hasattr(generator, "recurrent_cache"):
+            self._swarm_restore = attach_swarm_restore_to_generator(generator)
         self._job_params, self._job_has_varkw = _inspect_sig(job_cls)
         self._job_accepts_decode_special = (
             "decode_special_tokens" in self._job_params or self._job_has_varkw
@@ -589,6 +675,8 @@ class ContinuousBatchEngine:
         state_mib: int = 0,
         checkpoint_interval: int = 32768,
         gdn_single_fence: bool = False,
+        gdn_ckpt_compress: str | None = None,
+        qsa_gfx1201_tune: bool = False,
         engram_ram: bool = False,
         moe_shadow=None,
         adaptive_draft_rows: bool | None = None,
@@ -599,6 +687,8 @@ class ContinuousBatchEngine:
         moe_offload_shadow_state: Path | None = None,
         min_free_vram_mib: int = 300,
         spec_disable_at_batch: int = 0,
+        prompt_lookup: bool | None = None,
+        adaptive_per_stream_spec: bool | None = None,
         vision_pinned: bool = False,
         max_agent_slots: int = 0,
         agent_idle_ttl_s: float = DEFAULT_AGENT_IDLE_TTL_S,
@@ -612,6 +702,9 @@ class ContinuousBatchEngine:
         validate_model(model_dir)
         use_offload = bool(moe_offload_policy and moe_offload_policy.lower() not in ("none", "resident", "off"))
         os.environ["EXL3_MOE_OFFLOAD"] = "1" if use_offload else "0"
+        if gdn_ckpt_compress is not None:
+            from .gdn_compress import normalize_compress_mode
+            os.environ["EXL3_GDN_CKPT_COMPRESS"] = normalize_compress_mode(gdn_ckpt_compress)
         import torch
         from exllamav3.cache import CacheLayer_quant
         from exllamav3.cache.cache import Cache
@@ -734,6 +827,11 @@ class ContinuousBatchEngine:
             from . import gdn_restore
             gdn_restore.enable(cache)
 
+        if qsa_gfx1201_tune or os.environ.get("EXL3_QSA_GFX1201_TUNE", "0").strip().lower() in ("1", "true", "yes", "on"):
+            os.environ["EXL3_QSA_GFX1201_TUNE"] = "1"
+            from . import qsa_tuner
+            qsa_tuner.enable_gfx1201_qsa_tuning()
+
         spec = (
             dict(
                 draft_model=draft_model,
@@ -760,6 +858,7 @@ class ContinuousBatchEngine:
                 max_history=(max(4, mtp) if mtp else 0),
                 vram_used_before_mib=hw_before_load.vram_used_mib,
                 vram_used_after_mib=hw_after_load.vram_used_mib,
+                gdn_compress_mode=gdn_ckpt_compress,
             )
             auto_cpu, auto_state = auto_size_host_caches(
                 hw_after_load,
@@ -836,6 +935,7 @@ class ContinuousBatchEngine:
             max_q_size=max_batch,
             pipelined_prefill=False,
             recurrent_cache_size=state_mib * MIB,
+            recurrent_checkpoint_interval=checkpoint_interval,
             recurrent_checkpoint_interval_pp=checkpoint_interval,
             rolling_checkpoint=True,
             **tiers,
@@ -869,6 +969,7 @@ class ContinuousBatchEngine:
             max_history=(max(4, mtp) if mtp else 0),
             vram_used_before_mib=hw_before_load.vram_used_mib,
             vram_used_after_mib=hw_after_load.vram_used_mib,
+            gdn_compress_mode=gdn_ckpt_compress,
         )
         engine = cls(
             generator=generator,
@@ -890,6 +991,8 @@ class ContinuousBatchEngine:
             adaptive_draft_rows=adaptive_draft_rows,
             draft_max_rows=draft_max_rows,
             spec_disable_at_batch=spec_disable_at_batch,
+            prompt_lookup=prompt_lookup,
+            adaptive_per_stream_spec=adaptive_per_stream_spec,
             max_agent_slots=resolved_max_agent_slots,
             agent_idle_ttl_s=agent_idle_ttl_s,
             enforce_agent_slots=enforce_agent_slots,
@@ -1240,13 +1343,21 @@ class ContinuousBatchEngine:
         )
         handle.agent_id = agent_id
         handle.agent_turn_number = max(1, self.agent_slots.get_agent_turns(agent_id)) if agent_id else 1
+        if self._swarm_restore is not None:
+            pre_hashes = self._swarm_restore.precompute_job_hashes(job)
+            if pre_hashes:
+                handle._page_hashes = pre_hashes
         prev_ctx = self.agent_slots.get_agent_context_tokens(agent_id)
         same_agent_cached = prev_ctx if (prev_ctx > 0 and prompt_tokens >= prev_ctx) else 0
-        prefix_cached = self._estimate_cached_prefix_tokens(job, handle=handle)
+        prefix_cached, prefix_tier = self._classify_cached_prefix(job, handle=handle)
         cached_est = max(same_agent_cached, prefix_cached)
         est_uncached = max(0, prompt_tokens - cached_est)
         handle.estimated_uncached_tokens = est_uncached
         handle.is_heavy_prefill = est_uncached >= self.heavy_prefill_tokens
+        if not handle.is_heavy_prefill:
+            handle.cache_tier_hint = prefix_tier if prefix_cached > 0 else ("vram_hot" if same_agent_cached > 0 else "cold")
+        else:
+            handle.cache_tier_hint = "cold"
         handle.submitted_at = time.monotonic()
         with self._cond:
             if self._closed:
@@ -1291,6 +1402,21 @@ class ContinuousBatchEngine:
             if hasattr(self._moe_trace, "finish"):
                 self._moe_trace.finish()
             self._drain_moe_trace(0)
+        if self._hip_graph_hook is not None:
+            try:
+                self._hip_graph_hook.detach()
+            except Exception:
+                pass
+        if self._hybrid_spec_hook is not None:
+            try:
+                self._hybrid_spec_hook.detach()
+            except Exception:
+                pass
+        if self._swarm_restore is not None:
+            try:
+                self._swarm_restore.detach()
+            except Exception:
+                pass
         if self.moe_shadow is not None:
             self.moe_shadow.stop()
 
@@ -1547,7 +1673,31 @@ class ContinuousBatchEngine:
             if self.moe_residency is not None
             else {"enabled": False}
         )
+        from .gdn_compress import get_compression_stats
+        from .qsa_tuner import get_qsa_tuner_telemetry
         cap_snap = self.capacity_snapshot()
+        hybrid_payload: dict[str, Any] = {
+            "enabled": self._hybrid_spec_enabled,
+            "prompt_lookup_enabled": self._prompt_lookup_enabled,
+            "adaptive_per_stream_spec_enabled": self._adaptive_per_stream_spec_enabled,
+            "attached": bool(self._hybrid_spec_hook is not None and self._hybrid_spec_hook.attached),
+            "per_stream": (
+                self._per_stream_spec.telemetry()
+                if self._per_stream_spec is not None
+                else None
+            ),
+            "arbiter": (
+                self._hybrid_arbiter.telemetry()
+                if self._hybrid_arbiter is not None
+                else None
+            ),
+        }
+        if self._hybrid_spec_hook is not None:
+            hook_telem = self._hybrid_spec_hook.telemetry()
+            hybrid_payload.update(hook_telem)
+            hybrid_payload["enabled"] = self._hybrid_spec_enabled
+            hybrid_payload["prompt_lookup_enabled"] = self._prompt_lookup_enabled
+            hybrid_payload["adaptive_per_stream_spec_enabled"] = self._adaptive_per_stream_spec_enabled
         return {
             "cache": cache_payload,
             "context_restore": context_restore_payload,
@@ -1556,10 +1706,19 @@ class ContinuousBatchEngine:
             "predictor_overhead": overhead_payload,
             "ssd_writes": ssd_payload,
             "moe_residency": residency_payload,
+            "gdn_compress": get_compression_stats(),
+            "hip_graphs": self.hip_graphs.telemetry(),
+            "qsa_tuner": get_qsa_tuner_telemetry(),
             "memory": read_memory_telemetry(),
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
             "capacity": cap_snap,
+            "hybrid_spec": hybrid_payload,
+            "swarm_restore": (
+                self._swarm_restore.telemetry()
+                if self._swarm_restore is not None
+                else {"attached": False}
+            ),
         }
 
     def metrics_prometheus(self) -> str:
@@ -1768,15 +1927,21 @@ class ContinuousBatchEngine:
 
     def _update_adaptive_draft_rows(self, active_jobs: int) -> None:
         """Adapt draft_max_rows / speculative drafting by live batch concurrency."""
+        if (
+            self._hybrid_spec_hook is not None
+            and self._hybrid_spec_hook.attached
+            and not (self._spec_disable_at_batch > 0 and active_jobs >= self._spec_disable_at_batch)
+        ):
+            return
         self._spec_controller.update(active_jobs)
 
-    def _estimate_cached_prefix_tokens(
+    def _classify_cached_prefix(
         self,
         job,
         *,
         handle: RequestHandle | None = None,
-    ) -> int:
-        """Read-only estimate of contiguous cached prefix tokens for ``job``.
+    ) -> tuple[int, str]:
+        """Read-only probe of cached prefix tokens and cache tier (``vram_hot``, ``ram_warm``, ``cold``).
 
         Probes live ``pagetable`` (VRAM referenced/unreferenced pages + CPU
         RAM/disk tier) and ``recurrent_cache`` checkpoints without mutating
@@ -1787,7 +1952,7 @@ class ContinuousBatchEngine:
         try:
             pagetable = getattr(self.generator, "pagetable", None)
             if pagetable is None:
-                return 0
+                return 0, "cold"
 
             try:
                 from exllamav3.constants import PAGE_SIZE as _EXL_PAGE_SIZE
@@ -1803,7 +1968,7 @@ class ContinuousBatchEngine:
             else:
                 sequences = getattr(job, "sequences", None)
                 if not sequences or not isinstance(sequences, (list, tuple)):
-                    return 0
+                    return 0, "cold"
                 seq = sequences[0]
                 existing_hashes = getattr(seq, "page_hashes", None)
                 if isinstance(existing_hashes, (list, tuple)) and existing_hashes:
@@ -1811,7 +1976,7 @@ class ContinuousBatchEngine:
                 else:
                     seq_ids = getattr(seq, "sequence_ids", None)
                     if seq_ids is None or not hasattr(seq_ids, "torch_slice"):
-                        return 0
+                        return 0, "cold"
                     seq_len = len(seq_ids)
                     context_pages = (seq_len - 1) // page_size
                     if context_pages <= 0:
@@ -1822,11 +1987,7 @@ class ContinuousBatchEngine:
                         r_hash: bytes | None = None
                         for i in range(context_pages):
                             page_ids = seq_ids.torch_slice(i * page_size, (i + 1) * page_size)
-                            r_hash = (
-                                tensor_hash_checksum(page_ids)
-                                if r_hash is None
-                                else tensor_hash_checksum(page_ids, r_hash)
-                            )
+                            r_hash = tensor_hash_checksum(page_ids, r_hash)
                             computed.append(r_hash)
                         hashes = computed
                 max_cached = getattr(seq, "max_cached_pages", None)
@@ -1840,7 +2001,7 @@ class ContinuousBatchEngine:
                     handle._page_hashes = hashes
 
             if not hashes:
-                return 0
+                return 0, "cold"
 
             ref_pages = getattr(pagetable, "referenced_pages", None)
             unref_pages = getattr(pagetable, "unreferenced_pages", None)
@@ -1853,6 +2014,7 @@ class ContinuousBatchEngine:
             disk_has_page = getattr(disk_tier, "has_page", None) if disk_tier is not None else None
 
             kv_hit_pages = 0
+            ram_hit_pages = 0
             for h in hashes:
                 p = ref_pages.get(h)
                 if p is not None and getattr(p, "kv_position", page_size) == page_size:
@@ -1870,14 +2032,16 @@ class ContinuousBatchEngine:
                         in_cpu = False
                     if in_cpu:
                         kv_hit_pages += 1
+                        ram_hit_pages += 1
                         continue
                     if callable(disk_has_page) and disk_has_page(h):
                         kv_hit_pages += 1
+                        ram_hit_pages += 1
                         continue
                 break
 
             if kv_hit_pages <= 0:
-                return 0
+                return 0, "cold"
 
             recurrent_cache = getattr(self.generator, "recurrent_cache", None)
             if recurrent_cache is not None:
@@ -1896,9 +2060,21 @@ class ContinuousBatchEngine:
             else:
                 effective_cached_pages = kv_hit_pages
 
-            return effective_cached_pages * page_size
+            if effective_cached_pages <= 0:
+                return 0, "cold"
+            tier = "ram_warm" if ram_hit_pages > 0 else "vram_hot"
+            return effective_cached_pages * page_size, tier
         except Exception:
-            return 0
+            return 0, "cold"
+
+    def _estimate_cached_prefix_tokens(
+        self,
+        job,
+        *,
+        handle: RequestHandle | None = None,
+    ) -> int:
+        tokens, _ = self._classify_cached_prefix(job, handle=handle)
+        return tokens
 
     def _pop_next_admissible_locked(self, now: float) -> RequestHandle | None:
         """Select the next queued request to admit into a free GPU batch slot.
@@ -1925,13 +2101,14 @@ class ContinuousBatchEngine:
         heavy_idxs: list[int] = []
         for idx, h in enumerate(self._pending_submit):
             if h.is_heavy_prefill:
-                prefix_cached = self._estimate_cached_prefix_tokens(h.job, handle=h)
+                prefix_cached, prefix_tier = self._classify_cached_prefix(h.job, handle=h)
                 if prefix_cached > 0:
                     new_uncached = max(0, h.state.prompt_tokens - prefix_cached)
                     if new_uncached < h.estimated_uncached_tokens:
                         h.estimated_uncached_tokens = new_uncached
                     if new_uncached < self.heavy_prefill_tokens:
                         h.is_heavy_prefill = False
+                        h.cache_tier_hint = prefix_tier
                         self._shared_prefix_promotions_total += 1
             if h.is_heavy_prefill:
                 heavy_idxs.append(idx)
@@ -1956,9 +2133,13 @@ class ContinuousBatchEngine:
                 self._heavy_admissions_total += 1
 
         if chosen_idx is None and warm_idxs:
+            # Cache-affinity ordering: admit VRAM-hot agents first (preventing
+            # eviction of their resident pages while waiting), then RAM-warm agents
+            # (overlapping async H2D DMA across all 6 slots), with aging fairness.
             chosen_idx = min(
                 warm_idxs,
                 key=lambda idx: (
+                    0 if self._pending_submit[idx].cache_tier_hint == "vram_hot" else 1,
                     self._pending_submit[idx].estimated_uncached_tokens
                     - (now - self._pending_submit[idx].submitted_at) * 500.0,
                     self._pending_submit[idx].task_id,
@@ -1982,6 +2163,10 @@ class ContinuousBatchEngine:
             return None
 
         handle = self._pending_submit.pop(chosen_idx)
+        if self._swarm_restore is not None:
+            self._swarm_restore.record_admission_tier(
+                "cold" if handle.is_heavy_prefill else handle.cache_tier_hint
+            )
         handle.admitted_at = now
         wait_ms = max(0.0, (now - handle.submitted_at) * 1000.0)
         self._sched_wait_count += 1
@@ -2029,6 +2214,8 @@ class ContinuousBatchEngine:
 
             for handle in cancels:
                 job_id = id(handle.job)
+                if self._swarm_restore is not None:
+                    self._swarm_restore.on_job_aborted(handle.job)
                 if job_id in self._active_jobs:
                     try:
                         self.generator.cancel(handle.job)
@@ -2058,8 +2245,12 @@ class ContinuousBatchEngine:
                     self._finish_handle(handle)
                     continue
                 try:
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_admitted(handle.job)
                     self.generator.enqueue(handle.job)
                 except Exception as exc:
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_aborted(handle.job)
                     handle.state.error = exc
                     with self._cond:
                         self._active_jobs.pop(id(handle.job), None)
@@ -2093,6 +2284,8 @@ class ContinuousBatchEngine:
                     handle.state.error = RuntimeError("EXL3 generation job failed") if err is None else err
                     with self._cond:
                         self._active_jobs.pop(id(job), None)
+                    if self._swarm_restore is not None:
+                        self._swarm_restore.on_job_aborted(job)
                     try:
                         self.generator.cancel(job)
                     except Exception:
@@ -2231,6 +2424,11 @@ class ContinuousBatchEngine:
                             self._ram_restore_count += tier_inc
                             self._ssd_restore_count += disk_inc
                         self._active_jobs.pop(id(job), None)
+                    if self._swarm_restore is not None and handle.agent_id is not None:
+                        try:
+                            self._swarm_restore.on_agent_turn_complete(handle.agent_id, job)
+                        except Exception:
+                            pass
                     try:
                         rc = getattr(self.generator, "recurrent_cache", None)
                         rc_entry_bytes = 0.0
@@ -3736,6 +3934,18 @@ def main() -> int:
     )
     ap.add_argument("--checkpoint-interval", type=int, default=32768)
     ap.add_argument("--gdn-single-fence", action="store_true")
+    ap.add_argument(
+        "--gdn-ckpt-compress",
+        type=str,
+        choices=("off", "int8_per_head", "int8_per_channel", "fp8_e4m3"),
+        default=None,
+        help="Compress stashed GDN recurrent checkpoints (default: env EXL3_GDN_CKPT_COMPRESS or off)",
+    )
+    ap.add_argument(
+        "--qsa-gfx1201-tune",
+        action="store_true",
+        help="Enable opt-in RDNA 4 (gfx1201) QSA sparse attention auto-tuner (sets EXL3_QSA_GFX1201_TUNE=1)",
+    )
     ap.add_argument("--engram-ram", action="store_true")
     ap.add_argument("--request-metrics", action="store_true")
     ap.add_argument("--moe-shadow", action="store_true", default=os.environ.get("EXL3_MOE_SHADOW") == "1")
@@ -3753,8 +3963,23 @@ def main() -> int:
     ap.add_argument("--moe-offload-pool-slots", type=int, default=None)
     ap.add_argument("--moe-offload-per-layer-reserved", type=int, default=0)
     ap.add_argument("--moe-offload-shadow-state", type=Path, default=None)
+    ap.add_argument(
+        "--hip-graphs",
+        action="store_true",
+        help="Enable bucketed HIP Graph capture/replay for zero-sync decode (sets EXL3_HIP_GRAPH_DECODE=1)",
+    )
     ap.add_argument("--min-free-vram-mib", type=int, default=300)
     ap.add_argument("--spec-disable-at-batch", type=int, default=0)
+    ap.add_argument(
+        "--prompt-lookup",
+        action="store_true",
+        help="Enable zero-cost suffix n-gram prompt lookup drafter (opt-in; env EXL3_PROMPT_LOOKUP=1)",
+    )
+    ap.add_argument(
+        "--adaptive-per-stream-spec",
+        action="store_true",
+        help="Enable per-stream EWMA acceptance-rate speculative depth controller (opt-in; env EXL3_ADAPTIVE_PER_STREAM_DEPTH=1)",
+    )
     ap.add_argument(
         "--vision-pinned",
         action="store_true",
@@ -3813,6 +4038,11 @@ def main() -> int:
         help="Adaptive agent-slot multiplier over --max-batch (default: 4; env: EXL3_GPU_BATCH_OVERSUBSCRIPTION)",
     )
     args = ap.parse_args()
+    if args.hip_graphs:
+        os.environ["EXL3_HIP_GRAPH_DECODE"] = "1"
+
+    if args.qsa_gfx1201_tune:
+        os.environ["EXL3_QSA_GFX1201_TUNE"] = "1"
 
     model_aliases: list[str] = []
     for item in args.model_alias:
@@ -3856,6 +4086,8 @@ def main() -> int:
             state_mib=args.state_mib,
             checkpoint_interval=args.checkpoint_interval,
             gdn_single_fence=args.gdn_single_fence,
+            gdn_ckpt_compress=args.gdn_ckpt_compress,
+            qsa_gfx1201_tune=args.qsa_gfx1201_tune,
             engram_ram=args.engram_ram,
             moe_shadow=shadow_predictor,
             adaptive_draft_rows=args.adaptive_draft_rows,
@@ -3866,6 +4098,8 @@ def main() -> int:
             moe_offload_shadow_state=args.moe_offload_shadow_state or args.moe_shadow_state,
             min_free_vram_mib=args.min_free_vram_mib,
             spec_disable_at_batch=args.spec_disable_at_batch,
+            prompt_lookup=True if args.prompt_lookup else None,
+            adaptive_per_stream_spec=True if args.adaptive_per_stream_spec else None,
             vision_pinned=args.vision_pinned,
             max_agent_slots=args.max_agent_slots,
             agent_idle_ttl_s=args.agent_idle_ttl,

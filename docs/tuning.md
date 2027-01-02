@@ -98,9 +98,13 @@ For `deep2` (12 RAM-backed agent slots on `max_batch=2`), add `--max-batch 2 --d
   - `4,096 MiB` → `~1.016M` RAM tokens
   - Set `--cpu-cache-mib 0 --state-mib 0` to let `auto_size_host_caches()` scale automatically from available system RAM.
 - **GDN Recurrent State (`--state-mib` & `--checkpoint-interval`):**
-  - Each stashed Qwen4 GDN checkpoint is **`32.02 MiB`** (`1,280 MiB` holds ~`40` checkpoints; `2,048 MiB` holds ~`63`).
+  - Each stashed Qwen4 GDN checkpoint is **`32.02 MiB`** (`1,280 MiB` holds ~`40` checkpoints; `2,048 MiB` holds ~`63`). For 6+ concurrent multi-turn agents with `--checkpoint-interval 8192`, set `--state-mib 2048` (or let `auto_size_host_caches()` allocate its 62%/38% KV/state split on ample RAM) to avoid recurrent-cache evictions.
   - Hybrid GDN models can only resume cached KV prefixes up to the latest page that **also has a stashed GDN checkpoint**.
   - **`--checkpoint-interval 8192`** is the sweet spot for multi-agent swarms: it cuts worst-case shared-prefix replay from `32K -> 8K` tokens (and fits `6 × 64K` independent sessions inside `2,048 MiB`), whereas `256` thrashes `RecurrentCache` and `32768` misses 12K–30K shared prefixes.
+
+### Ephemeral UI Helpers & Agent Slot Cleanup
+- Stateless background helper calls without an explicit agent ID (such as Open WebUI's `### Task:` title, tags, follow-up, search-query, autocomplete, and emoji generators) are automatically detected and released immediately upon completion (`agent_slots.ephemeral_auto_released_total`), keeping **1 chat = 1 warm agent slot** instead of 4.
+- Callers can also opt in explicitly with `X-Agent-Ephemeral: true` / `X-Agent-Release: true` (or `{"ephemeral": true}` / `{"release_agent": true}`), or bulk-clear idle warm slots via `DELETE /v1/agents` (optional `?implicit_only=true` or `?include_processing=true`).
 
 ### Shared-Prefix Reuse Across Swarm Agents
 - Keep the **shared prefix (system prompt + tool schemas + shared repository context) byte-identical** at the start of every agent's message list, placing agent-specific task instructions **after** the shared prefix.
@@ -121,7 +125,7 @@ curl -s http://127.0.0.1:8081/v1/exl3/telemetry | python3 -m json.tool
 | Symptom | Where to Look | Fix |
 |---|---|---|
 | Prefill drops to `< 1,500 tok/s` or decode stutters | `memory.vram_free_mib < 50` and rising `memory.gtt_used_mib` | **GTT spillover.** Trim `--ctx` (e.g. `458K -> 368K/262K`) or lower `--moe-offload-budget-gib` by `0.2–0.3 GiB`. |
-| `agent_slots_total` drops unexpectedly after a big prompt | `capacity.limiting_resource == "gpu_vram"` & `memory.vram_free_mib < 128` | PyTorch caching allocator held the chunk workspace below `128 MiB` free. Free `150–250 MiB` via smaller `--ctx`, lower `--max-batch`, or `-0.2 GiB` MoE budget. |
+| `agent_slots_total` drops unexpectedly after a big prompt | `capacity.limiting_resource == "gpu_vram"` & `memory.vram_free_mib < 64` | PyTorch caching allocator pushed driver-free VRAM below the `64 MiB` critical floor. Free `150–250 MiB` via smaller `--ctx`, lower `--max-batch`, or `-0.2 GiB` MoE budget. |
 | `prefill_sdma_enabled` is `false` or prefill stuck ~`1.7–2.8k` | `moe_residency.prefill_sdma_enabled`, `moe_residency.cpp_zero_sync` | Ensure Patch `0013` is compiled, `pool_slots >= 2 * max_off_per_layer` (`1536` covers up to 256/layer), `EXL3_MOE_PREFILL_PREFETCH=1`, `EXL3_MOE_PREFILL_SDMA=1`, and `EXL3_MOE_FUSED_ROWS >= chunk`. |
 | Swarm agents re-prefill a shared prefix instead of hitting cache | `scheduler.shared_prefix_promotions_total == 0`, low `cached_tokens` | Verify shared system/tool prefix is byte-identical (no per-agent timestamps/IDs in prefix) and `--checkpoint-interval` is `<=` shared prefix length (use `8192`, not `32768`). |
 | OOM during model load | Server startup log | Use `exl3-rdna4-server` (uses `MoEExpertResidencyManager.streaming_load()` automatically to offload layer-by-layer during `model.load()`). |

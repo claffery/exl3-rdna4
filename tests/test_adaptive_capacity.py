@@ -753,8 +753,14 @@ class AdaptiveCapacityManagerSimulationTests(unittest.TestCase):
         s_noise = mgr.evaluate(agents)
         self.assertEqual(s_noise["pressure_level"], "nominal")
 
+        # Larger background OS paging burst (e.g. browser/zram) with 0 process swap and healthy RAM must NOT false-trigger.
+        probe.hw = _make_hw(vram_gib=16, ram_gib=32, pswpin=10540, pswpout=10240, process_swap_mib=0.0)
+        clock.advance(1.0)
+        s_os_burst = mgr.evaluate(agents)
+        self.assertEqual(s_os_burst["pressure_level"], "nominal")
+
         # Real process swap growth triggers swap_pressure immediately.
-        probe.hw = _make_hw(vram_gib=16, ram_gib=32, pswpin=620, pswpout=280, process_swap_mib=32.0)
+        probe.hw = _make_hw(vram_gib=16, ram_gib=32, pswpin=10620, pswpout=10280, process_swap_mib=32.0)
         clock.advance(1.0)
         dec = mgr.check_admission(agents, is_existing_agent=False, estimated_prompt_tokens=8000)
         self.assertFalse(dec.allowed)

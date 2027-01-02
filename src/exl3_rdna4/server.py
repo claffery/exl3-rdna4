@@ -40,6 +40,7 @@ from .agent_slots import (
     DEFAULT_AGENT_IDLE_TTL_S,
     DEFAULT_AGENT_SLOTS,
     chat_prefix_hashes,
+    detect_ephemeral_task,
     extract_explicit_agent_id,
     extract_release_flag,
     text_prefix_hashes,
@@ -2779,7 +2780,7 @@ def make_server(
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Authorization, Content-Type, X-Agent-Id, X-Session-Id, X-Agent-Release",
+                    "Authorization, Content-Type, X-Agent-Id, X-Session-Id, X-Agent-Release, X-Agent-Ephemeral",
                 )
                 self.send_header("Access-Control-Expose-Headers", "X-Agent-Id, X-Capacity-Advisory")
 
@@ -3115,11 +3116,17 @@ def make_server(
                     )
                 explicit_id, id_source = extract_explicit_agent_id(self.headers, raw_data)
                 release_on_finish = extract_release_flag(self.headers, raw_data)
+                ephemeral_reason: str | None = None
                 if explicit_id is None:
                     if req_path == "/v1/completions":
                         prefix_hashes, min_prefix_len = text_prefix_hashes(raw_data.get("prompt"))
                     else:
-                        prefix_hashes, min_prefix_len = chat_prefix_hashes(raw_data.get("messages") or [])
+                        ephemeral_reason = detect_ephemeral_task(raw_data)
+                        if ephemeral_reason:
+                            release_on_finish = True
+                            prefix_hashes, min_prefix_len = [], 1
+                        else:
+                            prefix_hashes, min_prefix_len = chat_prefix_hashes(raw_data.get("messages") or [])
                 else:
                     prefix_hashes, min_prefix_len = [], 1
             except (ValueError, RecursionError) as exc:
@@ -3129,7 +3136,7 @@ def make_server(
                 return self.error(408, "request body timed out")
 
             req_extra_headers: dict[str, str] = {}
-            if eng.capacity.mode == "adaptive":
+            if eng.capacity.mode == "adaptive" and ephemeral_reason is None:
                 if req_path == "/v1/completions":
                     est_tokens = len(str(raw_data.get("prompt") or "")) // 4
                 else:
@@ -3174,6 +3181,7 @@ def make_server(
                     prefix_hashes=prefix_hashes,
                     min_prefix_len=min_prefix_len,
                     release_on_finish=release_on_finish,
+                    ephemeral_reason=ephemeral_reason,
                 )
             except AgentSlotsFullError as exc:
                 return self._respond_agent_slots_full(exc)
@@ -3613,7 +3621,23 @@ def make_server(
             if not self.local():
                 return
             eng = self.server.engine
-            req_path = urllib.parse.urlsplit(self.path).path
+            parsed = urllib.parse.urlsplit(self.path)
+            req_path = parsed.path
+            if req_path == "/v1/agents":
+                qs = urllib.parse.parse_qs(parsed.query)
+                include_processing = str((qs.get("include_processing") or ["false"])[0]).lower() in ("1", "true", "yes")
+                implicit_only = str((qs.get("implicit_only") or ["false"])[0]).lower() in ("1", "true", "yes")
+                res = eng.agent_slots.release_warm(
+                    include_explicit=not implicit_only,
+                    include_processing=include_processing,
+                )
+                return self.respond(
+                    200,
+                    {
+                        **res,
+                        "agent_slots": eng.agent_slots_summary(),
+                    },
+                )
             if req_path.startswith("/v1/agents/"):
                 agent_id = urllib.parse.unquote(req_path[len("/v1/agents/"):]).strip()
                 if not agent_id:

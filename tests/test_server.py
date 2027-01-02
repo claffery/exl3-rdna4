@@ -3378,6 +3378,82 @@ class AdaptiveCapacityHTTPTests(unittest.TestCase):
             server.server_close()
             engine.close()
 
+    def test_openwebui_helper_tasks_auto_release_and_bulk_delete(self):
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1}))
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=32768,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 4576,
+            max_agent_slots=6,
+            adaptive_capacity=False,
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+
+            # 1 real Open WebUI chat message -> keeps 1 warm slot
+            st_chat, _, hdr_chat = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "Hello, explain RDNA4."}],
+                    "stream": False,
+                },
+            )
+            self.assertEqual(st_chat, 200)
+            chat_agent_id = hdr_chat.get("X-Agent-Id", "")
+            self.assertTrue(chat_agent_id.startswith("auto-"))
+
+            # 3 Open WebUI background helper calls (title, tags, follow-ups) -> auto-release immediately
+            for prompt in (
+                "### Task:\nGenerate a concise, 3-5 word title.\n<chat_history>\nUSER: hi\n</chat_history>",
+                "### Task:\nGenerate 1-3 broad tags.\n### Output:\nJSON format",
+                "### Task:\nSuggest 3-5 relevant follow-up questions.\n<chat_history>\nUSER: hi\n</chat_history>",
+            ):
+                st_h, _, hdr_h = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": MODEL_ID,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": False,
+                    },
+                )
+                self.assertEqual(st_h, 200)
+                self.assertTrue(hdr_h.get("X-Agent-Id", "").startswith("ephemeral-"))
+
+            # Only the 1 real chat remains warm (not 4!)
+            _, body_agents, _ = self._request(port, "GET", "/v1/agents")
+            snap = json.loads(body_agents)
+            self.assertEqual(snap["agent_slots"]["occupied"], 1)
+            self.assertEqual(snap["agent_slots"]["warm"], 1)
+            self.assertEqual(snap["agent_slots"]["ephemeral_auto_released_total"], 3)
+            self.assertEqual(snap["agents"][0]["agent_id"], chat_agent_id)
+
+            # Bulk DELETE /v1/agents frees all warm slots in one call
+            st_del, body_del, _ = self._request(port, "DELETE", "/v1/agents")
+            self.assertEqual(st_del, 200)
+            del_data = json.loads(body_del)
+            self.assertEqual(del_data["released_count"], 1)
+            self.assertEqual(del_data["agent_slots"]["occupied"], 0)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -20,6 +21,30 @@ from typing import Any, Callable, Mapping
 # Constants
 DEFAULT_AGENT_SLOTS = 12
 DEFAULT_AGENT_IDLE_TTL_S = 180.0
+
+_OPENWEBUI_TASK_MARKERS = (
+    "<chat_history>",
+    "<context>",
+    "### guidelines:",
+    "### output:",
+    "### prompt:",
+    "json format",
+)
+
+_OPENWEBUI_TASK_VERB_RE = re.compile(
+    r"(?:generate\s+(?:a\s+concise|1[-–]3\s+broad\s+tags|search\s+queries|an\s+emoji|a\s+brief\s+title)"
+    r"|suggest\s+\d+[-–]\d+\s+relevant\s+follow-?up"
+    r"|autocompletion\s+system"
+    r"|predict\s+the\s+next)",
+    re.IGNORECASE,
+)
+
+_UI_HELPER_SYSTEM_RE = re.compile(
+    r"\b(?:generate|create|write|suggest)\b.{0,48}\b"
+    r"(?:concise\s+title|short\s+title|chat\s+title|conversation\s+title"
+    r"|broad\s+tags|follow-?up\s+questions|search\s+queries)\b",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class AgentSlotsFullError(RuntimeError):
@@ -114,19 +139,91 @@ def extract_release_flag(
 ) -> bool:
     """Check if agent should be released after completion.
 
-    True if X-Agent-Release header is truthy or body["release_agent"] is True.
+    True if X-Agent-Release / X-Agent-Ephemeral header is truthy or
+    body["release_agent"] / body["ephemeral"] is True.
     """
     if headers:
-        val = _header_get(headers, "X-Agent-Release")
-        if isinstance(val, str):
-            val = val.strip().lower()
-            if val in ("1", "true", "yes"):
-                return True
+        for header_name in ("X-Agent-Release", "X-Agent-Ephemeral"):
+            val = _header_get(headers, header_name)
+            if isinstance(val, str):
+                val = val.strip().lower()
+                if val in ("1", "true", "yes"):
+                    return True
 
-    if body and body.get("release_agent") is True:
+    if body and (body.get("release_agent") is True or body.get("ephemeral") is True):
         return True
 
     return False
+
+
+def _message_text(content: Any) -> str:
+    """Extract plain text from a chat message content string or multimodal parts list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return ""
+
+
+def detect_ephemeral_task(body: Mapping[str, Any] | None) -> str | None:
+    """Detect stateless one-shot UI helper requests (e.g. Open WebUI title/tags/follow-up).
+
+    Returns a short reason string if the request should be auto-released immediately
+    upon completion instead of holding an idle warm agent slot, or None for normal
+    conversations and tool-calling agents.
+    """
+    if not isinstance(body, Mapping):
+        return None
+    if body.get("tools"):
+        return None
+
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+
+    system_texts: list[str] = []
+    non_system: list[Mapping[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").lower()
+        if role == "system":
+            system_texts.append(_message_text(msg.get("content")))
+        else:
+            non_system.append(msg)
+
+    # Multi-turn conversations (or assistant/tool messages) are never ephemeral helpers.
+    if len(non_system) != 1 or str(non_system[0].get("role") or "").lower() != "user":
+        return None
+
+    user_text = _message_text(non_system[0].get("content")).strip()
+    if not user_text:
+        return None
+
+    user_lower = user_text.lower()
+    if user_lower.startswith("### task:"):
+        if any(marker in user_lower for marker in _OPENWEBUI_TASK_MARKERS):
+            return "openwebui_task"
+        if _OPENWEBUI_TASK_VERB_RE.search(user_text[:400]):
+            return "openwebui_task"
+
+    if system_texts:
+        sys_joined = "\n".join(system_texts)
+        max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
+        is_short_or_nonstream = (
+            body.get("stream") is False
+            or (isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens <= 128)
+        )
+        if is_short_or_nonstream and _UI_HELPER_SYSTEM_RE.search(sys_joined):
+            return "ui_helper_task"
+
+    return None
 
 
 def chat_prefix_hashes(messages: list[dict[str, Any]]) -> tuple[list[str], int]:
@@ -228,6 +325,7 @@ class AgentSlotTracker:
         self._clock = clock
         self._lock = threading.RLock()
         self._records: dict[str, AgentSlotRecord] = {}
+        self._ephemeral_auto_released_total = 0
 
     @property
     def max_slots(self) -> int:
@@ -252,15 +350,13 @@ class AgentSlotTracker:
                 if r.explicit_lease or r.in_flight > 0:
                     continue  # Skip explicit or busy slots
 
-                # Find longest prefix match starting from minimum required length
+                # Find longest matching prefix in O(n) with early exit on mismatch
                 min_k = max(min_prefix_len, r.min_prefix_len)
-                best_k_for_record = 0
-
-                # Try all possible k values >= min_k
-                for k in range(min_k, min(len(prefix_hashes), len(r.prefix_hashes)) + 1):
-                    # Check if first k elements match
-                    if all(prefix_hashes[i] == r.prefix_hashes[i] for i in range(k)):
-                        best_k_for_record = k
+                max_len = min(len(prefix_hashes), len(r.prefix_hashes))
+                matched = 0
+                while matched < max_len and prefix_hashes[matched] == r.prefix_hashes[matched]:
+                    matched += 1
+                best_k_for_record = matched if matched >= min_k else 0
 
                 if best_k_for_record > 0 and (
                     best_k_for_record > best_k
@@ -356,6 +452,7 @@ class AgentSlotTracker:
             "enforce": self._enforce,
             "warm_context_tokens_total": warm_context_tokens,
             "occupied_context_tokens_total": occupied_context_tokens,
+            "ephemeral_auto_released_total": self._ephemeral_auto_released_total,
         }
 
     def _serialize_locked(self, r: AgentSlotRecord, now: float) -> dict[str, Any]:
@@ -457,6 +554,7 @@ class AgentSlotTracker:
         prefix_hashes: list[str] | None = None,
         min_prefix_len: int = 1,
         release_on_finish: bool = False,
+        ephemeral_reason: str | None = None,
         slot_id: int | None = None,
         prompt_tokens: int = 0,
     ) -> str:
@@ -508,6 +606,37 @@ class AgentSlotTracker:
                     )
                     self._records[explicit_id] = r
             
+            elif ephemeral_reason:
+                # Stateless one-shot helper task: never hijack a warm chat slot, and
+                # always release immediately once in-flight generation completes.
+                if self._enforce and len(self._records) >= self._max_slots:
+                    raise AgentSlotsFullError(
+                        self._summary_locked(now),
+                        self._retry_after_locked(now),
+                    )
+                agent_id = f"ephemeral-{uuid.uuid4().hex[:12]}"
+                r = AgentSlotRecord(
+                    agent_id=agent_id,
+                    identity_source="ephemeral",
+                    explicit_lease=False,
+                    created_at=now,
+                    last_active_at=now,
+                    ttl_s=self._idle_ttl_s,
+                    in_flight=0,
+                    active_slot_ids=[],
+                    turns=0,
+                    context_tokens=0,
+                    cached_tokens=0,
+                    cache_tier="unknown",
+                    ram_restores=0,
+                    ssd_restores=0,
+                    release_on_finish=True,
+                    prefix_hashes=[],
+                    min_prefix_len=1,
+                    metadata={"ephemeral_reason": ephemeral_reason},
+                )
+                self._records[agent_id] = r
+
             else:
                 # Implicit matching via prefix hashes
                 best_match = self._find_implicit_match_locked(prefix_hashes, min_prefix_len)
@@ -634,7 +763,41 @@ class AgentSlotTracker:
             
             # Release if requested and no requests in flight
             if r.in_flight == 0 and (release or r.release_on_finish):
+                if r.identity_source == "ephemeral":
+                    self._ephemeral_auto_released_total += 1
                 del self._records[agent_id]
+
+    def release_warm(
+        self,
+        *,
+        include_explicit: bool = True,
+        include_processing: bool = False,
+    ) -> dict[str, Any]:
+        """Bulk-release warm (idle) agent slots.
+
+        When include_processing is True, in-flight agents are marked for deferred
+        release upon completion instead of deleted immediately.
+        """
+        with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            released_ids: list[str] = []
+            deferred_ids: list[str] = []
+            for agent_id, r in list(self._records.items()):
+                if not include_explicit and r.explicit_lease:
+                    continue
+                if r.in_flight == 0:
+                    del self._records[agent_id]
+                    released_ids.append(agent_id)
+                elif include_processing:
+                    r.release_on_finish = True
+                    deferred_ids.append(agent_id)
+            return {
+                "released_count": len(released_ids),
+                "deferred_count": len(deferred_ids),
+                "released_agent_ids": released_ids,
+                "deferred_agent_ids": deferred_ids,
+            }
 
     def release(self, agent_id: str) -> tuple[bool, bool]:
         """Release an agent slot.

@@ -6,6 +6,7 @@ from exl3_rdna4.agent_slots import (
     AgentSlotTracker,
     AgentSlotsFullError,
     chat_prefix_hashes,
+    detect_ephemeral_task,
     extract_explicit_agent_id,
     extract_release_flag,
     text_prefix_hashes,
@@ -621,6 +622,156 @@ class TestTextPrefixHashes(unittest.TestCase):
         
         # Should have 3 chunk hashes (128, 128, 44)
         self.assertEqual(len(hashes), 3)
+
+
+class TestEphemeralTasksAndBulkRelease(unittest.TestCase):
+    """Test stateless UI helper detection (Open WebUI) and bulk warm slot release."""
+
+    def test_detects_openwebui_title_tags_followup_tasks(self):
+        title_body = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "### Task:\nGenerate a concise, 3-5 word title with an emoji "
+                        "summarizing the chat history.\n### Output:\nJSON format: "
+                        '{"title": "..."}\n<chat_history>\nUSER: hi\n</chat_history>'
+                    ),
+                }
+            ],
+            "stream": False,
+        }
+        tags_body = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "### Task:\nGenerate 1-3 broad tags categorizing the main themes "
+                        "of the chat history.\n<chat_history>\nUSER: hi\n</chat_history>"
+                    ),
+                }
+            ],
+            "stream": False,
+        }
+        followup_body = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "### Task:\nSuggest 3-5 relevant follow-up questions "
+                                "based on the conversation.\n### Guidelines:\n..."
+                            ),
+                        }
+                    ],
+                }
+            ],
+            "stream": False,
+        }
+        self.assertEqual(detect_ephemeral_task(title_body), "openwebui_task")
+        self.assertEqual(detect_ephemeral_task(tags_body), "openwebui_task")
+        self.assertEqual(detect_ephemeral_task(followup_body), "openwebui_task")
+
+    def test_detects_system_prompted_ui_helper(self):
+        body = {
+            "messages": [
+                {"role": "system", "content": "Generate a concise title for this conversation."},
+                {"role": "user", "content": "Explain ROCm SDMA queues."},
+            ],
+            "stream": False,
+        }
+        self.assertEqual(detect_ephemeral_task(body), "ui_helper_task")
+
+    def test_does_not_flag_normal_chats_multiturn_or_tool_agents(self):
+        normal_chat = {
+            "messages": [{"role": "user", "content": "Explain how EXL3 quantization works."}],
+            "stream": True,
+        }
+        multiturn = {
+            "messages": [
+                {"role": "user", "content": "### Task:\nGenerate a title\n<chat_history>...</chat_history>"},
+                {"role": "assistant", "content": "Sure!"},
+                {"role": "user", "content": "Make it shorter."},
+            ],
+            "stream": False,
+        }
+        tool_agent = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "### Task:\nInspect repo\n### Guidelines:\nUse tools.\n<context>repo</context>",
+                }
+            ],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+            "stream": False,
+        }
+        self.assertIsNone(detect_ephemeral_task(normal_chat))
+        self.assertIsNone(detect_ephemeral_task(multiturn))
+        self.assertIsNone(detect_ephemeral_task(tool_agent))
+
+    def test_extract_ephemeral_header_and_body_flags(self):
+        self.assertTrue(extract_release_flag({"X-Agent-Ephemeral": "true"}, None))
+        self.assertTrue(extract_release_flag(None, {"ephemeral": True}))
+        self.assertFalse(extract_release_flag({"X-Agent-Ephemeral": "false"}, {"ephemeral": False}))
+
+    def test_ephemeral_slot_auto_releases_and_never_hijacks_warm_chat(self):
+        clock = FakeClock()
+        tracker = AgentSlotTracker(max_slots=4, idle_ttl_s=180.0, enforce=False, clock=clock)
+
+        # Warm chat occupies 1 slot
+        chat_h, min_len = chat_prefix_hashes([{"role": "user", "content": "hello"}])
+        chat_id = tracker.begin_request(prefix_hashes=chat_h, min_prefix_len=min_len)
+        tracker.finish_request(chat_id, prompt_tokens=12, decoded_tokens=20)
+        self.assertEqual(tracker.summary()["occupied"], 1)
+
+        # 3 ephemeral UI helper calls run and immediately auto-release
+        for _ in range(3):
+            eid = tracker.begin_request(
+                prefix_hashes=chat_h,
+                min_prefix_len=min_len,
+                ephemeral_reason="openwebui_task",
+            )
+            self.assertNotEqual(eid, chat_id)
+            self.assertTrue(eid.startswith("ephemeral-"))
+            self.assertEqual(tracker.summary()["occupied"], 2)
+            tracker.finish_request(eid, prompt_tokens=80, decoded_tokens=12)
+            self.assertEqual(tracker.summary()["occupied"], 1)
+
+        summary = tracker.summary()
+        self.assertEqual(summary["occupied"], 1)
+        self.assertEqual(summary["warm"], 1)
+        self.assertEqual(summary["ephemeral_auto_released_total"], 3)
+        self.assertIn(chat_id, tracker._records)
+
+    def test_release_warm_bulk_cleanup(self):
+        clock = FakeClock()
+        tracker = AgentSlotTracker(max_slots=6, idle_ttl_s=180.0, clock=clock)
+
+        exp_warm = tracker.begin_request(explicit_id="exp-warm")
+        tracker.finish_request(exp_warm)
+        exp_busy = tracker.begin_request(explicit_id="exp-busy")
+
+        h1, m1 = chat_prefix_hashes([{"role": "user", "content": "chat 1"}])
+        imp_warm = tracker.begin_request(prefix_hashes=h1, min_prefix_len=m1)
+        tracker.finish_request(imp_warm)
+
+        # Implicit-only warm cleanup leaves explicit warm + busy intact
+        res1 = tracker.release_warm(include_explicit=False, include_processing=False)
+        self.assertEqual(res1["released_count"], 1)
+        self.assertEqual(res1["released_agent_ids"], [imp_warm])
+        self.assertIn(exp_warm, tracker._records)
+        self.assertIn(exp_busy, tracker._records)
+
+        # Full warm + deferred processing cleanup
+        res2 = tracker.release_warm(include_explicit=True, include_processing=True)
+        self.assertEqual(res2["released_count"], 1)
+        self.assertEqual(res2["deferred_count"], 1)
+        self.assertNotIn(exp_warm, tracker._records)
+        self.assertTrue(tracker._records[exp_busy].release_on_finish)
+        tracker.finish_request(exp_busy)
+        self.assertEqual(tracker.summary()["occupied"], 0)
 
 
 if __name__ == "__main__":

@@ -550,7 +550,7 @@ def discover_cache_geometry(
         # Generic analytical estimate scaled linearly with kv_bits.
         bits = max(1, int(kv_bits))
         scale_overhead = 1.08 if bits < 16 else 1.0
-        vram_kv_bytes_per_token = 16384.0 * (bits / 4.0) * scale_overhead
+        vram_kv_bytes_per_token = 16384.0 * (bits / 4.0) * scale_overhead + extra_draft_bpt
 
     host_kv_bytes_per_token = vram_kv_bytes_per_token
 
@@ -718,8 +718,8 @@ def auto_size_host_caches(
         if total_auto_budget < _AUTO_MIN_CACHE_MIB:
             return 0, 0
         if has_recurrent_state:
-            kv_raw = total_auto_budget * 0.70
-            state_raw = total_auto_budget * 0.30
+            kv_raw = total_auto_budget * 0.62
+            state_raw = total_auto_budget * 0.38
             kv_mib = _round_down_align(kv_raw)
             state_mib = _round_down_align(state_raw)
             if total_auto_budget >= _AUTO_MIN_CACHE_MIB * 2:
@@ -773,7 +773,7 @@ class AdaptiveCapacityManager:
         min_growth_tokens: int = 2048,
         default_agent_tokens: int = 16384,
         kv_utilization_target: float = 0.90,
-        vram_min_free_mib: float = 128.0,
+        vram_min_free_mib: float = 64.0,
         cooldown_up_s: float = 15.0,
         cooldown_down_s: float = 5.0,
         hardware_probe: Callable[[], HardwareSnapshot] | None = None,
@@ -892,7 +892,7 @@ class AdaptiveCapacityManager:
             )
             if (
                 proc_swap_delta > _PROC_SWAP_DELTA_MIB_THRESHOLD
-                or swap_delta >= _SWAP_DELTA_SEVERE_PAGES
+                or (hw.process_swap_mib > 0.0 and swap_delta >= _SWAP_DELTA_SEVERE_PAGES)
                 or (ram_tight and swap_delta >= _SWAP_DELTA_LOW_RAM_PAGES)
             ):
                 self._last_swap_pressure_at = now

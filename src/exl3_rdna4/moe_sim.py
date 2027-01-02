@@ -4,6 +4,10 @@ from collections import Counter, OrderedDict, defaultdict
 import json
 from pathlib import Path
 
+import numpy as np
+
+from exl3_rdna4.decode_prefetch import OnlineRepinPlanner
+
 
 def _train_stats(routed, pass_keys, cut, trailing_window=256):
     """Learn global frequency, cross-layer Markov transitions, and trailing hotness on train prefix."""
@@ -42,11 +46,19 @@ def _score_policy(
     *,
     use_lru,
     use_prefetch=False,
+    online_repin=False,
     markov=None,
     trailing=None,
     next_layer_map=None,
     prefetch_k=4,
     prefetch_budget_bytes=0,
+    layer_names=None,
+    num_experts_by_layer=None,
+    repin_interval_steps=8,
+    repin_decay=0.75,
+    repin_min_ratio=1.5,
+    repin_cooldown_steps=2,
+    repin_max_swaps_per_epoch=8,
 ):
     """Score a single residency policy on held-out evaluation events."""
     pinned_set = set(pinned)
@@ -60,7 +72,50 @@ def _score_policy(
     total = Counter()
     phases = {'prefill': Counter(), 'decode': Counter()}
 
+    # Optional online dynamic re-pinning + live Markov state
+    live_markov = defaultdict(Counter)
+    if markov:
+        for pk, tbl in markov.items():
+            live_markov[pk].update(tbl)
+    planner = None
+    l_to_idx = {}
+    hit_counters = None
+    pinned_mask = None
+    max_e = 0
+    prev_dispatch = None
+    repin_epoch_dispatches = 0
+    repin_interval_dispatches = max(1, repin_interval_steps * max(1, len(layer_names or ())))
+
+    if online_repin and layer_names and num_experts_by_layer:
+        l_to_idx = {l: i for i, l in enumerate(layer_names)}
+        max_e = max(num_experts_by_layer.values())
+        if max_e > 0:
+            hit_counters = np.zeros((len(layer_names), max_e), dtype=np.float64)
+            pinned_mask = np.zeros((len(layer_names), max_e), dtype=bool)
+            for l_name, e_id in pinned_set:
+                if l_name in l_to_idx and 0 <= e_id < max_e:
+                    pinned_mask[l_to_idx[l_name], e_id] = True
+            planner = OnlineRepinPlanner(
+                len(layer_names),
+                max_e,
+                min_promotion_ratio=repin_min_ratio,
+                min_hot_hits=2.0,
+                cooldown_steps=repin_cooldown_steps,
+                max_swaps_per_epoch=repin_max_swaps_per_epoch,
+                max_swaps_per_layer=max(1, repin_max_swaps_per_epoch // max(1, len(layer_names)) + 1),
+            )
+
     for layer, phase, counts in events:
+        # Update live cross-layer Markov table when online_repin is enabled.
+        if online_repin and prev_dispatch is not None:
+            prev_layer, prev_counts = prev_dispatch
+            if prev_layer != layer:
+                for pk in prev_counts:
+                    for nk in counts:
+                        if nk[0] == layer:
+                            live_markov[pk][nk] += 1
+        prev_dispatch = (layer, counts)
+
         # All lookups see the cache at entry. Duplicates in a dispatch need one
         # fetch, but are never treated as hits because a prior row missed.
         hit = {k for k in counts if k in pinned_set or k in lru_cache}
@@ -90,6 +145,14 @@ def _score_policy(
             phases[phase]['peak_dispatch_miss_bytes'], misses_bytes
         )
 
+        # Update decaying online hit counters (zero-extra-launch GPU atomicAdd analogue).
+        if online_repin and hit_counters is not None and layer in l_to_idx:
+            li = l_to_idx[layer]
+            for (_l, e_id), cnt in counts.items():
+                if 0 <= e_id < max_e:
+                    hit_counters[li, e_id] += float(cnt)
+            repin_epoch_dispatches += 1
+
         # Admission happens after lookups, in first-selection order.
         if use_lru:
             for key in counts:
@@ -106,19 +169,61 @@ def _score_policy(
                     lru_used += sizes[key]
             peak = max(peak, preload + lru_used)
 
+        # Periodic online dynamic re-pinning with hysteresis & strict budget preservation.
+        if online_repin and planner is not None and repin_epoch_dispatches >= repin_interval_dispatches:
+            repin_epoch_dispatches = 0
+            swaps = planner.plan(hit_counters, pinned_mask)
+            for li, evict_e, promote_e in swaps:
+                l_name = layer_names[li]
+                ev_key = (l_name, evict_e)
+                pr_key = (l_name, promote_e)
+                if ev_key not in pinned_set or pr_key in pinned_set:
+                    continue
+                if ev_key not in sizes or pr_key not in sizes:
+                    continue
+                new_preload = preload - sizes[ev_key] + sizes[pr_key]
+                if new_preload > budget:
+                    continue
+                pinned_set.remove(ev_key)
+                pinned_set.add(pr_key)
+                pinned_mask[li, evict_e] = False
+                pinned_mask[li, promote_e] = True
+                if pr_key in lru_cache:
+                    lru_cache.pop(pr_key)
+                    lru_used -= sizes[pr_key]
+                    prefetched_pending.discard(pr_key)
+                preload = new_preload
+                lru_cap = max(0, budget - preload)
+                while lru_used > lru_cap and lru_cache:
+                    old, _ = lru_cache.popitem(last=False)
+                    lru_used -= sizes[old]
+                    prefetched_pending.discard(old)
+                if ev_key not in lru_cache and sizes[ev_key] <= lru_cap:
+                    while lru_used + sizes[ev_key] > lru_cap and lru_cache:
+                        old, _ = lru_cache.popitem(last=False)
+                        lru_used -= sizes[old]
+                        prefetched_pending.discard(old)
+                    lru_cache[ev_key] = None
+                    lru_used += sizes[ev_key]
+                total['repin_swaps'] += 1
+                phases[phase]['repin_swaps'] += 1
+                peak = max(peak, preload + lru_used)
+            hit_counters *= repin_decay
+
         # Predictive prefetch for L+1 into the dynamic LRU region before L+1 dispatches.
         if use_prefetch and prefetch_k > 0 and prefetch_budget_bytes > 0 and lru_cap > 0:
             target_layer = next_layer_map.get(layer) if next_layer_map else None
             if target_layer is not None:
+                active_markov = live_markov if online_repin else markov
                 cand_scores = Counter()
                 for prev_key in counts:
-                    if markov and prev_key in markov:
-                        row_total = sum(markov[prev_key].values())
+                    if active_markov and prev_key in active_markov:
+                        row_total = sum(active_markov[prev_key].values())
                         if row_total > 0:
-                            for nxt_key, cnt in markov[prev_key].items():
+                            for nxt_key, cnt in active_markov[prev_key].items():
                                 if nxt_key[0] == target_layer:
                                     cand_scores[nxt_key] += cnt / row_total
-                if trailing:
+                if trailing and not online_repin:
                     for nxt_key, t_cnt in trailing.items():
                         if nxt_key[0] == target_layer:
                             cand_scores[nxt_key] += 1e-3 * t_cnt
@@ -179,6 +284,7 @@ def _summary(counter, bandwidth_gbps, preload_bytes=0):
                 'prefetch_issued',
                 'prefetch_hits',
                 'prefetch_bytes',
+                'repin_swaps',
                 'selections',
                 'selection_hits',
                 'oversize_misses',
@@ -207,7 +313,7 @@ def simulate_adaptive(
     prefetch_budget_bytes=None,
     trailing_window=256,
 ):
-    """Compare 4 MoE residency policies on the exact same held-out suffix.
+    """Compare 5 MoE residency policies on the exact same held-out suffix.
 
     Policies:
       1. lru: byte-budget global LRU.
@@ -216,6 +322,8 @@ def simulate_adaptive(
          uses remaining budget as dynamic LRU cache.
       4. predictive-prefetch: hybrid-pin-lru + cross-layer Markov + trailing-window
          prefetch of up to prefetch_k cold L+1 experts capped by prefetch_budget_bytes.
+      5. online-repin-prefetch: hybrid-pin-lru + hysteresis-guarded online re-pinning
+         from decaying hit counters + live cross-layer speculative decode prefetch.
     """
     if not 0 < bandwidth_gbps < float('inf') or not 0 < train_fraction < 1:
         raise ValueError('invalid simulation bandwidth or split')
@@ -269,6 +377,9 @@ def simulate_adaptive(
                 left -= sizes[key]
         return pins
 
+    layer_names = list(expert_bytes.keys())
+    num_experts_by_layer = {l: len(es) for l, es in expert_bytes.items()}
+
     results = []
     for budget in budgets:
         if type(budget) is not int or budget < 0:
@@ -278,12 +389,13 @@ def simulate_adaptive(
         hybrid_pins = _pack_pins(int(budget * pin_fraction))
 
         policy_specs = (
-            ('lru', (), True, False),
-            ('frequency-pinned', full_pins, False, False),
-            ('hybrid-pin-lru', hybrid_pins, True, False),
-            ('predictive-prefetch', hybrid_pins, True, True),
+            ('lru', (), True, False, False),
+            ('frequency-pinned', full_pins, False, False, False),
+            ('hybrid-pin-lru', hybrid_pins, True, False, False),
+            ('predictive-prefetch', hybrid_pins, True, True, False),
+            ('online-repin-prefetch', hybrid_pins, True, True, True),
         )
-        for policy, pins, use_lru, use_pf in policy_specs:
+        for policy, pins, use_lru, use_pf, use_repin in policy_specs:
             counts, phases, peak = _score_policy(
                 eval_events,
                 sizes,
@@ -291,11 +403,14 @@ def simulate_adaptive(
                 pins,
                 use_lru=use_lru,
                 use_prefetch=use_pf,
+                online_repin=use_repin,
                 markov=markov,
                 trailing=trailing,
                 next_layer_map=next_layer_map,
                 prefetch_k=prefetch_k,
                 prefetch_budget_bytes=effective_pf_budget,
+                layer_names=layer_names,
+                num_experts_by_layer=num_experts_by_layer,
             )
             counts['peak_dispatch_miss_bytes'] = max(
                 p['peak_dispatch_miss_bytes'] for p in phases.values()

@@ -65,6 +65,18 @@ def moe_prefill_sdma_enabled() -> bool:
     return val not in ("0", "false", "no", "off")
 
 
+def moe_decode_spec_prefetch_enabled() -> bool:
+    """Return True only when EXL3_MOE_DECODE_SPEC_PREFETCH is explicitly enabled."""
+    val = os.environ.get("EXL3_MOE_DECODE_SPEC_PREFETCH", "0").strip().lower()
+    return val not in ("", "0", "false", "no", "off")
+
+
+def moe_online_freq_enabled() -> bool:
+    """Return True unless EXL3_MOE_ONLINE_FREQ is explicitly disabled."""
+    val = os.environ.get("EXL3_MOE_ONLINE_FREQ", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
 def align_up(n: int, align: int = ALIGN_BYTES) -> int:
     if align <= 1:
         return int(n)
@@ -190,6 +202,8 @@ class ResidencyConfig:
     compact_pinned: bool = True
     per_layer_reserved: int = 0
     prefill_isolate: bool | None = None
+    decode_spec_prefetch: bool = False
+    online_repin_interval: int = 0
 
     def __post_init__(self) -> None:
         if self.policy not in VALID_POLICIES:
@@ -202,6 +216,8 @@ class ResidencyConfig:
             raise ValueError(f"prefetch_top_k must be >= 0, got {self.prefetch_top_k}")
         if self.per_layer_reserved < 0:
             raise ValueError(f"per_layer_reserved must be >= 0, got {self.per_layer_reserved}")
+        if self.online_repin_interval < 0:
+            raise ValueError(f"online_repin_interval must be >= 0, got {self.online_repin_interval}")
 
 
 def _is_moe_layer(mod: Any, pre_load: bool = False) -> bool:
@@ -331,6 +347,8 @@ class MoEExpertResidencyManager:
         self._freq: list[list[int]] = []
         self._ewma: list[list[float]] = []
         self._trans: list[list[dict[int, float]]] = []
+        self._trans_table_np: np.ndarray | None = None
+        self._repin_planner: Any = None
         self._priors_loaded = False
 
         # Attach VRAM accounting
@@ -1336,6 +1354,102 @@ class MoEExpertResidencyManager:
             return bool(self._cpp_mgr.is_prefill_sdma_enabled())
         return moe_prefill_sdma_enabled()
 
+    def _decode_spec_prefetch_enabled(self) -> bool:
+        if self._cpp_mgr is not None and hasattr(self._cpp_mgr, "is_decode_spec_prefetch_enabled"):
+            return bool(self._cpp_mgr.is_decode_spec_prefetch_enabled())
+        return bool(self.config.decode_spec_prefetch) or moe_decode_spec_prefetch_enabled()
+
+    def upload_transition_table(self, table: Any) -> bool:
+        """Upload a compact `[L, E, K]` int16 transition table for GPU speculative decode prefetch.
+
+        Returns True when uploaded directly to the C++/HIP residency manager, False if
+        stored only in the Python fallback state.
+        """
+        if torch.is_tensor(table):
+            arr = table.detach().cpu().to(torch.int16).contiguous().numpy()
+            tbl_t = table.detach().to(torch.int16).contiguous()
+        else:
+            arr = np.asarray(table, dtype=np.int16)
+            tbl_t = torch.from_numpy(np.ascontiguousarray(arr))
+
+        if arr.ndim != 3:
+            raise ValueError(f"transition table must be 3D [L, E, K], got shape {arr.shape}")
+        if arr.shape[0] != self.num_layers or arr.shape[1] != self.num_experts:
+            raise ValueError(
+                f"transition table shape {arr.shape} incompatible with "
+                f"({self.num_layers}, {self.num_experts}, K)"
+            )
+        if not (1 <= arr.shape[2] <= 16):
+            raise ValueError(f"transition table K must be in 1..16, got {arr.shape[2]}")
+
+        self._trans_table_np = np.ascontiguousarray(arr, dtype=np.int16)
+
+        # Keep Python fallback transition priors synchronized.
+        trans_py: list[list[dict[int, float]]] = [
+            [{} for _ in range(self.num_experts)] for _ in range(self.num_layers)
+        ]
+        k_dim = int(arr.shape[2])
+        for l_idx in range(self.num_layers):
+            for src_e in range(self.num_experts):
+                row = arr[l_idx, src_e]
+                tbl: dict[int, float] = {}
+                for k_i in range(k_dim):
+                    dst_e = int(row[k_i])
+                    if 0 <= dst_e < self.num_experts and dst_e not in tbl:
+                        tbl[dst_e] = float(k_dim - k_i)
+                if tbl:
+                    trans_py[l_idx][src_e] = tbl
+        self._trans = trans_py
+
+        if self._cpp_mgr is not None and hasattr(self._cpp_mgr, "set_decode_transition_table"):
+            self._cpp_mgr.set_decode_transition_table(tbl_t)
+            return True
+        return False
+
+    def repin_from_live_counters(
+        self,
+        counters: Any | None = None,
+        *,
+        planner: Any | None = None,
+        decay: float = 0.5,
+    ) -> list[tuple[int, int, int]]:
+        """Plan and apply hysteresis-guarded dynamic re-pinning swaps from live hit counters."""
+        if not self.is_pinned or self.num_layers <= 0 or self.num_experts <= 0:
+            return []
+
+        if counters is None:
+            if self._cpp_mgr is not None and hasattr(self._cpp_mgr, "snapshot_and_decay_expert_hits"):
+                snap = self._cpp_mgr.snapshot_and_decay_expert_hits(float(decay))
+                counters_np = snap.detach().cpu().numpy() if torch.is_tensor(snap) else np.asarray(snap)
+            else:
+                return []
+        elif torch.is_tensor(counters):
+            counters_np = counters.detach().cpu().numpy()
+        else:
+            counters_np = np.asarray(counters, dtype=np.float64)
+
+        if planner is None:
+            if self._repin_planner is None:
+                from exl3_rdna4.decode_prefetch import OnlineRepinPlanner
+
+                self._repin_planner = OnlineRepinPlanner(self.num_layers, self.num_experts)
+            planner = self._repin_planner
+
+        pinned_arr = np.asarray(self.is_pinned, dtype=bool)
+        swaps = planner.plan(counters_np, pinned_arr)
+        if not swaps:
+            return []
+
+        for l_idx, evict_e, promote_e in swaps:
+            self.is_pinned[l_idx][evict_e] = False
+            self.is_pinned[l_idx][promote_e] = True
+            self._offloaded_sets[l_idx].add(evict_e)
+            self._offloaded_sets[l_idx].discard(promote_e)
+            self.offloaded_per_layer[l_idx] = len(self._offloaded_sets[l_idx])
+
+        self._stats["online_repin_swaps"] = int(self._stats.get("online_repin_swaps", 0)) + len(swaps)
+        return swaps
+
     def reset_stats(self) -> None:
         if self._cpp_mgr is not None:
             self._cpp_mgr.reset_stats()
@@ -1360,6 +1474,11 @@ class MoEExpertResidencyManager:
             "prefill_prefetch_launches": 0,
             "prefill_prefetch_experts": 0,
             "prefill_prefetch_capped": 0,
+            "spec_prefetch_issued": 0,
+            "spec_prefetch_hits": 0,
+            "spec_prefetch_launches": 0,
+            "spec_prefetch_skipped_no_slot": 0,
+            "online_repin_swaps": 0,
             "patch_calls": 0,
             "patch_experts_total": 0,
             "prepare_ms_total": 0.0,
@@ -1391,6 +1510,10 @@ class MoEExpertResidencyManager:
                 "prefill_prefetch_launches",
                 "prefill_prefetch_experts",
                 "prefill_prefetch_capped",
+                "spec_prefetch_issued",
+                "spec_prefetch_hits",
+                "spec_prefetch_launches",
+                "spec_prefetch_skipped_no_slot",
             ):
                 if k in cs:
                     s[k] = int(cs[k])
@@ -1412,6 +1535,7 @@ class MoEExpertResidencyManager:
             "prefill_isolate": self._prefill_isolate,
             "prefill_prefetch_enabled": self._prefill_prefetch_enabled(),
             "prefill_sdma_enabled": self._prefill_sdma_enabled(),
+            "decode_spec_prefetch_enabled": self._decode_spec_prefetch_enabled(),
             "cpp_zero_sync": self._cpp_mgr is not None,
             "vram_before_mib": round(self.vram_before_mib, 2),
             "vram_after_mib": round(self.vram_after_mib, 2),
@@ -1424,6 +1548,11 @@ class MoEExpertResidencyManager:
             "prefetch_mib": round(s["prefetch_bytes"] / (1024 ** 2), 4),
             "prefill_prefetch_mib": round((s["prefill_prefetch_experts"] * int(self.packed_bytes)) / (1024 ** 2), 4),
             "prefetch_useful_rate": round(s["prefetch_hits"] / pf_iss, 6) if pf_iss else None,
+            "spec_prefetch_hit_rate": (
+                round(s["spec_prefetch_hits"] / s["spec_prefetch_issued"], 6)
+                if s["spec_prefetch_issued"] > 0
+                else None
+            ),
             "prepare_ms_total": round(s["prepare_ms_total"], 4),
             "sync_ms_total": round(s["sync_ms_total"], 4),
             "h2d_ms_total": round(s["h2d_ms_total"], 4),

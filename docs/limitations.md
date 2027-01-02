@@ -18,14 +18,17 @@ Many of the largest measured gains in `exl3-rdna4` target the specific architect
    - When ~44% of experts are offloaded (`6.75 GiB` budget in `swarm6`), cold prefill activates nearly all 256 experts per layer. Patch `0013` (hardware SDMA double-buffered layer-ahead prefill prefetch) combined with `--chunk 2048` and `EXL3_MOE_FUSED_ROWS=2048` closes most of this gap (`1,608 -> 3,683 tok/s` on 42K prompts). Resident mode (`EXL3_MOE_OFFLOAD=0`) remains strictly faster whenever the entire active working set fits inside VRAM (e.g., `<= 49K` Q4), and `EXL3_MOE_BATCH_RECON=0` (ROCm default) should be kept when C++ residency is active.
 3. **16 GiB VRAM & GTT spillover sensitivity:**
    - Combining large KV pools (448K–512K) with high concurrency and too generous an expert budget (e.g., `7.5 GiB` at 448K × 6 slots) can exceed physical VRAM and spill into Linux AMDGPU GTT, severely degrading latency. Tune `vram_budget_gib`, `cpu_cache_mib`, and `state_cache_mib` together and monitor `gtt_used_mib` (`read_amd_gpu_memory_mib()`).
-4. **KV cache quantization quality trade-offs:**
-   - `Q2` KV cache unlocks 320K–512K capacity and passed all deep needle retrieval tests (`6/6` at `6×64K`, `90%` depth at `512K`), but `Q4` KV cache offers higher precision for smaller context pools when VRAM allows.
-5. **Upstream version coupling:**
-   - Patches `0001..0013` are pinned strictly to upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`). Newer upstream commits may require rebasing.
-6. **Single-GPU focus:**
-   - `cache_persistence.py` and `gdn_restore.py` intentionally target single-GPU setups (`tp == False`). Multi-GPU tensor parallelism is out of scope.
-7. **Text-only verification:**
-   - Although Qwen4-35B-A3B EXL3 checkpoints may include vision projector weights (`model.visual.*`), all patches and benchmarks in this release were validated on text-only inference.
+4. **KV cache & lossy GDN checkpoint quantization trade-offs:**
+   - `Q2` KV cache unlocks 320K–512K VRAM and 1.5M–1.93M RAM swarm capacity (`48/49 = 98.0%` tool calls at `30K`, `6/6` deep needles at `6×64K`, `90%` depth at `512K`), but at `39K` strict single-turn tool-call evaluation `Q2` scored `2/4` vs `4/4 (100%)` for `Q4` KV. Use `Q4` KV when maximum structured-output / tool-call fidelity matters more than maximum RAM token density.
+   - Optional `int8_per_channel` / `fp8_e4m3` GDN checkpoint compression (`EXL3_GDN_CKPT_COMPRESS`) matched uncompressed GDN on 39K coding (`4/4`) and 154/154 Phase 4 coding agents, but exhibited a `1/8` miss on repetitive synthetic filler under `Q2 + QSA`. It therefore remains **strictly opt-in (`off` by default)**.
+5. **HIP graphs under MoE offload:**
+   - Bucketed HIP graph decode (`EXL3_HIP_GRAPH_DECODE=1`) provides large speedups when weights are 100% VRAM-resident (`EXL3_MOE_OFFLOAD=0`), but causes regressions under dynamic MoE expert offloading. The default guard (`EXL3_HIP_GRAPH_ALLOW_OFFLOAD=0`) automatically disables graph capture when MoE offload is active.
+6. **Upstream version coupling:**
+   - Patches `0001..0014` are pinned strictly to upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`). Newer upstream commits may require rebasing.
+7. **Single-GPU focus:**
+   - `cache_persistence.py`, `gdn_restore.py`, and `swarm_restore.py` intentionally target single-GPU setups (`tp == False`). Multi-GPU tensor parallelism is out of scope.
+8. **Text-only verification & multimodal safety:**
+   - Although Qwen4-35B-A3B EXL3 checkpoints may include vision projector weights (`model.visual.*`), all patches and benchmarks in this release were validated on text-only inference (`SwarmRestoreManager` explicitly bypasses off-loop hash caching for multimodal jobs).
 
 ## 3. Vibe-Coded Development & Fast-Moving Release Cadence
 

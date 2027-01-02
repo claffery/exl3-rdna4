@@ -1,6 +1,6 @@
 # Architecture & Engine Optimizations
 
-`exl3-rdna4` layers thirteen targeted, opt-out-safe ROCm/HIP patches onto upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) plus standalone Python engine modules under `src/exl3_rdna4/`.
+`exl3-rdna4` layers fourteen targeted, opt-out-safe ROCm/HIP patches (`0001..0013` + opt-in `0014`) onto upstream ExLlamaV3 `v1.7.1` (`0ae901ba08387d3b5d4237af0bd2d798ad75d22c`) plus standalone Python engine modules under `src/exl3_rdna4/`.
 
 ## 1. Upstream Boundary
 
@@ -48,5 +48,16 @@ To fit both a 35B MoE model (`~13.3 GiB` weights) and mega-contexts (320K Q4, 44
 - **Exact Cache Geometry & Auto-Sized Host Tiers (`adaptive_capacity.py`):** Discovers GPU VRAM, host RAM/swap, and exact target + draft KV/GDN cache geometry at runtime without hardcoding hardware sizes (`4,576 B/tok` VRAM / `4,224 B/tok` RAM for Q2 QSA on Qwen4-35B-A3B). Host KV and recurrent caches are auto-sized against a RAM reserve floor, and live admission decisions adapt as active contexts grow or release.
 - **Logical Agent Slots & Oversubscription (`agent_slots.py`, `--gpu-batch-oversubscription`):** Decouples persistent logical agent leases (explicit headers/fields or implicit prefix matching, idle TTL expiration, and `vram`/`ram`/`ssd`/`cold` tier tracking) from physical GPU batch slots. `--gpu-batch-oversubscription` (default `4`, env `EXL3_GPU_BATCH_OVERSUBSCRIPTION`) scales adaptive agent slots relative to `--max-batch`, enabling 12+ RAM-backed agents on low-batch profiles such as `deep2`.
 - **Warm-Priority Admission & Shared-Prefix Queue Promotion (`server.py`):** Prioritizes warm/short tool-call continuations ahead of heavy cold prefills with `max_concurrent_prefills=1` and anti-starvation aging. While queued, heavy requests probe live `PageTable` + `RecurrentCache` prefix coverage (`_estimate_cached_prefix_tokens`) and are dynamically promoted out of the heavy queue (`shared_prefix_promotions_total`) as soon as a leader finishes caching the shared prefix.
+
+## 6. Swarm Context Scaling & Opt-In Accelerators (`swarm_restore.py`, `hip_graphs.py`, `hybrid_spec.py`, `gdn_compress.py`, `qsa_tuner.py`, `oversized_moe.py`, `0014`)
+
+- **`SwarmRestoreManager` (`swarm_restore.py`, default ON):** Enables tens of persistent coding agents to share a small GPU execution batch (`--max-batch 6`) without full prompt re-prefill:
+  - **Per-agent GDN checkpoint compaction (`EXL3_SWARM_COMPACT_CKPTS=1`):** Snapshots pre-existing `RecurrentCache` keys on job admission (`on_job_admitted`) and prunes superseded intermediate checkpoints per agent on clean completion while preserving shared prefixes, pre-existing anonymous checkpoints, and rewind targets.
+  - **Batched async restore stream (`EXL3_SWARM_ASYNC_RESTORE=1`):** Computes text-only page hashes off the generator lock (`precompute_job_hashes`, bypassing multimodal/vision jobs to prevent KV aliasing), fences `compute_stream -> restore_stream` unconditionally, batches RAM-to-VRAM KV DMA (`~30–32 ms` for 38.9K tokens), and overlaps deferred-sync GPU GDN upload (`~5.1–5.9 ms`) while protecting pending fetches against LRU eviction.
+  - **3-tier cache-affinity scheduling:** Prioritizes `vram_hot` > `ram_warm` > `cold` agents in `server.py` admission while maintaining anti-starvation aging.
+- **Live Bucketed HIP Graph Decode (`hip_graphs.py`, opt-in `EXL3_HIP_GRAPH_DECODE=0`):** Hooks `Model.forward()` with bucketed graph capture/replay, PLE split handling, and GDN `spec_shape` synchronization. Strictly guarded by `EXL3_HIP_GRAPH_ALLOW_OFFLOAD=0` so MoE-offload configurations automatically stay on eager execution (avoiding offload replay regressions).
+- **Live Hybrid Speculative Decoding (`hybrid_spec.py`, opt-in `EXL3_HYBRID_SPEC=0`):** Hooks `Generator.iterate()` to combine zero-cost prompt-lookup n-gram drafting with per-stream adaptive speculative depth (`EXL3_ADAPTIVE_PER_STREAM_DEPTH`), falling back gracefully to MTP/standard decoding when acceptance drops.
+- **Optional GPU-Side GDN Checkpoint Compression (`gdn_compress.py`, `gdn_restore.py`, opt-in `EXL3_GDN_CKPT_COMPRESS=off`):** Compresses 32.01 MiB GDN recurrent checkpoints to `17.18 MiB` (`int8_per_channel`, `1.969×`) or `16.94 MiB` (`fp8_e4m3`, `2.000×`) in host RAM and dequantizes on-GPU during unstash. Kept strictly opt-in because lossy state quantization can degrade retrieval on repetitive synthetic prompts.
+- **Opt-In QSA Tuner, Oversized MoE Planner & Patch `0014` (`qsa_tuner.py`, `oversized_moe.py`, `decode_prefetch.py`):** Provide opt-in `gfx1201` QSA split-K tuning (`EXL3_QSA_GFX1201_TUNE=0`), >16 GiB mixed-precision MoE/PLE tiering planning, and layer-ahead decode speculative MoE prefetch (`EXL3_MOE_DECODE_SPEC_PREFETCH=0`).
 
 For concrete 16 GiB VRAM budgeting formulas, profile recipes (`balanced`, `swarm6`, `swarm4`, `swarm3`, `deep2`), and live troubleshooting, see [docs/tuning.md](tuning.md).

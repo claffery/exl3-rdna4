@@ -8,19 +8,25 @@ from unittest import mock
 import exl3_rdna4
 from exl3_rdna4.hip_graphs import (
     DEFAULT_BUCKETS,
+    DEFAULT_MAX_GRAPHS,
     DEFAULT_WARMUP_STEPS,
     ENV_BUCKETS,
     ENV_ENABLE,
+    ENV_MAX_GRAPHS,
     ENV_MOE_CPP_RESIDENCY,
     ENV_MOE_OFFLOAD,
     ENV_WARMUP,
     BucketKey,
     GraphEligibility,
     HIPGraphDecodeManager,
+    ModelForwardHIPGraphHook,
+    ModelGraphKey,
     StaticDecodeArena,
+    attach_hip_graphs_to_model,
     check_decode_eligibility,
     hip_graph_decode_enabled,
     parse_bucket_sizes,
+    parse_max_graphs,
     parse_warmup_steps,
     round_up_bucket,
 )
@@ -605,6 +611,502 @@ class TestHIPGraphDecodeManager(unittest.TestCase):
         self.assertEqual(out, _dummy_eager_fn(inp))
         self.assertEqual(mgr.telemetry()["captures"], 2)
         self.assertEqual(len(backend.pool_handles), 2)
+
+
+class _FakeGDNState:
+    def __init__(self, slot: int, parity: int = 0, position: int = 0) -> None:
+        self.slot = slot
+        self.parity = parity
+        self.position = position
+        self.last_history = 0
+        self.post_advance_calls = 0
+
+    def post_advance(self) -> None:
+        self.post_advance_calls += 1
+
+
+class _FakeCache:
+    def __init__(self, owner_serial: int = 1) -> None:
+        self.owner_serial = owner_serial
+
+
+class _FakeQSAIndexer:
+    def __init__(self, threshold: int) -> None:
+        self._threshold = threshold
+
+    def sparse_threshold(self) -> int:
+        return self._threshold
+
+
+class _FakeAttnModule:
+    def __init__(self, qsa_threshold: int | None = None) -> None:
+        self.qsa_indexer = _FakeQSAIndexer(qsa_threshold) if qsa_threshold is not None else None
+        self.caps: dict = {}
+        self.device = "cuda:0"
+
+
+class _FakeEmbedModule:
+    def __init__(self, device: str = "cpu", prefer_cpu: bool = True) -> None:
+        self.device = device
+        self.caps = {"prefer_cpu": prefer_cpu}
+
+
+class _FakeModel:
+    """Minimal ExLlamaV3-compatible model double for testing ModelForwardHIPGraphHook."""
+
+    def __init__(
+        self,
+        *,
+        qsa_threshold: int | None = None,
+        loaded_tp: bool = False,
+        cpu_embed: bool = False,
+        config: object | None = None,
+        fail_in_forward_ls: bool = False,
+    ) -> None:
+        self.loaded_tp = loaded_tp
+        self.pipeline = None
+        self.config = config
+        self.output_device = None
+        self.caps: dict = {"recurrent_states": True}
+        self._get_prefetch_layers: list = []
+        self.modules = [_FakeAttnModule(qsa_threshold=qsa_threshold)]
+        self.fwd_modules = []
+        self.first_block_idx = 0
+        self.cpu_embed = cpu_embed
+        self.fail_in_forward_ls = fail_in_forward_ls
+        if cpu_embed:
+            self.fwd_modules = [
+                (_FakeEmbedModule("cpu", prefer_cpu=True), 0, 0),
+                (_FakeAttnModule(qsa_threshold=qsa_threshold), 0, 1),
+            ]
+            self.first_block_idx = 1
+
+        self.prepare_calls = 0
+        self.forward_ls_calls = 0
+        self.embed_section_calls = 0
+        self.gpu_section_calls = 0
+        self.seen_slots: list[dict] = []
+        self.seen_host_seqlens: list[object] = []
+
+    def __iter__(self):
+        return iter(self.modules)
+
+    def prepare_inputs(self, input_ids, params):
+        self.prepare_calls += 1
+        rs = params.get("recurrent_states")
+        if rs is not None:
+            history = bool(params.get("recurrent_history", False))
+            params["recurrent_slots"] = [r.slot for r in rs]
+            base = [2 * r.slot + r.parity for r in rs]
+            if history:
+                params["recurrent_slots_scan"] = [2 * r.slot + 1 - r.parity for r in rs]
+                params["recurrent_slots_scan_in"] = base
+            else:
+                params["recurrent_slots_scan"] = base
+                params.pop("recurrent_slots_scan_in", None)
+        return input_ids
+
+    def _compute_logits(self, x, params):
+        if self.fail_in_forward_ls:
+            raise RuntimeError("simulated forward_ls capture error")
+        bt = params["block_table"]
+        cs = params["cache_seqlens"]
+        rslots = params.get("recurrent_slots")
+        rscan = params.get("recurrent_slots_scan")
+        rscan_in = params.get("recurrent_slots_scan_in")
+        pos = params.get("positions")
+        self.seen_slots.append(
+            {
+                "recurrent_slots": list(rslots) if rslots is not None else None,
+                "recurrent_slots_scan": list(rscan) if rscan is not None else None,
+                "recurrent_slots_scan_in": list(rscan_in) if rscan_in is not None else None,
+                "dev_cache_has_cpu_cs": (
+                    (id(cs), "cpu") in (params.get("dev_cache") or {})
+                ),
+            }
+        )
+        self.seen_host_seqlens.append(params.get("host_seqlens"))
+        out = []
+        for i in range(len(x)):
+            row = []
+            for q in range(len(x[i])):
+                v = float(x[i][q] + bt[i][0] + cs[i])
+                if pos is not None:
+                    v += float(pos[i]) * 0.1
+                if rslots is not None:
+                    v += float(rslots[i]) * 100.0 + float(rscan[i]) * 10.0
+                if rscan_in is not None:
+                    v += float(rscan_in[i]) * 1000.0
+                row.append([v, v + 0.5])
+            out.append(row)
+        if params.get("export_state_norm_keys") or params.get("export_state_layers"):
+            states = params.get("export_states")
+            if states is None:
+                states = params["export_states"] = []
+            # Export a hidden-state snapshot derived from live staged inputs.
+            states.append([[row[0] + 7.0 for row in batch_row] for batch_row in out])
+        return out
+
+    def forward_ls(self, x, params):
+        self.forward_ls_calls += 1
+        return self._compute_logits(x, params)
+
+    def run_section(self, x, params, a, b, prefill):
+        if a == 0 and b == self.first_block_idx:
+            self.embed_section_calls += 1
+            # Simulate CPU embedding lookup adding +1000 so we prove prefix ran fresh!
+            return [[tok + 1000 for tok in row] for row in x]
+        self.gpu_section_calls += 1
+        return self._compute_logits(x, params)
+
+    def forward(self, input_ids, params=None):
+        if params is None:
+            params = {}
+        x = self.prepare_inputs(input_ids, params)
+        if self.cpu_embed:
+            x = self.run_section(x, params, 0, self.first_block_idx, False)
+            y = self.run_section(x, params, self.first_block_idx, len(self.fwd_modules), False)
+        else:
+            y = self.forward_ls(x, params)
+        _fake_advance(input_ids, params, self)
+        return y
+
+
+def _fake_advance(input_ids, params, model):
+    rs = params.get("recurrent_states")
+    if not rs:
+        return
+    history = bool(params.get("recurrent_history", False))
+    seqlen = len(input_ids[0])
+    for r in rs:
+        r.position += seqlen
+        r.last_history = (seqlen - 1) if history else 0
+        r.post_advance()
+
+
+def _make_model_params(
+    *,
+    bsz: int,
+    bt_width: int = 16,
+    seqlen: int = 128,
+    host_seqlens: list[int] | None = None,
+    cache: _FakeCache | None = None,
+    recurrent_states: list[_FakeGDNState] | None = None,
+    recurrent_history: bool = False,
+    positions: list[int] | None = None,
+    indexed_embeddings: list | None = None,
+    export_state_norm_keys: set[str] | None = None,
+    prefill: bool = False,
+) -> dict:
+    params: dict = {
+        "attn_mode": "flash_attn",
+        "block_table": [[i * 2 + j for j in range(bt_width)] for i in range(bsz)],
+        "cache_seqlens": [seqlen + i for i in range(bsz)],
+        "host_seqlens": list(host_seqlens) if host_seqlens is not None else [seqlen + i for i in range(bsz)],
+        "cache": cache,
+        "recurrent_states": recurrent_states,
+        "recurrent_history": recurrent_history,
+        "positions": positions,
+        "indexed_embeddings": indexed_embeddings if indexed_embeddings is not None else [],
+        "prefill": prefill,
+    }
+    if export_state_norm_keys is not None:
+        params["export_state_norm_keys"] = set(export_state_norm_keys)
+    return params
+
+
+class TestModelForwardHIPGraphHook(unittest.TestCase):
+    def test_max_graphs_parsing_and_export(self):
+        self.assertEqual(parse_max_graphs(env={}), DEFAULT_MAX_GRAPHS)
+        self.assertEqual(parse_max_graphs(env={ENV_MAX_GRAPHS: "4"}), 4)
+        with self.assertRaises(ValueError):
+            parse_max_graphs(0)
+        from exl3_rdna4 import hip_graphs as hg_mod
+
+        self.assertIs(hg_mod.ModelForwardHIPGraphHook, ModelForwardHIPGraphHook)
+        self.assertIs(hg_mod.attach_hip_graphs_to_model, attach_hip_graphs_to_model)
+        self.assertIs(hg_mod.ModelGraphKey, ModelGraphKey)
+
+    def test_eligibility_declines_unsafe_paths(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4, 8, 12, 16),
+            backend=backend,
+            moe_offload=False,
+        )
+        model = _FakeModel(qsa_threshold=8192)
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+
+        # Prefill declined
+        model.forward([[1]], _make_model_params(bsz=1, prefill=True))
+        # Single-row sparse QSA (regime=1, bsz=1) declined
+        model.forward([[1]], _make_model_params(bsz=1, seqlen=8192, host_seqlens=[8192]))
+        # indexed_embeddings (vision) declined
+        model.forward([[1]], _make_model_params(bsz=1, indexed_embeddings=[object()]))
+        # TP declined
+        model.loaded_tp = True
+        model.forward([[1]], _make_model_params(bsz=1, seqlen=100))
+        model.loaded_tp = False
+        # Python MoE offload declined
+        class _FakeMoEResidency:
+            enabled = True
+            detached = False
+            cpp_residency = False
+            pool_slots = 512
+
+        hook_moe = ModelForwardHIPGraphHook(
+            model,
+            mgr,
+            moe_residency=_FakeMoEResidency(),
+            advance_fn=_fake_advance,
+        )
+        hook.detach()
+        hook_moe.attach()
+        model.forward([[1]], _make_model_params(bsz=1, seqlen=100))
+        hook_moe.detach()
+
+        tel = mgr.telemetry()
+        self.assertEqual(tel["captures"], 0)
+        self.assertEqual(tel["fallback_reasons"]["prefill_step_excluded"], 1)
+        self.assertEqual(tel["fallback_reasons"]["qsa_single_row_sparse_scalar_pos"], 1)
+        self.assertEqual(tel["fallback_reasons"]["indexed_embeddings_present"], 1)
+        self.assertEqual(tel["fallback_reasons"]["tp_not_supported"], 1)
+        self.assertEqual(tel["fallback_reasons"]["moe_python_offload_unsafe"], 1)
+
+    def test_accepts_bsz1_dense_and_batched_sparse_qsa_exact_keys(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4, 8, 12, 16),
+            backend=backend,
+            moe_offload=False,
+        )
+        model = _FakeModel(qsa_threshold=8192)
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+
+        # bsz=1 dense (8191 + 1 == 8192 <= 8192 -> regime 0)
+        out1 = model.forward([[5]], _make_model_params(bsz=1, bt_width=16, seqlen=8191, host_seqlens=[8191]))
+        self.assertEqual(out1, [[[5.0 + 0.0 + 8191.0, 5.0 + 0.0 + 8191.0 + 0.5]]])
+
+        # bsz=2 sparse (8192 + 1 > 8192 -> regime 1, bsz > 1 -> ACCEPTED!)
+        out2 = model.forward(
+            [[3], [4]],
+            _make_model_params(bsz=2, bt_width=32, seqlen=8192, host_seqlens=[8192, 9000]),
+        )
+        self.assertEqual(len(out2), 2)
+        self.assertAlmostEqual(out2[0][0][0], 3.0 + 0.0 + 8192.0)
+        self.assertAlmostEqual(out2[1][0][0], 4.0 + 2.0 + 8193.0)
+
+        # bsz=3 sparse (NO padding to bsz=4!)
+        out3 = model.forward(
+            [[1], [2], [3]],
+            _make_model_params(bsz=3, bt_width=32, seqlen=10000, host_seqlens=[10000, 10000, 10000]),
+        )
+        self.assertEqual(len(out3), 3)
+
+        tel = mgr.telemetry()
+        self.assertEqual(tel["captures"], 3)
+        self.assertEqual(tel["replays"], 3)
+        self.assertEqual(tel["fallbacks"], 0)
+        keys = {b["key"] for b in tel["captured_buckets"]}
+        self.assertIn("B1_Q1_BT16_reg0_h0_p0_noexp", keys)
+        self.assertIn("B2_Q1_BT32_reg1_h0_p0_noexp", keys)
+        self.assertIn("B3_Q1_BT32_reg1_h0_p0_noexp", keys)
+        # Every captured graph had static host_seqlens matching its regime
+        self.assertEqual(model.seen_host_seqlens[0], [0])
+        self.assertEqual(model.seen_host_seqlens[1], [8193, 8193])
+        self.assertEqual(model.seen_host_seqlens[2], [8193, 8193, 8193])
+        # dev_cache had CPU entry for cache_seqlens to prevent GPU->CPU sync
+        self.assertTrue(all(s["dev_cache_has_cpu_cs"] for s in model.seen_slots))
+        hook.detach()
+
+    def test_gdn_slot_switch_and_parity_flips_and_advance_once(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=1,
+            buckets=(1, 2, 4, 8),
+            backend=backend,
+            moe_offload=False,
+        )
+        model = _FakeModel(qsa_threshold=None)
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+
+        # Step 1: warmup eager (slot 0, parity 0, history=True)
+        s0 = _FakeGDNState(slot=0, parity=0, position=10)
+        p1 = _make_model_params(bsz=1, recurrent_states=[s0], recurrent_history=True)
+        out1 = model.forward([[7, 8]], p1)
+        self.assertEqual(s0.position, 12)
+        self.assertEqual(s0.post_advance_calls, 1)
+        # Expected formula: tok + bt[0][0] + cs[0] + slot*100 + scan*10 + scan_in*1000
+        # slot=0, parity=0 -> scan=1, scan_in=0
+        self.assertAlmostEqual(out1[0][0][0], 7.0 + 0.0 + 128.0 + 0.0 + 10.0 + 0.0)
+
+        # Step 2: capture + immediate replay (slot 0, parity 1 -> scan=0, scan_in=1)
+        s0.parity = 1
+        p2 = _make_model_params(bsz=1, recurrent_states=[s0], recurrent_history=True)
+        out2 = model.forward([[7, 8]], p2)
+        self.assertEqual(s0.position, 14)
+        self.assertEqual(s0.post_advance_calls, 2)
+        self.assertAlmostEqual(out2[0][0][0], 7.0 + 0.0 + 128.0 + 0.0 + 0.0 + 1000.0)
+
+        # Step 3: replay with parity flipped back (0 -> scan=1, scan_in=0) AND agent slot switch (0 -> 3)!
+        s3 = _FakeGDNState(slot=3, parity=0, position=20)
+        p3 = _make_model_params(bsz=1, recurrent_states=[s3], recurrent_history=True)
+        out3 = model.forward([[9, 10]], p3)
+        self.assertEqual(s3.position, 22)
+        self.assertEqual(s3.post_advance_calls, 1)
+        # slot=3, parity=0 -> scan=2*3+1=7, scan_in=2*3+0=6
+        self.assertAlmostEqual(out3[0][0][0], 9.0 + 0.0 + 128.0 + 300.0 + 70.0 + 6000.0)
+
+        # Step 4: replay again with slot 3, parity 1 -> scan=6, scan_in=7
+        s3.parity = 1
+        p4 = _make_model_params(bsz=1, recurrent_states=[s3], recurrent_history=True)
+        out4 = model.forward([[11, 12]], p4)
+        self.assertEqual(s3.position, 24)
+        self.assertEqual(s3.post_advance_calls, 2)
+        self.assertAlmostEqual(out4[0][0][0], 11.0 + 0.0 + 128.0 + 300.0 + 60.0 + 7000.0)
+
+        tel = mgr.telemetry()
+        self.assertEqual(tel["warmup_steps"], 1)
+        self.assertEqual(tel["captures"], 1)
+        self.assertEqual(tel["replays"], 3)
+        self.assertEqual(s0.post_advance_calls, 2)
+        self.assertEqual(s3.post_advance_calls, 2)
+        hook.detach()
+
+    def test_cpu_embedding_prefix_and_mtp_export_states(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4),
+            backend=backend,
+            moe_offload=False,
+        )
+        model = _FakeModel(qsa_threshold=None, cpu_embed=True)
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+
+        # Capture step with export_state_norm_keys
+        p1 = _make_model_params(bsz=1, seqlen=10, export_state_norm_keys={"model.norm"})
+        out1 = model.forward([[5]], p1)
+        self.assertAlmostEqual(out1[0][0][0], 1005.0 + 0.0 + 10.0)
+        self.assertIn("export_states", p1)
+        self.assertEqual(len(p1["export_states"]), 1)
+        self.assertAlmostEqual(p1["export_states"][0][0][0], 1015.0 + 7.0)
+
+        # Replay step with DIFFERENT token ID proves CPU embedding prefix ran fresh
+        # AND export_states reflects new token (no stale alias!)
+        p2 = _make_model_params(bsz=1, seqlen=11, export_state_norm_keys={"model.norm"})
+        out2 = model.forward([[42]], p2)
+        self.assertAlmostEqual(out2[0][0][0], 1042.0 + 0.0 + 11.0)
+        self.assertAlmostEqual(p2["export_states"][0][0][0], 1053.0 + 7.0)
+        # Previous output & export_states were cloned, NOT mutated!
+        self.assertAlmostEqual(out1[0][0][0], 1015.0)
+        self.assertAlmostEqual(p1["export_states"][0][0][0], 1022.0)
+        self.assertEqual(model.embed_section_calls, 2)
+        self.assertEqual(model.gpu_section_calls, 2)  # 1 capture + 1 replay
+        hook.detach()
+
+    def test_cache_owner_serial_invalidation_and_lru_eviction(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4, 8),
+            backend=backend,
+            moe_offload=False,
+        )
+        cache = _FakeCache(owner_serial=1)
+        model = _FakeModel(qsa_threshold=None)
+        hook = attach_hip_graphs_to_model(model, mgr, cache=cache, max_graphs=2, advance_fn=_fake_advance)
+
+        # Fill LRU with BT=16, BT=32
+        model.forward([[1]], _make_model_params(bsz=1, bt_width=16, cache=cache))
+        model.forward([[1]], _make_model_params(bsz=1, bt_width=32, cache=cache))
+        self.assertEqual(mgr.telemetry()["captured_bucket_count"], 2)
+
+        # Touch BT=16 so BT=32 becomes LRU
+        model.forward([[1]], _make_model_params(bsz=1, bt_width=16, cache=cache))
+
+        # Insert BT=48 -> evicts BT=32
+        model.forward([[1]], _make_model_params(bsz=1, bt_width=48, cache=cache))
+        tel = mgr.telemetry()
+        self.assertEqual(tel["captured_bucket_count"], 2)
+        self.assertEqual(tel["hook_evictions"], 1)
+        keys = {b["key"] for b in tel["captured_buckets"]}
+        self.assertIn("B1_Q1_BT16_reg0_h0_p0_noexp", keys)
+        self.assertIn("B1_Q1_BT48_reg0_h0_p0_noexp", keys)
+        self.assertNotIn("B1_Q1_BT32_reg0_h0_p0_noexp", keys)
+
+        # Bump cache.owner_serial -> invalidates all captured graphs automatically!
+        cache.owner_serial = 2
+        model.forward([[1]], _make_model_params(bsz=1, bt_width=16, cache=cache))
+        tel2 = mgr.telemetry()
+        self.assertEqual(tel2["invalidations"], 1)
+        self.assertEqual(tel2["last_invalidation_reason"], "cache_owner_serial_changed")
+        self.assertEqual(tel2["captured_bucket_count"], 1)
+        hook.detach()
+
+    def test_capture_error_blacklists_and_falls_back_eagerly(self):
+        backend = _MockBackend(
+            fail_capture_for_buckets={0},
+            fail_capture_exc=RuntimeError("simulated HIP stream capture error"),
+        )
+        mgr = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4),
+            backend=backend,
+            moe_offload=False,
+        )
+        model = _FakeModel(qsa_threshold=None)
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+
+        s0 = _FakeGDNState(slot=1, parity=0, position=5)
+        out1 = model.forward([[10]], _make_model_params(bsz=1, recurrent_states=[s0]))
+        self.assertAlmostEqual(out1[0][0][0], 10.0 + 0.0 + 128.0 + 100.0 + 20.0)
+        self.assertEqual(s0.post_advance_calls, 1)
+
+        # Second call hits blacklist and runs eager cleanly (advance called once more)
+        out2 = model.forward([[11]], _make_model_params(bsz=1, recurrent_states=[s0]))
+        self.assertAlmostEqual(out2[0][0][0], 11.0 + 0.0 + 128.0 + 100.0 + 20.0)
+        self.assertEqual(s0.post_advance_calls, 2)
+
+        tel = mgr.telemetry()
+        self.assertEqual(tel["captures"], 0)
+        self.assertEqual(tel["fallbacks"], 2)
+        self.assertEqual(tel["fallback_reasons"]["capture_error:RuntimeError"], 1)
+        self.assertEqual(tel["fallback_reasons"]["bucket_blacklisted"], 1)
+        self.assertIn("B1_Q1_BT16_reg0_h0_p0_noexp", tel["blacklisted_buckets"])
+        hook.detach()
+
+    def test_detach_restores_original_forward(self):
+        backend = _MockBackend()
+        mgr = HIPGraphDecodeManager(enabled=True, warmup_steps=0, backend=backend, moe_offload=False)
+        model = _FakeModel(qsa_threshold=None)
+        orig_fwd = model.forward
+        hook = attach_hip_graphs_to_model(model, mgr, advance_fn=_fake_advance)
+        self.assertNotEqual(model.forward, orig_fwd)
+        self.assertTrue(mgr.telemetry()["hook_attached"])
+
+        model.forward([[1]], _make_model_params(bsz=1))
+        self.assertEqual(mgr.telemetry()["captured_bucket_count"], 1)
+
+        hook.detach()
+        # Idempotent double-detach
+        hook.detach()
+        self.assertEqual(model.forward, orig_fwd)
+        self.assertFalse(mgr.telemetry()["hook_attached"])
+        self.assertEqual(mgr.telemetry()["captured_bucket_count"], 0)
+
+        # Calling model.forward after detach executes original without touching manager
+        model.forward([[2]], _make_model_params(bsz=1))
+        self.assertEqual(mgr.telemetry()["captures"], 1)
+        self.assertEqual(mgr.telemetry()["replays"], 1)
 
 
 class TestServerIntegration(unittest.TestCase):

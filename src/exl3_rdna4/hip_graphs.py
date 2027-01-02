@@ -14,6 +14,7 @@ Environment variables:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -24,11 +25,13 @@ from typing import Any, NamedTuple
 
 DEFAULT_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16)
 DEFAULT_WARMUP_STEPS: int = 3
+DEFAULT_MAX_GRAPHS: int = 16
 MAX_CPP_RESIDENCY_POOL_SLOTS: int = 4096
 
 ENV_ENABLE = "EXL3_HIP_GRAPH_DECODE"
 ENV_BUCKETS = "EXL3_HIP_GRAPH_BUCKETS"
 ENV_WARMUP = "EXL3_HIP_GRAPH_WARMUP"
+ENV_MAX_GRAPHS = "EXL3_HIP_GRAPH_MAX_GRAPHS"
 ENV_MOE_OFFLOAD = "EXL3_MOE_OFFLOAD"
 ENV_MOE_CPP_RESIDENCY = "EXL3_MOE_CPP_RESIDENCY"
 
@@ -83,6 +86,22 @@ def parse_warmup_steps(
     if steps < 0:
         raise ValueError(f"HIP graph warmup steps must be >= 0, got {steps}")
     return steps
+
+
+def parse_max_graphs(
+    raw: str | int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Parse positive maximum number of concurrently captured model graphs."""
+    if raw is None:
+        src = os.environ if env is None else env
+        raw = src.get(ENV_MAX_GRAPHS, "")
+        if not str(raw).strip():
+            return DEFAULT_MAX_GRAPHS
+    limit = int(raw)
+    if limit <= 0:
+        raise ValueError(f"HIP graph max graphs must be >= 1, got {limit}")
+    return limit
 
 
 def round_up_bucket(num_rows: int, buckets: Sequence[int] = DEFAULT_BUCKETS) -> int | None:
@@ -566,9 +585,22 @@ class TorchHIPGraphBackend:
 
     def replay(self, graph: Any, *, stream: Any = None) -> None:
         torch = self._get_torch()
-        ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
-        with ctx:
-            graph.replay()
+        if stream is not None:
+            cur = torch.cuda.current_stream(self._device)
+            if stream != cur:
+                stream.wait_stream(cur)
+                with torch.cuda.stream(stream):
+                    graph.replay()
+                cur.wait_stream(stream)
+                return
+        graph.replay()
+
+    def allocate_like(self, src: Any, *, device: Any = None) -> Any:
+        torch = self._get_torch()
+        dev = device if device is not None else (self._device if self._device is not None else torch.device("cuda:0"))
+        if _is_torch_tensor(src):
+            return torch.zeros(tuple(src.shape), dtype=src.dtype, device=dev)
+        raise TypeError(f"Unsupported tensor type for allocate_like: {type(src).__name__}")
 
 
 class HIPGraphDecodeManager:
@@ -637,6 +669,7 @@ class HIPGraphDecodeManager:
         self._eager_calls: int = 0
         self._invalidations: int = 0
         self._last_invalidation_reason: str | None = None
+        self._model_hook: "ModelForwardHIPGraphHook | None" = None
 
     @classmethod
     def from_env(
@@ -972,6 +1005,9 @@ class HIPGraphDecodeManager:
             self._captured.clear()
             self._warmup_counts.clear()
             self._blacklisted.clear()
+            hook = self._model_hook
+            if hook is not None:
+                count += hook._clear_graphs_locked()
             self._pool_handle = None
             self._capture_stream = None
             self._invalidations += 1
@@ -987,13 +1023,28 @@ class HIPGraphDecodeManager:
             avg_eager_ms = (
                 (self._eager_ms_sum / self._eager_calls) if self._eager_calls > 0 else 0.0
             )
-            return {
+            captured_list = [cb.to_telemetry_dict() for cb in self._captured.values()]
+            blacklisted = {k.label(): v for k, v in self._blacklisted.items()}
+            hook_evictions = 0
+            hook_max_graphs: int | None = None
+            hook_attached = False
+            hook_qsa_threshold: int | None = None
+            hook = self._model_hook
+            if hook is not None:
+                hook_attached = hook._attached
+                hook_evictions = hook._evictions
+                hook_max_graphs = hook.max_graphs
+                hook_qsa_threshold = hook.qsa_threshold
+                captured_list.extend(entry.to_telemetry_dict() for entry in hook._captured.values())
+                for mkey, reason in hook._blacklisted.items():
+                    blacklisted[mkey.label()] = reason
+            out: dict[str, Any] = {
                 "enabled": self.enabled,
                 "buckets": list(self.buckets),
                 "warmup_threshold": self.warmup_threshold,
-                "captured_buckets": [cb.to_telemetry_dict() for cb in self._captured.values()],
-                "captured_bucket_count": len(self._captured),
-                "blacklisted_buckets": {k.label(): v for k, v in self._blacklisted.items()},
+                "captured_buckets": captured_list,
+                "captured_bucket_count": len(captured_list),
+                "blacklisted_buckets": blacklisted,
                 "shared_pool_active": self._pool_handle is not None,
                 "captures": self._captures,
                 "replays": self._replays,
@@ -1005,7 +1056,1112 @@ class HIPGraphDecodeManager:
                 "avg_eager_ms": round(avg_eager_ms, 4),
                 "invalidations": self._invalidations,
                 "last_invalidation_reason": self._last_invalidation_reason,
+                "hook_attached": hook_attached,
+                "hook_evictions": hook_evictions,
             }
+            if hook_max_graphs is not None:
+                out["max_graphs"] = hook_max_graphs
+            if hook_qsa_threshold is not None:
+                out["qsa_threshold"] = hook_qsa_threshold
+            return out
+
+
+class ModelGraphKey(NamedTuple):
+    """Exact capture key for a live ``Model.forward()`` HIP graph.
+
+    Intentionally does NOT pad across ``bsz``: GDN layers write into
+    ``conv_state[slot]`` and ``recurrent_state[2*slot + parity]``, so padding
+    a batch row would corrupt a live recurrent slot.
+    """
+
+    bsz: int
+    q_len: int
+    bt_width: int
+    regime: int
+    recurrent_history: bool
+    has_positions: bool
+    export_sig: tuple[tuple[str, ...], tuple[str, ...]]
+
+    def label(self) -> str:
+        hist_flag = "h1" if self.recurrent_history else "h0"
+        pos_flag = "p1" if self.has_positions else "p0"
+        exp_flag = "exp" if (self.export_sig[0] or self.export_sig[1]) else "noexp"
+        return (
+            f"B{self.bsz}_Q{self.q_len}_BT{self.bt_width}_reg{self.regime}"
+            f"_{hist_flag}_{pos_flag}_{exp_flag}"
+        )
+
+
+@dataclass
+class ModelCapturedEntry:
+    """Captured whole-model (or post-embedding) HIP graph with exact static buffers."""
+
+    key: ModelGraphKey
+    graph: Any
+    pool_handle: Any
+    static_x: Any
+    static_block_table: Any
+    static_cache_seqlens: Any
+    static_host_seqlens: Any
+    static_positions: Any
+    static_recurrent_slots: Any
+    static_recurrent_slots_scan: Any
+    static_recurrent_slots_scan_in: Any
+    static_params: dict[str, Any]
+    static_logits: Any = None
+    export_states: list[Any] = field(default_factory=list)
+    capture_count: int = 1
+    replay_count: int = 0
+    last_capture_ms: float = 0.0
+    total_replay_ms: float = 0.0
+    captured_at: float = field(default_factory=time.time)
+
+    @property
+    def avg_replay_ms(self) -> float:
+        return (self.total_replay_ms / self.replay_count) if self.replay_count > 0 else 0.0
+
+    def release(self) -> None:
+        self.graph = None
+        self.static_x = None
+        self.static_block_table = None
+        self.static_cache_seqlens = None
+        self.static_host_seqlens = None
+        self.static_positions = None
+        self.static_recurrent_slots = None
+        self.static_recurrent_slots_scan = None
+        self.static_recurrent_slots_scan_in = None
+        self.static_params.clear()
+        self.static_logits = None
+        self.export_states.clear()
+
+    def to_telemetry_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key.label(),
+            "bucket_rows": self.key.bsz * self.key.q_len,
+            "bsz": self.key.bsz,
+            "q_len": self.key.q_len,
+            "bt_width": self.key.bt_width,
+            "regime": self.key.regime,
+            "recurrent_history": self.key.recurrent_history,
+            "kv_mode": f"reg{self.key.regime}",
+            "mtp_rows": self.key.q_len,
+            "capture_count": self.capture_count,
+            "replay_count": self.replay_count,
+            "last_capture_ms": round(self.last_capture_ms, 4),
+            "avg_replay_ms": round(self.avg_replay_ms, 4),
+        }
+
+
+def _tensor_shape_2d(obj: Any) -> tuple[int, int] | None:
+    if obj is None:
+        return None
+    if _is_torch_tensor(obj):
+        if obj.ndim != 2:
+            return None
+        return (int(obj.shape[0]), int(obj.shape[1]))
+    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
+        if len(obj) == 0:
+            return None
+        first = obj[0]
+        if isinstance(first, Sequence) and not isinstance(first, (str, bytes)):
+            return (len(obj), len(first))
+    return None
+
+
+def _tensor_shape_1d(obj: Any) -> int | None:
+    if obj is None:
+        return None
+    if _is_torch_tensor(obj):
+        if obj.ndim != 1:
+            return None
+        return int(obj.shape[0])
+    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
+        return len(obj)
+    return None
+
+
+def _clone_nested(val: Any) -> Any:
+    if _is_torch_tensor(val):
+        return val.clone()
+    if isinstance(val, _HostBuffer):
+        return val.tolist()
+    if isinstance(val, list):
+        return [_clone_nested(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_nested(x) for x in val)
+    return val
+
+
+def _deep_copy_into_list(dst: list[Any], src: Sequence[Any]) -> None:
+    for i, item in enumerate(src):
+        if isinstance(dst[i], list) and isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            _deep_copy_into_list(dst[i], item)
+        else:
+            dst[i] = item
+
+
+def _alloc_static_like(backend: Any, src: Any, device: Any) -> Any:
+    if _is_torch_tensor(src):
+        if hasattr(backend, "allocate_like"):
+            return backend.allocate_like(src, device=device)
+        import torch
+
+        dev = device if device is not None else src.device
+        return torch.zeros(tuple(src.shape), dtype=src.dtype, device=dev)
+    if isinstance(src, _HostBuffer):
+        return _HostBuffer(src.shape, fill_value=0, dtype=src.dtype)
+    if isinstance(src, list):
+        return _clone_nested(src)
+    if isinstance(src, tuple):
+        return _clone_nested(list(src))
+    return src
+
+
+def _copy_static_in_place(dst: Any, src: Any, *, non_blocking: bool = True) -> None:
+    if dst is None or src is None:
+        return
+    if _is_torch_tensor(dst):
+        if _is_torch_tensor(src):
+            if tuple(dst.shape) != tuple(src.shape):
+                raise ValueError(
+                    f"static buffer shape mismatch: dst={tuple(dst.shape)} src={tuple(src.shape)}"
+                )
+            dst.copy_(src, non_blocking=non_blocking)
+            return
+        import torch
+
+        tmp = torch.as_tensor(src, dtype=dst.dtype, device=dst.device)
+        if tuple(dst.shape) != tuple(tmp.shape):
+            raise ValueError(
+                f"static buffer shape mismatch: dst={tuple(dst.shape)} src={tuple(tmp.shape)}"
+            )
+        dst.copy_(tmp, non_blocking=non_blocking)
+        return
+    if isinstance(dst, list):
+        raw = src.tolist() if _is_torch_tensor(src) or isinstance(src, _HostBuffer) else src
+        _deep_copy_into_list(dst, raw)
+        return
+    if isinstance(dst, _HostBuffer):
+        raw = src.tolist() if _is_torch_tensor(src) or isinstance(src, _HostBuffer) else src
+        dst.copy_rows_from(raw, len(raw))
+        return
+    raise TypeError(f"Unsupported static buffer type: {type(dst).__name__}")
+
+
+def _make_static_host_seqlens(bsz: int, value: int, template: Any) -> Any:
+    if _is_torch_tensor(template):
+        import torch
+
+        return torch.full((bsz,), int(value), dtype=torch.int32, device="cpu")
+    return [int(value)] * bsz
+
+
+def _is_cpu_tensor_or_seq(obj: Any) -> bool:
+    if obj is None:
+        return False
+    if _is_torch_tensor(obj):
+        return getattr(obj.device, "type", None) == "cpu"
+    return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes))
+
+
+def _max_host_seqlen(params: Mapping[str, Any]) -> int | None:
+    """Return max sequence length from CPU-side metadata without any GPU->CPU sync."""
+    for key in ("host_seqlens", "cache_seqlens"):
+        val = params.get(key)
+        if not _is_cpu_tensor_or_seq(val):
+            continue
+        if _is_torch_tensor(val):
+            return int(val.max().item()) if int(val.numel()) > 0 else 0
+        if len(val) == 0:
+            return 0
+        return int(max(val))
+    past_len = params.get("past_len")
+    if isinstance(past_len, int) and not isinstance(past_len, bool):
+        return past_len
+    return None
+
+
+def _extract_export_sig(params: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    norm_keys = params.get("export_state_norm_keys")
+    layer_keys = params.get("export_state_layers")
+    nk = tuple(sorted(str(k) for k in norm_keys)) if norm_keys else ()
+    lk = tuple(sorted(str(k) for k in layer_keys)) if layer_keys else ()
+    return (nk, lk)
+
+
+def _discover_qsa_threshold(model: Any) -> int | None:
+    """Auto-discover the minimum QSA sparse threshold across a model's attention modules."""
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _visit(mod: Any) -> None:
+        if mod is None or id(mod) in seen:
+            return
+        seen.add(id(mod))
+        direct = getattr(mod, "qsa_threshold", None)
+        if isinstance(direct, (int, float)) and not isinstance(direct, bool) and direct > 0:
+            found.append(int(direct))
+        idx = getattr(mod, "qsa_indexer", None)
+        if idx is not None:
+            fn = getattr(idx, "sparse_threshold", None)
+            if callable(fn):
+                try:
+                    thr = fn()
+                    if isinstance(thr, (int, float)) and not isinstance(thr, bool) and thr > 0:
+                        found.append(int(thr))
+                except Exception:
+                    pass
+            idx_thr = getattr(idx, "qsa_threshold", None)
+            if isinstance(idx_thr, (int, float)) and not isinstance(idx_thr, bool) and idx_thr > 0:
+                found.append(int(idx_thr))
+        bc_map = getattr(mod, "bc_attn", None)
+        if isinstance(bc_map, Mapping):
+            for bca in bc_map.values():
+                bthr = getattr(bca, "qsa_threshold", None)
+                if isinstance(bthr, (int, float)) and not isinstance(bthr, bool) and bthr > 0:
+                    found.append(int(bthr))
+
+    try:
+        it = iter(model)
+    except TypeError:
+        it = iter(getattr(model, "modules", ()) or ())
+    for m in it:
+        _visit(m)
+        sub_attn = getattr(m, "attn", None)
+        if sub_attn is not None:
+            _visit(sub_attn)
+    return min(found) if found else None
+
+
+def _embedding_split_idx(model: Any) -> int:
+    """Return index of first GPU block when prefix embedding runs on CPU."""
+    if not (
+        hasattr(model, "run_section")
+        and hasattr(model, "fwd_modules")
+        and hasattr(model, "first_block_idx")
+    ):
+        return 0
+    first_idx = model.first_block_idx
+    fwd_mods = model.fwd_modules
+    if not isinstance(first_idx, int) or not fwd_mods or first_idx <= 0 or first_idx >= len(fwd_mods):
+        return 0
+    for entry in fwd_mods[:first_idx]:
+        mod = entry[0] if isinstance(entry, tuple) else entry
+        dev = getattr(mod, "device", None)
+        caps = getattr(mod, "caps", None) or {}
+        if (dev is not None and str(dev) == "cpu") or caps.get("prefer_cpu") or caps.get("x_cpu"):
+            return first_idx
+    return 0
+
+
+def _infer_target_device(model: Any, split_idx: int, x: Any, manager_device: Any) -> tuple[Any, bool]:
+    """Return ``(device, is_single_gpu)`` for the modules executed inside the graph."""
+    cuda_devs: set[str] = set()
+    fwd_mods = getattr(model, "fwd_modules", None) or ()
+    target_mods = fwd_mods[split_idx:] if split_idx > 0 else fwd_mods
+    for entry in target_mods:
+        mod = entry[0] if isinstance(entry, tuple) else entry
+        dev = getattr(mod, "device", None)
+        if dev is None:
+            continue
+        dev_str = str(dev)
+        if dev_str.startswith("cuda"):
+            cuda_devs.add(dev_str)
+    if len(cuda_devs) > 1:
+        return (None, False)
+    if len(cuda_devs) == 1:
+        dev_str = next(iter(cuda_devs))
+        try:
+            import torch
+
+            return (torch.device(dev_str), True)
+        except Exception:
+            return (dev_str, True)
+    out_dev = getattr(model, "output_device", None)
+    if out_dev is not None and str(out_dev).startswith("cuda"):
+        return (out_dev, True)
+    if manager_device is not None:
+        return (manager_device, True)
+    if _is_torch_tensor(x):
+        return (x.device, True)
+    return (None, True)
+
+
+def _resolve_source_tensor(params: Mapping[str, Any], key: str, device: Any) -> Any:
+    val = params.get(key)
+    if val is None:
+        return None
+    dev_cache = params.get("dev_cache")
+    if isinstance(dev_cache, Mapping) and device is not None:
+        hit = dev_cache.get((id(val), device))
+        if hit is not None:
+            return hit[1]
+    return val
+
+
+def _populate_dev_cache(
+    dev_cache: dict[Any, Any],
+    device: Any,
+    static_tensors: Sequence[Any],
+    *,
+    static_cache_seqlens: Any = None,
+    static_host_seqlens: Any = None,
+) -> None:
+    for t in static_tensors:
+        if t is None:
+            continue
+        if device is not None:
+            dev_cache[(id(t), device)] = (t, t)
+    if static_cache_seqlens is not None and static_host_seqlens is not None:
+        dev_cache[(id(static_cache_seqlens), "cpu")] = (static_cache_seqlens, static_host_seqlens)
+        try:
+            import torch
+
+            dev_cache[(id(static_cache_seqlens), torch.device("cpu"))] = (
+                static_cache_seqlens,
+                static_host_seqlens,
+            )
+        except Exception:
+            pass
+
+
+def _inference_mode_ctx(obj: Any) -> Any:
+    if _is_torch_tensor(obj):
+        import torch
+
+        return torch.inference_mode()
+    return nullcontext()
+
+
+def _default_advance_recurrent_states(input_ids: Any, params: dict[str, Any], model: Any) -> None:
+    if not params.get("recurrent_states"):
+        return
+    from exllamav3.cache.recurrent_util import advance_recurrent_states
+
+    advance_recurrent_states(input_ids, params, model)
+
+
+def _flush_hc_if_available(params: dict[str, Any]) -> None:
+    if "hc_pending" not in params:
+        return
+    try:
+        from exllamav3.modules.hyperconnections import hc_flush
+
+        hc_flush(params)
+    except Exception:
+        params.pop("hc_pending", None)
+
+
+class ModelForwardHIPGraphHook:
+    """Live HIP Graph capture & replay wrapper for ExLlamaV3 ``Model.forward()``.
+
+    Wraps ``model.forward`` (restorable via :meth:`detach`) and captures the
+    decode GPU forward pass (post-CPU-embedding when ``Embedding`` is on CPU)
+    keyed by exact ``(bsz, q_len, bt_width, regime, recurrent_history,
+    has_positions, export_sig)``. Updates ``manager``'s live telemetry counters
+    so ``/v1/exl3/telemetry`` reflects real capture/replay activity.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        manager: HIPGraphDecodeManager,
+        *,
+        cache: Any = None,
+        moe_residency: Any = None,
+        max_graphs: int | None = None,
+        qsa_threshold: int | None = None,
+        advance_fn: Callable[[Any, dict[str, Any], Any], Any] | None = None,
+    ) -> None:
+        self.model = model
+        self.manager = manager
+        self.cache = cache
+        self.moe_residency = moe_residency
+        self.max_graphs: int = (
+            parse_max_graphs(env=manager._env)
+            if max_graphs is None
+            else parse_max_graphs(max_graphs)
+        )
+        self.qsa_threshold: int | None = (
+            _discover_qsa_threshold(model) if qsa_threshold is None else int(qsa_threshold)
+        )
+        self._advance_fn = advance_fn or _default_advance_recurrent_states
+
+        self._captured: OrderedDict[ModelGraphKey, ModelCapturedEntry] = OrderedDict()
+        self._warmup_counts: dict[ModelGraphKey, int] = {}
+        self._blacklisted: dict[ModelGraphKey, str] = {}
+        self._evictions: int = 0
+        self._attached: bool = False
+        self._orig_forward: Callable[..., Any] | None = None
+        self._last_cache_id: int | None = None
+        self._last_owner_serial: Any = None
+        self._last_moe_residency_state: Any = None
+
+    def attach(self) -> "ModelForwardHIPGraphHook":
+        with self.manager._lock:
+            if self._attached:
+                return self
+            self._orig_forward = self.model.forward
+            self.model.forward = self._wrapped_forward
+            self.manager._model_hook = self
+            self._attached = True
+            if self.cache is not None:
+                self._last_cache_id = id(self.cache)
+                self._last_owner_serial = getattr(self.cache, "owner_serial", None)
+            if self.moe_residency is not None:
+                self._last_moe_residency_state = self._moe_residency_marker()
+        return self
+
+    def detach(self) -> None:
+        with self.manager._lock:
+            if not self._attached:
+                return
+            if self._orig_forward is not None:
+                self.model.forward = self._orig_forward
+                self._orig_forward = None
+            self._clear_graphs_locked()
+            if self.manager._model_hook is self:
+                self.manager._model_hook = None
+            self._attached = False
+
+    def _clear_graphs_locked(self) -> int:
+        count = len(self._captured)
+        for entry in self._captured.values():
+            entry.release()
+        self._captured.clear()
+        self._warmup_counts.clear()
+        self._blacklisted.clear()
+        return count
+
+    def invalidate_all(self, reason: str = "manual") -> int:
+        with self.manager._lock:
+            removed = self._clear_graphs_locked()
+            self.manager._invalidations += 1
+            self.manager._last_invalidation_reason = str(reason)
+            return removed
+
+    def _moe_residency_marker(self) -> tuple[bool, Any]:
+        mr = self.moe_residency
+        if mr is None:
+            return (False, None)
+        detached = bool(getattr(mr, "detached", False))
+        gen = getattr(mr, "generation", None)
+        return (detached, gen)
+
+    def _check_external_invalidation_locked(self, params: Mapping[str, Any]) -> None:
+        active_cache = params.get("cache")
+        if active_cache is None:
+            active_cache = self.cache
+        if active_cache is not None:
+            cur_id = id(active_cache)
+            cur_serial = getattr(active_cache, "owner_serial", None)
+            if self._last_cache_id is not None and (
+                cur_id != self._last_cache_id or cur_serial != self._last_owner_serial
+            ):
+                self._clear_graphs_locked()
+                self.manager._invalidations += 1
+                self.manager._last_invalidation_reason = "cache_owner_serial_changed"
+            self._last_cache_id = cur_id
+            self._last_owner_serial = cur_serial
+
+        if self.moe_residency is not None:
+            marker = self._moe_residency_marker()
+            if marker[0] and (
+                self._last_moe_residency_state is None or not self._last_moe_residency_state[0]
+            ):
+                self._clear_graphs_locked()
+                self.manager._invalidations += 1
+                self.manager._last_invalidation_reason = "moe_residency_detached"
+            elif (
+                self._last_moe_residency_state is not None
+                and marker != self._last_moe_residency_state
+            ):
+                self._clear_graphs_locked()
+                self.manager._invalidations += 1
+                self.manager._last_invalidation_reason = "moe_residency_changed"
+            self._last_moe_residency_state = marker
+
+    def _check_pre_prepare(
+        self,
+        input_ids: Any,
+        params: dict[str, Any] | None,
+    ) -> GraphEligibility:
+        if params is None:
+            return GraphEligibility(False, "no_params")
+        if getattr(self.model, "pipeline", None) is not None:
+            return GraphEligibility(False, "pipeline_active")
+        if params.get("attn_mode") != "flash_attn":
+            return GraphEligibility(False, "not_flash_attn")
+        if params.get("prefill"):
+            return GraphEligibility(False, "prefill_step_excluded")
+        if not params.get("causal", True):
+            return GraphEligibility(False, "non_causal_step")
+        if params.get("non_causal_spans") is not None:
+            return GraphEligibility(False, "non_causal_spans")
+        if params.get("indexed_embeddings"):
+            return GraphEligibility(False, "indexed_embeddings_present")
+        if params.get("prev_ids") is not None:
+            return GraphEligibility(False, "prev_ids_present")
+        if params.get("draft_embedding") is not None:
+            return GraphEligibility(False, "draft_embedding_present")
+        if params.get("last_tokens_only") is not None:
+            return GraphEligibility(False, "last_tokens_only_present")
+        if params.get("capture") is not None or params.get("capture_sens") is not None:
+            return GraphEligibility(False, "calibration_capture_active")
+        if params.get("sim_kvq") is not None:
+            return GraphEligibility(False, "sim_kvq_active")
+        if params.get("recurrent_spec_step"):
+            return GraphEligibility(False, "recurrent_spec_step_active")
+        if bool(getattr(self.model, "loaded_tp", False)):
+            return GraphEligibility(False, "tp_not_supported")
+        cfg = getattr(self.model, "config", None)
+        if cfg is not None and getattr(cfg, "moe_cpu_hosts", None):
+            return GraphEligibility(False, "moe_cpu_offload_active")
+
+        shape = _tensor_shape_2d(input_ids)
+        if shape is None or shape[0] <= 0 or shape[1] <= 0:
+            return GraphEligibility(False, "invalid_input_shape")
+        bsz, q_len = shape
+        num_rows = bsz * q_len
+
+        moe_offload = None
+        moe_cpp_residency = None
+        pool_slots = None
+        mr = self.moe_residency
+        if mr is not None:
+            mr_active = bool(getattr(mr, "enabled", True)) and not bool(getattr(mr, "detached", False))
+            if mr_active:
+                moe_offload = True
+                moe_cpp_residency = bool(getattr(mr, "cpp_residency", False))
+                pool_slots = getattr(mr, "pool_slots", None)
+
+        return check_decode_eligibility(
+            num_rows=num_rows,
+            max_bucket=self.manager.max_bucket,
+            tp=bool(getattr(self.model, "loaded_tp", False)),
+            is_prefill=bool(params.get("prefill", False)),
+            moe_offload=(
+                self.manager._default_moe_offload if moe_offload is None else moe_offload
+            ),
+            moe_cpp_residency=(
+                self.manager._default_moe_cpp_residency
+                if moe_cpp_residency is None
+                else moe_cpp_residency
+            ),
+            pool_slots=(
+                self.manager._default_pool_slots if pool_slots is None else pool_slots
+            ),
+            block_table_len=None,
+            max_block_table_len=None,
+            enabled=self.manager.enabled,
+            env=self.manager._env,
+        )
+
+    def _run_orig_eager(self, input_ids: Any, params: dict[str, Any] | None) -> Any:
+        t0 = self.manager._clock()
+        assert self._orig_forward is not None
+        out = self._orig_forward(input_ids, params)
+        dt_ms = max(0.0, (self.manager._clock() - t0) * 1000.0)
+        with self.manager._lock:
+            self.manager._eager_calls += 1
+            self.manager._eager_ms_sum += dt_ms
+        return out
+
+    def _run_post_prepare_eager(
+        self,
+        x: Any,
+        input_ids: Any,
+        params: dict[str, Any],
+        *,
+        t0: float | None = None,
+    ) -> Any:
+        start = self.manager._clock() if t0 is None else t0
+        for m in getattr(self.model, "_get_prefetch_layers", ()):
+            m.prefetch(x, params)
+        y = self.model.forward_ls(x, params)
+        self._advance_fn(input_ids, params, self.model)
+        dt_ms = max(0.0, (self.manager._clock() - start) * 1000.0)
+        with self.manager._lock:
+            self.manager._eager_calls += 1
+            self.manager._eager_ms_sum += dt_ms
+        return y
+
+    def _run_gpu_body(self, x_gpu: Any, static_params: dict[str, Any], split_idx: int) -> Any:
+        if split_idx > 0 and hasattr(self.model, "run_section"):
+            y = self.model.run_section(
+                x_gpu,
+                static_params,
+                split_idx,
+                len(self.model.fwd_modules),
+                False,
+            )
+            _flush_hc_if_available(static_params)
+            static_params.pop("_gr_export_next", None)
+            static_params.pop("resid_defer", None)
+            pending = static_params.pop("resid_pending", None)
+            if pending is not None:
+                y += pending
+            return y
+        return self.model.forward_ls(x_gpu, static_params)
+
+    def _stage_entry_inputs(
+        self,
+        entry: ModelCapturedEntry,
+        x_gpu_in: Any,
+        params: Mapping[str, Any],
+        target_device: Any,
+    ) -> None:
+        _copy_static_in_place(entry.static_x, x_gpu_in, non_blocking=True)
+        src_bt = _resolve_source_tensor(params, "block_table", target_device)
+        src_cs = _resolve_source_tensor(params, "cache_seqlens", target_device)
+        _copy_static_in_place(entry.static_block_table, src_bt, non_blocking=True)
+        _copy_static_in_place(entry.static_cache_seqlens, src_cs, non_blocking=True)
+        if entry.static_positions is not None:
+            src_pos = _resolve_source_tensor(params, "positions", target_device)
+            _copy_static_in_place(entry.static_positions, src_pos, non_blocking=True)
+        if entry.static_recurrent_slots is not None:
+            src_rslots = _resolve_source_tensor(params, "recurrent_slots", target_device)
+            _copy_static_in_place(entry.static_recurrent_slots, src_rslots, non_blocking=True)
+        if entry.static_recurrent_slots_scan is not None:
+            src_rscan = _resolve_source_tensor(params, "recurrent_slots_scan", target_device)
+            _copy_static_in_place(entry.static_recurrent_slots_scan, src_rscan, non_blocking=True)
+        if entry.static_recurrent_slots_scan_in is not None:
+            src_rscan_in = _resolve_source_tensor(params, "recurrent_slots_scan_in", target_device)
+            _copy_static_in_place(entry.static_recurrent_slots_scan_in, src_rscan_in, non_blocking=True)
+
+    def _propagate_export_states(self, entry: ModelCapturedEntry, params: dict[str, Any]) -> None:
+        if entry.export_states:
+            params["export_states"] = [_clone_nested(t) for t in entry.export_states]
+
+    def _evict_if_needed_locked(self) -> None:
+        while len(self._captured) >= self.max_graphs:
+            evict_key, evicted = self._captured.popitem(last=False)
+            evicted.release()
+            self._warmup_counts.pop(evict_key, None)
+            self._evictions += 1
+
+    def _wrapped_forward(self, input_ids: Any, params: dict[str, Any] | None = None) -> Any:
+        if not self.manager.enabled:
+            assert self._orig_forward is not None
+            return self._orig_forward(input_ids, params)
+
+        with _inference_mode_ctx(input_ids):
+            if params is not None:
+                with self.manager._lock:
+                    self._check_external_invalidation_locked(params)
+
+            elig = self._check_pre_prepare(input_ids, params)
+            if not elig.eligible:
+                with self.manager._lock:
+                    self.manager._record_fallback(elig.reason)
+                return self._run_orig_eager(input_ids, params)
+
+            assert params is not None
+            t0 = self.manager._clock()
+            x = self.model.prepare_inputs(input_ids, params)
+
+            shape = _tensor_shape_2d(input_ids)
+            assert shape is not None
+            bsz, q_len = shape
+
+            bt_shape = _tensor_shape_2d(params.get("block_table"))
+            cs_len = _tensor_shape_1d(params.get("cache_seqlens"))
+            if bt_shape is None or bt_shape[0] != bsz or cs_len != bsz:
+                with self.manager._lock:
+                    self.manager._record_fallback("invalid_attn_tables")
+                return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+            bt_width = bt_shape[1]
+
+            bt_obj = params.get("block_table")
+            if _is_torch_tensor(bt_obj) and getattr(bt_obj.device, "type", None) == "cuda":
+                if bt_obj.data_ptr() % 16 != 0:
+                    with self.manager._lock:
+                        self.manager._record_fallback("block_table_unaligned")
+                    return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+
+            rs = params.get("recurrent_states")
+            recurrent_history = bool(params.get("recurrent_history", False))
+            if rs is not None:
+                if len(rs) != bsz:
+                    with self.manager._lock:
+                        self.manager._record_fallback("recurrent_state_batch_mismatch")
+                    return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+                if (
+                    params.get("recurrent_slots") is None
+                    or params.get("recurrent_slots_scan") is None
+                    or (recurrent_history and params.get("recurrent_slots_scan_in") is None)
+                ):
+                    with self.manager._lock:
+                        self.manager._record_fallback("recurrent_slots_missing")
+                    return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+
+            # Determine QSA regime strictly without GPU->CPU sync.
+            regime = 0
+            if self.qsa_threshold is not None:
+                max_seq = _max_host_seqlen(params)
+                if max_seq is None:
+                    with self.manager._lock:
+                        self.manager._record_fallback("qsa_missing_host_seqlens")
+                    return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+                t_total = max_seq + q_len
+                if t_total > self.qsa_threshold:
+                    regime = 1
+                    if bsz == 1:
+                        with self.manager._lock:
+                            self.manager._record_fallback("qsa_single_row_sparse_scalar_pos")
+                        return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+
+            split_idx = _embedding_split_idx(self.model)
+            target_device, single_gpu = _infer_target_device(
+                self.model, split_idx, x, self.manager._device
+            )
+            if not single_gpu:
+                with self.manager._lock:
+                    self.manager._record_fallback("multi_device_split_not_supported")
+                return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+
+            has_positions = params.get("positions") is not None
+            export_sig = _extract_export_sig(params)
+            key = ModelGraphKey(
+                bsz=bsz,
+                q_len=q_len,
+                bt_width=bt_width,
+                regime=regime,
+                recurrent_history=recurrent_history,
+                has_positions=has_positions,
+                export_sig=export_sig,
+            )
+
+            with self.manager._lock:
+                if key in self._blacklisted:
+                    self.manager._record_fallback("bucket_blacklisted")
+                    do_eager = True
+                    do_capture = False
+                    entry: ModelCapturedEntry | None = None
+                elif key in self._captured:
+                    entry = self._captured[key]
+                    self._captured.move_to_end(key)
+                    do_eager = False
+                    do_capture = False
+                else:
+                    warmed = self._warmup_counts.get(key, 0)
+                    if warmed < self.manager.warmup_threshold:
+                        self._warmup_counts[key] = warmed + 1
+                        self.manager._warmup_steps_done += 1
+                        do_eager = True
+                        do_capture = False
+                        entry = None
+                    else:
+                        do_eager = False
+                        do_capture = True
+                        entry = None
+
+            if do_eager:
+                return self._run_post_prepare_eager(x, input_ids, params, t0=t0)
+
+            # Run CPU embedding prefix eagerly when Embedding resides on host.
+            x_gpu_in = x
+            if split_idx > 0:
+                for m in getattr(self.model, "_get_prefetch_layers", ()):
+                    m.prefetch(x, params)
+                x_gpu_in = self.model.run_section(x, params, 0, split_idx, False)
+
+            if do_capture:
+                return self._capture_and_replay(
+                    key=key,
+                    input_ids=input_ids,
+                    x_gpu_in=x_gpu_in,
+                    params=params,
+                    split_idx=split_idx,
+                    target_device=target_device,
+                    regime=regime,
+                    recurrent_history=recurrent_history,
+                    has_positions=has_positions,
+                    t0=t0,
+                )
+
+            assert entry is not None
+            return self._replay_captured(
+                entry=entry,
+                key=key,
+                input_ids=input_ids,
+                x_gpu_in=x_gpu_in,
+                params=params,
+                split_idx=split_idx,
+                target_device=target_device,
+                t0=t0,
+            )
+
+    def _replay_captured(
+        self,
+        *,
+        entry: ModelCapturedEntry,
+        key: ModelGraphKey,
+        input_ids: Any,
+        x_gpu_in: Any,
+        params: dict[str, Any],
+        split_idx: int,
+        target_device: Any,
+        t0: float,
+    ) -> Any:
+        try:
+            with self.manager._lock:
+                t_rep = self.manager._clock()
+                self._stage_entry_inputs(entry, x_gpu_in, params, target_device)
+                if params.get("recurrent_states") is not None:
+                    entry.static_params["recurrent_states"] = params["recurrent_states"]
+                try:
+                    backend = self.manager._get_backend()
+                    backend.replay(entry.graph, stream=self.manager._capture_stream)
+                finally:
+                    entry.static_params["recurrent_states"] = None
+                self._propagate_export_states(entry, params)
+                out = _clone_nested(entry.static_logits)
+                replay_ms = max(0.0, (self.manager._clock() - t_rep) * 1000.0)
+                entry.replay_count += 1
+                entry.total_replay_ms += replay_ms
+                self.manager._replays += 1
+                self.manager._replay_ms_sum += replay_ms
+            self._advance_fn(input_ids, params, self.model)
+            return out
+        except Exception as exc:
+            reason = f"replay_error:{type(exc).__name__}"
+            with self.manager._lock:
+                removed = self._captured.pop(key, None)
+                if removed is not None:
+                    removed.release()
+                self._blacklisted[key] = reason
+                self.manager._record_fallback(reason)
+            return self._run_post_prepare_eager_after_embed(
+                x_gpu_in, input_ids, params, t0=t0, split_idx=split_idx
+            )
+
+    def _run_post_prepare_eager_after_embed(
+        self,
+        x_gpu_in: Any,
+        input_ids: Any,
+        params: dict[str, Any],
+        *,
+        t0: float,
+        split_idx: int = 1,
+    ) -> Any:
+        if split_idx > 0 and hasattr(self.model, "run_section"):
+            y = self.model.run_section(x_gpu_in, params, split_idx, len(self.model.fwd_modules), False)
+            _flush_hc_if_available(params)
+            params.pop("_gr_export_next", None)
+            params.pop("resid_defer", None)
+            pending = params.pop("resid_pending", None)
+            if pending is not None:
+                y += pending
+        else:
+            y = self.model.forward_ls(x_gpu_in, params)
+        self._advance_fn(input_ids, params, self.model)
+        dt_ms = max(0.0, (self.manager._clock() - t0) * 1000.0)
+        with self.manager._lock:
+            self.manager._eager_calls += 1
+            self.manager._eager_ms_sum += dt_ms
+        return y
+
+    def _capture_and_replay(
+        self,
+        *,
+        key: ModelGraphKey,
+        input_ids: Any,
+        x_gpu_in: Any,
+        params: dict[str, Any],
+        split_idx: int,
+        target_device: Any,
+        regime: int,
+        recurrent_history: bool,
+        has_positions: bool,
+        t0: float,
+    ) -> Any:
+        entry: ModelCapturedEntry | None = None
+        try:
+            with self.manager._lock:
+                backend = self.manager._get_backend()
+                pool_handle = self.manager._ensure_pool_handle(backend)
+                stream = self.manager._ensure_capture_stream(backend)
+
+                src_bt = _resolve_source_tensor(params, "block_table", target_device)
+                src_cs = _resolve_source_tensor(params, "cache_seqlens", target_device)
+                src_pos = (
+                    _resolve_source_tensor(params, "positions", target_device)
+                    if has_positions
+                    else None
+                )
+                src_rslots = _resolve_source_tensor(params, "recurrent_slots", target_device)
+                src_rscan = _resolve_source_tensor(params, "recurrent_slots_scan", target_device)
+                src_rscan_in = (
+                    _resolve_source_tensor(params, "recurrent_slots_scan_in", target_device)
+                    if recurrent_history
+                    else None
+                )
+
+                static_x = _alloc_static_like(backend, x_gpu_in, target_device)
+                static_bt = _alloc_static_like(backend, src_bt, target_device)
+                static_cs = _alloc_static_like(backend, src_cs, target_device)
+                static_pos = _alloc_static_like(backend, src_pos, target_device) if src_pos is not None else None
+                static_rslots = (
+                    _alloc_static_like(backend, src_rslots, target_device)
+                    if src_rslots is not None
+                    else None
+                )
+                static_rscan = (
+                    _alloc_static_like(backend, src_rscan, target_device)
+                    if src_rscan is not None
+                    else None
+                )
+                static_rscan_in = (
+                    _alloc_static_like(backend, src_rscan_in, target_device)
+                    if src_rscan_in is not None
+                    else None
+                )
+
+                static_host_seqlens: Any = None
+                if self.qsa_threshold is not None:
+                    host_val = (self.qsa_threshold + 1) if regime == 1 else 0
+                    template = (
+                        params.get("host_seqlens")
+                        if params.get("host_seqlens") is not None
+                        else params.get("cache_seqlens")
+                    )
+                    static_host_seqlens = _make_static_host_seqlens(key.bsz, host_val, template)
+
+                dev_cache: dict[Any, Any] = {}
+                _populate_dev_cache(
+                    dev_cache,
+                    target_device,
+                    (
+                        static_bt,
+                        static_cs,
+                        static_pos,
+                        static_rslots,
+                        static_rscan,
+                        static_rscan_in,
+                    ),
+                    static_cache_seqlens=static_cs,
+                    static_host_seqlens=static_host_seqlens,
+                )
+
+                static_params: dict[str, Any] = {
+                    "attn_mode": "flash_attn",
+                    "causal": True,
+                    "block_table": static_bt,
+                    "cache_seqlens": static_cs,
+                    "cache": params.get("cache") if params.get("cache") is not None else self.cache,
+                    "positions": static_pos,
+                    "position_ids": None,
+                    "recurrent_history": recurrent_history,
+                    "pinned_staging": False,
+                    "dev_cache": dev_cache,
+                }
+                if static_host_seqlens is not None:
+                    static_params["host_seqlens"] = static_host_seqlens
+                if static_rslots is not None:
+                    static_params["recurrent_slots"] = static_rslots
+                if static_rscan is not None:
+                    static_params["recurrent_slots_scan"] = static_rscan
+                if static_rscan_in is not None:
+                    static_params["recurrent_slots_scan_in"] = static_rscan_in
+                if params.get("export_state_norm_keys") is not None:
+                    static_params["export_state_norm_keys"] = set(params["export_state_norm_keys"])
+                if params.get("export_state_layers") is not None:
+                    static_params["export_state_layers"] = set(params["export_state_layers"])
+                if key.export_sig[0] or key.export_sig[1]:
+                    static_params["export_states"] = []
+
+                graph = backend.create_graph()
+                entry = ModelCapturedEntry(
+                    key=key,
+                    graph=graph,
+                    pool_handle=pool_handle,
+                    static_x=static_x,
+                    static_block_table=static_bt,
+                    static_cache_seqlens=static_cs,
+                    static_host_seqlens=static_host_seqlens,
+                    static_positions=static_pos,
+                    static_recurrent_slots=static_rslots,
+                    static_recurrent_slots_scan=static_rscan,
+                    static_recurrent_slots_scan_in=static_rscan_in,
+                    static_params=static_params,
+                )
+
+                self._stage_entry_inputs(entry, x_gpu_in, params, target_device)
+                if params.get("recurrent_states") is not None:
+                    static_params["recurrent_states"] = params["recurrent_states"]
+
+                def _body() -> None:
+                    if "export_states" in static_params:
+                        static_params["export_states"].clear()
+                    entry.static_logits = self._run_gpu_body(static_x, static_params, split_idx)
+                    entry.export_states = list(static_params.get("export_states") or ())
+
+                t_cap = self.manager._clock()
+                try:
+                    backend.capture(graph, _body, pool=pool_handle, stream=stream)
+                finally:
+                    static_params["recurrent_states"] = None
+                capture_ms = max(0.0, (self.manager._clock() - t_cap) * 1000.0)
+
+                if params.get("recurrent_states") is not None:
+                    static_params["recurrent_states"] = params["recurrent_states"]
+                t_rep = self.manager._clock()
+                try:
+                    backend.replay(graph, stream=stream)
+                finally:
+                    static_params["recurrent_states"] = None
+                self._propagate_export_states(entry, params)
+                out = _clone_nested(entry.static_logits)
+                replay_ms = max(0.0, (self.manager._clock() - t_rep) * 1000.0)
+
+                entry.capture_count = 1
+                entry.replay_count = 1
+                entry.last_capture_ms = capture_ms
+                entry.total_replay_ms = replay_ms
+                self._evict_if_needed_locked()
+                self._captured[key] = entry
+                self.manager._captures += 1
+                self.manager._replays += 1
+                self.manager._replay_ms_sum += replay_ms
+
+            self._advance_fn(input_ids, params, self.model)
+            return out
+        except Exception as exc:
+            if entry is not None:
+                entry.release()
+                entry = None
+            reason = f"capture_error:{type(exc).__name__}"
+            with self.manager._lock:
+                self._captured.pop(key, None)
+                self._blacklisted[key] = reason
+                self.manager._record_fallback(reason)
+            return self._run_post_prepare_eager_after_embed(
+                x_gpu_in, input_ids, params, t0=t0, split_idx=split_idx
+            )
+
+
+def attach_hip_graphs_to_model(
+    model: Any,
+    manager: HIPGraphDecodeManager,
+    *,
+    cache: Any = None,
+    moe_residency: Any = None,
+    max_graphs: int | None = None,
+    qsa_threshold: int | None = None,
+    advance_fn: Callable[[Any, dict[str, Any], Any], Any] | None = None,
+) -> ModelForwardHIPGraphHook:
+    """Attach a :class:`ModelForwardHIPGraphHook` to ``model.forward`` and return it."""
+    hook = ModelForwardHIPGraphHook(
+        model,
+        manager,
+        cache=cache,
+        moe_residency=moe_residency,
+        max_graphs=max_graphs,
+        qsa_threshold=qsa_threshold,
+        advance_fn=advance_fn,
+    )
+    return hook.attach()
 
 
 def _infer_block_table_width(block_table: Any) -> int | None:
@@ -1025,13 +2181,16 @@ def _infer_block_table_width(block_table: Any) -> int | None:
 __all__ = [
     "DEFAULT_BUCKETS",
     "DEFAULT_WARMUP_STEPS",
+    "DEFAULT_MAX_GRAPHS",
     "MAX_CPP_RESIDENCY_POOL_SLOTS",
     "ENV_ENABLE",
     "ENV_BUCKETS",
     "ENV_WARMUP",
+    "ENV_MAX_GRAPHS",
     "hip_graph_decode_enabled",
     "parse_bucket_sizes",
     "parse_warmup_steps",
+    "parse_max_graphs",
     "round_up_bucket",
     "GraphEligibility",
     "BucketKey",
@@ -1040,4 +2199,8 @@ __all__ = [
     "CapturedBucket",
     "TorchHIPGraphBackend",
     "HIPGraphDecodeManager",
+    "ModelGraphKey",
+    "ModelCapturedEntry",
+    "ModelForwardHIPGraphHook",
+    "attach_hip_graphs_to_model",
 ]

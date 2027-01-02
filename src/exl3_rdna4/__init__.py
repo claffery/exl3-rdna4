@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 UPSTREAM_EXLLAMAV3_VERSION = "1.7.1"
 UPSTREAM_EXLLAMAV3_COMMIT = "0ae901ba08387d3b5d4237af0bd2d798ad75d22c"
 

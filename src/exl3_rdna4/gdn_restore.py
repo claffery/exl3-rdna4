@@ -5,6 +5,14 @@ from functools import lru_cache
 import os
 import threading
 
+from .gdn_compress import (
+    CompressedGDNTensor,
+    compress_stashed_checkpoint,
+    decompress_recurrent_state,
+    decompress_stashed_checkpoint,
+    get_gdn_compress_mode,
+)
+
 
 def _async_fence_enabled() -> bool:
     val = os.environ.get("EXL3_GDN_ASYNC_FENCE", "1").strip().lower()
@@ -69,6 +77,8 @@ def _upload_blocking(layers, stashed, slot, parity, stream) -> None:
     try:
         for key, layer in layers:
             state, conv = stashed[key]
+            if isinstance(state, CompressedGDNTensor):
+                state = decompress_recurrent_state(state)
             width = layer.module.conv_kernel_size
             layer.recurrent_state[row:row + 1].copy_(state, non_blocking=True)
             layer.conv_state[slot, :, :width].copy_(conv, non_blocking=True)
@@ -96,6 +106,8 @@ def upload(layers, stashed, slot, parity, stream):
             _upload_blocking(layers, stashed, slot, parity, stream)
             return
         state, conv = stashed[key]
+        if isinstance(state, CompressedGDNTensor):
+            state = decompress_recurrent_state(state)
         if (
             getattr(getattr(state, "device", None), "type", None) != "cpu"
             or getattr(getattr(conv, "device", None), "type", None) != "cpu"
@@ -148,14 +160,24 @@ def specialized_types():
     from exllamav3.modules.gated_delta_net import GDNLayerState, GDNState
 
     class SingleFenceGDNState(GDNState):
+        def stash(self, *args, **kwargs):
+            stashed = super().stash(*args, **kwargs)
+            if isinstance(stashed, dict) and get_gdn_compress_mode() != "off":
+                return compress_stashed_checkpoint(stashed)
+            return stashed
+
         def unstash(self, stashed):
             layers = list(self.cache.get_all_recurrent_layers().items())
             if (self.position != stashed.get('position') or self.cache.model.loaded_tp or not layers
                     or any(type(layer) is not GDNLayerState for _, layer in layers)):
+                if any(isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], CompressedGDNTensor) for v in stashed.values()):
+                    stashed = decompress_stashed_checkpoint(stashed)
                 return super().unstash(stashed)
             device = layers[0][1].recurrent_state.device
             if device.type != 'cuda' or any(layer.recurrent_state.device != device or layer.conv_state.device != device
                                             for _, layer in layers):
+                if any(isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], CompressedGDNTensor) for v in stashed.values()):
+                    stashed = decompress_stashed_checkpoint(stashed)
                 return super().unstash(stashed)
             stream = torch.cuda.current_stream(device)
             upload(layers, stashed, self.slot, self.parity, stream)

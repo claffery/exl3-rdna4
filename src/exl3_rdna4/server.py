@@ -49,8 +49,10 @@ from .tool_parser import (
     QwenStreamParser,
     build_qwen_segments,
     format_qwen_messages,
+    format_raon_messages,
     is_reasoning_enabled,
     render_qwen_ids,
+    render_raon_ids,
 )
 
 MODEL_ID = "qwen4-35b-a3b-exl3"
@@ -391,8 +393,10 @@ class ContinuousBatchEngine:
         cache_geometry: CacheGeometry | None = None,
         capacity_hardware_probe: Any = None,
         capacity_clock: Any = None,
+        chat_template_style: str = "qwen",
     ) -> None:
         self.generator = generator
+        self.chat_template_style = chat_template_style
         self.tokenizer = tokenizer
         self.ctx = ctx
         self.max_batch_size = max_batch_size
@@ -902,6 +906,9 @@ class ContinuousBatchEngine:
             state_cache_mib=state_mib,
             kv_bits=kv,
             cache_geometry=discovered_geometry,
+            chat_template_style=(
+                "raon" if getattr(config, "architecture", "") == "Raon1NanoForCausalLM" else "qwen"
+            ),
         )
 
         print("Warming up continuous-batching engine…", flush=True)
@@ -1002,13 +1009,22 @@ class ContinuousBatchEngine:
 
         if not images:
             with self._render_lock:
-                ids = render_qwen_ids(
-                    self.tokenizer,
-                    messages,
-                    tools=tools,
-                    reasoning_effort=reasoning_effort,
-                    enable_thinking=enable_thinking,
-                )
+                if self.chat_template_style == "raon":
+                    raon_think = True if enable_thinking is None else bool(enable_thinking)
+                    ids = render_raon_ids(
+                        self.tokenizer,
+                        messages,
+                        tools=tools,
+                        enable_thinking=raon_think,
+                    )
+                else:
+                    ids = render_qwen_ids(
+                        self.tokenizer,
+                        messages,
+                        tools=tools,
+                        reasoning_effort=reasoning_effort,
+                        enable_thinking=enable_thinking,
+                    )
             prompt = self._tensor_fn(ids) if self._tensor_fn is not None else ids
             return prompt, []
 
@@ -3426,9 +3442,13 @@ def make_server(
                         submitted = True
                 base = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()), "model": req["model"]}
 
+                raon_initial_thinking = (
+                    getattr(eng, "chat_template_style", "qwen") == "raon"
+                    and effective_thinking is not False
+                )
                 if req["stream"]:
                     handle = handles[0]
-                    parser = QwenStreamParser()
+                    parser = QwenStreamParser(initial_thinking=raon_initial_thinking)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
@@ -3499,7 +3519,7 @@ def make_server(
                 else:
                     choices: list[dict] = []
                     for idx, handle in enumerate(handles):
-                        parser = QwenStreamParser()
+                        parser = QwenStreamParser(initial_thinking=raon_initial_thinking)
                         reasoning_parts: list[str] = []
                         content_parts: list[str] = []
                         tool_calls: list[dict] = []

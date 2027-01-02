@@ -305,6 +305,225 @@ def render_qwen_ids(
     return ids
 
 
+# ---------------------------------------------------------------------------
+# Raon-1-nano ChatML / thinking / XML tool-calling formatter
+# Matches KRAFTON/Raon-1-nano/chat_template.jinja exactly.
+# ---------------------------------------------------------------------------
+_RAON_TOOLS_FOOTER = (
+    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n"
+    "<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\n"
+    "value_1\n"
+    "</parameter>\n"
+    "<parameter=example_parameter_2>\n"
+    "This is the value for the second parameter\n"
+    "that can span\n"
+    "multiple lines\n"
+    "</parameter>\n"
+    "</function>\n"
+    "</tool_call>\n\n"
+    "<IMPORTANT>\n"
+    "Reminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+    "</IMPORTANT>"
+)
+
+
+def _raon_format_tool_call_xml(tc: dict) -> str:
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+        raise ValueError("assistant tool_call must include function.name")
+    out = f"<function={fn['name']}>\n"
+    raw_args = fn.get("arguments")
+    if raw_args is not None:
+        if isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if stripped:
+                try:
+                    args_val = json.loads(stripped)
+                except ValueError:
+                    args_val = {}
+            else:
+                args_val = {}
+        elif isinstance(raw_args, dict):
+            args_val = raw_args
+        else:
+            raise ValueError("tool_call function.arguments must be a JSON string or object")
+        for args_name, args_value in args_val.items():
+            val_str = args_value if isinstance(args_value, str) else json.dumps(args_value, ensure_ascii=False)
+            out += f"<parameter={args_name}>\n{val_str}\n</parameter>\n"
+    out += "</function>\n</tool_call>"
+    return out
+
+
+def build_raon_segments(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    enable_thinking: bool = True,
+    truncate_history_thinking: bool = False,
+    add_generation_prompt: bool = True,
+) -> list[tuple[bool, str]]:
+    """Build (is_special_token, text) segments matching KRAFTON/Raon-1-nano/chat_template.jinja."""
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("No messages provided.")
+
+    segments: list[tuple[bool, str]] = []
+
+    def add_special(tok: str) -> None:
+        segments.append((True, tok))
+
+    def add_plain(txt: str) -> None:
+        if txt:
+            segments.append((False, txt))
+
+    def _norm_role(msg: dict) -> str:
+        role = msg.get("role")
+        return "system" if role == "developer" else role
+
+    # Leading system + tools turn
+    first_role = _norm_role(messages[0])
+    if tools and isinstance(tools, list):
+        add_special("<|im_start|>")
+        tools_lines = ["system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"]
+        for tool in tools:
+            tools_lines.append("\n" + json.dumps(tool, ensure_ascii=False))
+        tools_lines.append("\n</tools>" + _RAON_TOOLS_FOOTER)
+        if first_role == "system":
+            sys_content = extract_text_content(messages[0].get("content")).strip()
+            if sys_content:
+                tools_lines.append("\n\n" + sys_content)
+        add_plain("".join(tools_lines))
+        add_special("<|im_end|>")
+        add_plain("\n")
+    elif first_role == "system":
+        sys_content = extract_text_content(messages[0].get("content")).strip()
+        add_special("<|im_start|>")
+        add_plain("system\n" + sys_content)
+        add_special("<|im_end|>")
+        add_plain("\n")
+
+    # Find last_query_index for truncate_history_thinking
+    last_query_index = len(messages) - 1
+    multi_step_tool = True
+    for i in range(len(messages) - 1, -1, -1):
+        if multi_step_tool and _norm_role(messages[i]) == "user":
+            c = extract_text_content(messages[i].get("content")).strip()
+            if not (c.startswith("<tool_response>") and c.endswith("</tool_response>")):
+                multi_step_tool = False
+                last_query_index = i
+
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            raise ValueError("each message must be an object")
+        role = _norm_role(msg)
+        content = extract_text_content(msg.get("content")).strip()
+        if role == "system":
+            if i != 0:
+                add_special("<|im_start|>")
+                add_plain("system\n" + content)
+                add_special("<|im_end|>")
+                add_plain("\n")
+        elif role == "user":
+            add_special("<|im_start|>")
+            add_plain("user\n" + content)
+            add_special("<|im_end|>")
+            add_plain("\n")
+        elif role == "assistant":
+            reasoning_content = ""
+            if isinstance(msg.get("reasoning_content"), str):
+                reasoning_content = msg["reasoning_content"]
+            elif content.startswith("<think>") and "</think>" in content:
+                head, tail = content.split("</think>", 1)
+                reasoning_content = head[7:].strip("\n")
+                content = tail.lstrip("\n")
+            preserve_reasoning = (not truncate_history_thinking) or (i > last_query_index)
+            add_special("<|im_start|>")
+            add_plain("assistant\n")
+            if preserve_reasoning and reasoning_content.strip():
+                add_plain("<think>\n" + reasoning_content.strip() + "\n</think>\n\n")
+            else:
+                add_plain("<think></think>\n\n")
+            add_plain(content)
+            tool_calls = msg.get("tool_calls")
+            if tool_calls and isinstance(tool_calls, list):
+                for j, tc in enumerate(tool_calls):
+                    prefix = ("\n\n<tool_call>\n" if content.strip() else "<tool_call>\n") if j == 0 else "\n<tool_call>\n"
+                    add_plain(prefix + _raon_format_tool_call_xml(tc))
+            add_special("<|im_end|>")
+            add_plain("\n")
+        elif role == "tool":
+            prev_role = _norm_role(messages[i - 1]) if i > 0 else None
+            next_role = _norm_role(messages[i + 1]) if i + 1 < len(messages) else None
+            if i > 0 and prev_role != "tool":
+                add_special("<|im_start|>")
+                add_plain("user")
+            add_plain("\n<tool_response>\n" + content + "\n</tool_response>")
+            if i == len(messages) - 1 or next_role != "tool":
+                add_special("<|im_end|>")
+                add_plain("\n")
+        else:
+            raise ValueError(f"Unexpected message role: {role!r}")
+
+    if add_generation_prompt:
+        add_special("<|im_start|>")
+        if enable_thinking:
+            add_plain("assistant\n<think>\n")
+        else:
+            add_plain("assistant\n<think></think>\n\n")
+
+    return segments
+
+
+def format_raon_messages(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    enable_thinking: bool = True,
+    truncate_history_thinking: bool = False,
+    add_generation_prompt: bool = True,
+) -> str:
+    """Format OpenAI-compatible messages into a Raon-1-nano chat prompt string."""
+    segments = build_raon_segments(
+        messages,
+        tools=tools,
+        enable_thinking=enable_thinking,
+        truncate_history_thinking=truncate_history_thinking,
+        add_generation_prompt=add_generation_prompt,
+    )
+    return "".join(txt for _, txt in segments)
+
+
+def render_raon_ids(
+    tokenizer,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    enable_thinking: bool = True,
+    truncate_history_thinking: bool = False,
+    add_generation_prompt: bool = True,
+) -> list[int]:
+    """Tokenize Raon-1-nano messages while keeping control markers isolated from literal text."""
+    segments = build_raon_segments(
+        messages,
+        tools=tools,
+        enable_thinking=enable_thinking,
+        truncate_history_thinking=truncate_history_thinking,
+        add_generation_prompt=add_generation_prompt,
+    )
+    ids: list[int] = []
+    for is_special, text in segments:
+        if is_special:
+            ids.append(tokenizer.single_id(text))
+        else:
+            ids.extend(tokenizer.encode(text, encode_special_tokens=False)[0].tolist())
+    return ids
+
+
 def _partial_tag_suffix_len(buf: str, tags: tuple[str, ...]) -> int:
     """Return length of longest suffix of buf that is a strict prefix of any tag."""
     max_len = min(len(buf), max(len(t) for t in tags) - 1)
@@ -323,8 +542,8 @@ class QwenStreamParser:
     _STATE_THINK = 1
     _STATE_TOOL = 2
 
-    def __init__(self) -> None:
-        self._state = self._STATE_NORMAL
+    def __init__(self, *, initial_thinking: bool = False) -> None:
+        self._state = self._STATE_THINK if initial_thinking else self._STATE_NORMAL
         self._buf = ""
         self._tool_index = 0
 

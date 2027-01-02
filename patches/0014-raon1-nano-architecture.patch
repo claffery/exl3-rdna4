@@ -1,0 +1,1473 @@
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index 0d72820..1f6e29a 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -63,6 +63,7 @@ from .qwen3_moe import Qwen3MoeModel
+ from .qwen3_next import Qwen3NextModel
+ from .qwen3_vl import Qwen3VLModel
+ from .qwen3_vl_moe import Qwen3VLMoeModel
++from .raon1_nano import Raon1NanoModel
+ from .seedoss import SeedOssModel
+ from .smollm3 import SmolLM3Model
+ from .solar_open_moe import SolarOpenMoeModel
+@@ -151,6 +152,7 @@ ARCHITECTURES = {
+         Qwen4MoeModel,
+         Qwen4MoeVLModel,
+         Qwen4VLModel,
++        Raon1NanoModel,
+         SeedOssModel,
+         SmolLM3Model,
+         SolarOpenMoeModel,
+diff --git a/exllamav3/architecture/raon1_nano.py b/exllamav3/architecture/raon1_nano.py
+new file mode 100644
+index 0000000..abaf9be
+--- /dev/null
++++ b/exllamav3/architecture/raon1_nano.py
+@@ -0,0 +1,367 @@
++from __future__ import annotations
++from typing_extensions import override
++import os
++import torch
++
++from ..model.config import Config, no_default
++from ..model.model import Model
++from ..modules import (
++    RMSNorm,
++    Embedding,
++    MLAttention,
++    GatedMLP,
++    Linear,
++    GatedDeltaNet,
++    ExpandStreams,
++)
++from ..modules.gated_delta_net import GDNState
++from ..modules.attn import prepare_for_attn
++from ..modules.arch_specific.raon1_nano import (
++    RaonMHC,
++    MeanReduceStreams,
++    RaonPerLayerInputs,
++    RaonPerLayerInputGate,
++    Raon1NanoBlock,
++)
++from ..cache.recurrent_util import prepare_for_recurrence
++from .raon1_nano_mtp import Raon1NanoMTPModel
++
++# KRAFTON Raon-1-nano (Raon1NanoForCausalLM):
++# 24-layer hybrid dense model on a 4-stream Raon-mHC residual (closed-form Helmert chart),
++# 18 Raon Delta Attention (RDA) layers (KDA + independent write/erase gate rda_w_proj + full-rank
++# output gate g_proj) + 6 NoPE gated MLA layers (3:1), SwiGLU MLP, Per-Layer Embedding v2
++# (256-dim per layer, aligned 1:1 with EXL3's 256-dim trellis embedding groups), tied token
++# embeddings/lm_head, and optional 1-layer MLA MTP head in mtp/model.safetensors (layers.24.*).
++
++
++class Raon1NanoConfig(Config):
++    arch_string = "Raon1NanoForCausalLM"
++
++    def get_tensor_name_fixes(self):
++        # Source checkpoint stores PLE weights without a trailing ".weight" suffix.
++        # Suffix matching leaves converted EXL3 keys (.trellis, .signs, .suh, .svh, .weight) untouched.
++        return {
++            ".per_layer_inputs.table": ".per_layer_inputs.table.weight",
++            ".per_layer_inputs.embedding_projection": ".per_layer_inputs.embedding_projection.weight",
++            ".per_layer_input_gate.gate": ".per_layer_input_gate.gate.weight",
++            ".per_layer_input_gate.projection": ".per_layer_input_gate.projection.weight",
++        }
++
++    def __init__(
++        self,
++        directory: str,
++        **kwargs,
++    ):
++        super().__init__(
++            directory,
++            {"text": Raon1NanoModel, "mtp": Raon1NanoMTPModel},
++            **kwargs,
++        )
++
++        # Core dimensions
++        self.hidden_size = self.read_cfg(int, "hidden_size", no_default)
++        self.intermediate_size = self.read_cfg(int, "intermediate_size", no_default)
++        self.num_hidden_layers = self.read_cfg(int, "num_hidden_layers", no_default)
++        self.assert_cfg(str, "hidden_act", "silu", True)
++        self.rms_norm_eps = self.read_cfg(float, "rms_norm_eps", 1e-6)
++        self.mla_latent_norm_eps = self.read_cfg(float, "mla_latent_norm_eps", self.rms_norm_eps)
++        self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", True)
++
++        # Default EOS/pad fallback matching configuration_raon1_nano.py if absent in config.json
++        if not self.eos_token_id_list:
++            self.eos_token_id_list = [259202, 259200]
++            self.eos_token_id = 259202
++        if self.pad_token_id is None:
++            self.pad_token_id = 259200
++
++        # NoPE Gated MLA
++        self.num_q_heads = self.read_cfg(int, "num_attention_heads", no_default)
++        self.q_lora_rank = self.read_cfg(int, "q_lora_rank", 512)
++        self.kv_lora_rank = self.read_cfg(int, "kv_lora_rank", 512)
++        self.qk_nope_head_dim = self.read_cfg(int, "qk_nope_head_dim", 128)
++        self.qk_rope_head_dim = self.read_cfg(int, "qk_rope_head_dim", 64)
++        self.v_head_dim = self.read_cfg(int, "v_head_dim", 128)
++        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
++        self.head_dim = self.qk_head_dim
++        self.sm_scale = self.qk_head_dim ** -0.5
++        self.assert_cfg(bool, "mla_use_nope", True, True)
++        self.mla_use_output_gate = self.read_cfg(bool, "mla_use_output_gate", True)
++        self.rope_settings = None
++
++        # RDA (1-based layer lists in config.json)
++        rda = self.read_cfg(dict, "rda_config", no_default)
++        rda_layers = set(rda["rda_layers"])
++        mla_layers = set(rda["mla_layers"])
++        self.layer_types = [
++            "linear_attention" if (idx + 1) in rda_layers else "full_attention"
++            for idx in range(self.num_hidden_layers)
++        ]
++        assert all(
++            ((idx + 1) in rda_layers) ^ ((idx + 1) in mla_layers)
++            for idx in range(self.num_hidden_layers)
++        ), "rda_config must partition every layer into rda_layers or mla_layers"
++
++        self.rda_num_heads = int(rda.get("num_heads", 16))
++        self.rda_head_dim = int(rda.get("head_dim", 128))
++        self.rda_conv_kernel_size = int(rda.get("conv_kernel_size", 4))
++        self.rda_gate_lower_bound = rda.get("gate_lower_bound", -5.0)
++        self.rda_decay_rank = self.read_cfg(int, "rda_decay_rank", 128)
++
++        # Raon-mHC
++        self.raon_mhc_streams = self.read_cfg(int, "raon_mhc_streams", 4)
++        self.raon_mhc_post_factor = self.read_cfg(float, "raon_mhc_post_factor", 2.0)
++        self.raon_mhc_selector_eps = self.read_cfg(float, "raon_mhc_selector_eps", 1e-5)
++
++        # Per-Layer Embedding (PLE v2)
++        self.per_layer_embedding_dim = self.read_cfg(int, "per_layer_embedding_dim", 256)
++        self.per_layer_embedding_layout_version = self.read_cfg(int, "per_layer_embedding_layout_version", 2)
++        if self.per_layer_embedding_dim:
++            assert self.per_layer_embedding_layout_version == 2, \
++                "Only Raon-1-nano per-layer embedding layout version 2 is supported"
++
++        # Optional native MTP head: ships in mtp/model.safetensors on the BF16 HF checkpoint,
++        # or compiled directly into root shards in converted EXL3 checkpoints.
++        mtp_probe = f"model.layers.{self.num_hidden_layers}.eh_proj"
++        has_mtp = any(self.stc.has_tensor(f"{mtp_probe}.{t}") for t in ("weight", "trellis"))
++        if not has_mtp:
++            mtp_file = os.path.join(directory, "mtp", "model.safetensors")
++            if os.path.isfile(mtp_file):
++                self.stc.add_tensor_files(mtp_file, warn_if_override = False)
++                has_mtp = any(self.stc.has_tensor(f"{mtp_probe}.{t}") for t in ("weight", "trellis"))
++        if not has_mtp:
++            del self.model_classes["mtp"]
++            self.num_mtp_layers = 0
++        else:
++            self.num_mtp_layers = 1
++
++
++class Raon1NanoModel(Model):
++    config_class = Raon1NanoConfig
++
++    def __init__(
++        self,
++        config: Raon1NanoConfig,
++        key_prefix: str = "model",
++        **kwargs,
++    ):
++        super().__init__(config, **kwargs)
++
++        embed_mod = Embedding(
++            config = config,
++            key = f"{key_prefix}.embed_tokens",
++            vocab_size = config.vocab_size,
++            hidden_size = config.hidden_size,
++        )
++        # Keep embed_tokens loaded during conversion so RaonPerLayerInputs.compute_layer()
++        # can compute per-layer PLE inputs on demand without buffering 6+ GiB in quant_preserve.
++        if config.per_layer_embedding_dim:
++            embed_mod.caps["retain_during_quant"] = True
++        self.modules += [embed_mod]
++
++        ple_mod = None
++        if config.per_layer_embedding_dim:
++            ple_mod = RaonPerLayerInputs(
++                config = config,
++                key = f"{key_prefix}.per_layer_inputs",
++                vocab_size = config.vocab_size,
++                hidden_size = config.hidden_size,
++                num_layers = config.num_hidden_layers,
++                ple_dim = config.per_layer_embedding_dim,
++                rms_norm_eps = config.rms_norm_eps,
++                embed_source = embed_mod,
++                qmap = "block.ple",
++                select_hq_bits = 2,
++            )
++            self.modules += [ple_mod]
++
++        self.modules += [
++            ExpandStreams(
++                config = config,
++                key = f"{key_prefix}.hc_expand",
++                hc_mult = config.raon_mhc_streams,
++            )
++        ]
++
++        self.first_block_idx = len(self.modules)
++
++        for idx in range(config.num_hidden_layers):
++            key = f"{key_prefix}.layers.{idx}"
++
++            if config.layer_types[idx] == "linear_attention":
++                attn = GatedDeltaNet(
++                    config = config,
++                    key = f"{key}.self_attn",
++                    layer_idx = idx,
++                    hidden_size = config.hidden_size,
++                    k_head_dim = config.rda_head_dim,
++                    v_head_dim = config.rda_head_dim,
++                    num_k_heads = config.rda_num_heads,
++                    num_v_heads = config.rda_num_heads,
++                    rms_norm_eps = config.rms_norm_eps,
++                    conv_kernel_size = config.rda_conv_kernel_size,
++                    key_qkv = "qkv_proj",
++                    key_qkv_alt = ["q_proj", "k_proj", "v_proj"],
++                    key_conv1d = "conv1d",
++                    key_conv1d_q = "q_conv1d",
++                    key_conv1d_k = "k_conv1d",
++                    key_conv1d_v = "v_conv1d",
++                    key_b = "b_proj",
++                    key_rda_w = "rda_w_proj",
++                    key_f_a = "f_a_proj",
++                    key_f_b = "f_b_proj",
++                    f_rank = config.rda_decay_rank,
++                    key_g = "g_proj",
++                    gate_lower_bound = config.rda_gate_lower_bound,
++                    key_a_log = "A_log",
++                    key_dt_bias = "dt_bias",
++                    key_norm = "o_norm",
++                    key_o = "o_proj",
++                    qmap = "block.attn",
++                    out_dtype = torch.float,
++                    select_hq_bits = 1,
++                )
++            else:
++                attn = MLAttention(
++                    config = config,
++                    key = f"{key}.self_attn",
++                    layer_idx = idx,
++                    hidden_size = config.hidden_size,
++                    num_q_heads = config.num_q_heads,
++                    kv_lora_rank = config.kv_lora_rank,
++                    qk_nope_head_dim = config.qk_nope_head_dim,
++                    qk_rope_head_dim = config.qk_rope_head_dim,
++                    v_head_dim = config.v_head_dim,
++                    rope_settings = None,
++                    q_lora_rank = config.q_lora_rank,
++                    sm_scale = config.sm_scale,
++                    rms_norm_eps = config.mla_latent_norm_eps,
++                    key_out_gate = "g_proj" if config.mla_use_output_gate else None,
++                    qmap = "block.attn",
++                    out_dtype = torch.float,
++                    select_hq_bits = 1,
++                )
++
++            mlp = GatedMLP(
++                config = config,
++                key = f"{key}.mlp",
++                hidden_size = config.hidden_size,
++                intermediate_size = config.intermediate_size,
++                key_up = "up_proj",
++                key_gate = "gate_proj",
++                key_down = "down_proj",
++                activation_fn = "silu",
++                qmap = "block.mlp",
++                interm_dtype = torch.half,
++                out_dtype = torch.float,
++                select_hq_bits = 0,
++            )
++
++            ple_gate = (
++                RaonPerLayerInputGate(
++                    config = config,
++                    key = f"{key}.per_layer_input_gate",
++                    hidden_size = config.hidden_size,
++                    ple_dim = config.per_layer_embedding_dim,
++                    rms_norm_eps = config.rms_norm_eps,
++                    qmap = "block.ple",
++                    select_hq_bits = 2,
++                )
++                if config.per_layer_embedding_dim
++                else None
++            )
++
++            self.modules += [
++                Raon1NanoBlock(
++                    config = config,
++                    key = key,
++                    layer_idx = idx,
++                    attn_hc = RaonMHC(
++                        config = config,
++                        key = f"{key}.self_attn_raon_mhc",
++                        num_streams = config.raon_mhc_streams,
++                        hidden_size = config.hidden_size,
++                        selector_eps = config.raon_mhc_selector_eps,
++                        post_factor = config.raon_mhc_post_factor,
++                    ),
++                    attn_norm = RMSNorm(
++                        config = config,
++                        key = f"{key}.input_layernorm",
++                        rms_norm_eps = config.rms_norm_eps,
++                    ),
++                    attn = attn,
++                    mlp_hc = RaonMHC(
++                        config = config,
++                        key = f"{key}.mlp_raon_mhc",
++                        num_streams = config.raon_mhc_streams,
++                        hidden_size = config.hidden_size,
++                        selector_eps = config.raon_mhc_selector_eps,
++                        post_factor = config.raon_mhc_post_factor,
++                    ),
++                    mlp_norm = RMSNorm(
++                        config = config,
++                        key = f"{key}.post_attention_layernorm",
++                        rms_norm_eps = config.rms_norm_eps,
++                    ),
++                    mlp = mlp,
++                    per_layer_input_gate = ple_gate,
++                    ple_source = ple_mod,
++                )
++            ]
++
++        self.last_kv_module_idx = len(self.modules) - 1
++
++        head_alt_key = None
++        if config.tie_word_embeddings and not self.config.stc.has_tensor("lm_head.weight") \
++                and not self.config.stc.has_tensor("lm_head.trellis"):
++            head_alt_key = f"{key_prefix}.embed_tokens"
++
++        self.modules += [
++            MeanReduceStreams(
++                config = config,
++                key = f"{key_prefix}.hc_reduce",
++                out_dtype = torch.float,
++            ),
++            RMSNorm(
++                config = config,
++                key = f"{key_prefix}.norm",
++                rms_norm_eps = config.rms_norm_eps,
++                out_dtype = torch.half,
++            ),
++            Linear(
++                config = config,
++                key = "lm_head",
++                qbits_key = "head_bits",
++                alt_key = head_alt_key,
++                in_features = config.hidden_size,
++                out_features = config.vocab_size,
++                qmap = "block",
++                caps = {"logits_output": True},
++            ),
++        ]
++
++        self.logit_layer_idx = len(self.modules) - 1
++
++        self.caps.update({
++            "supports_tp": False,
++            "recurrent_states": True,
++            "default_recurrent_checkpoint_interval": 2048,
++            "linear_attn": True,
++            # Store 4-stream calibration states in bf16 to cut host RAM usage by 2x
++            "calibration_state_dtype": torch.bfloat16,
++        })
++        self.recurrent_state_cls = GDNState
++
++    @override
++    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
++        input_ids = prepare_for_attn(input_ids, params)
++        prepare_for_recurrence(input_ids, params, self)
++        return input_ids
++
++    @override
++    def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
++        p = ""
++        if system_prompt:
++            p += f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
++        p += f"<|im_start|>user\n{prompt}<|im_end|>\n"
++        p += "<|im_start|>assistant\n<think>\n"
++        return p
+diff --git a/exllamav3/architecture/raon1_nano_mtp.py b/exllamav3/architecture/raon1_nano_mtp.py
+new file mode 100644
+index 0000000..88110d4
+--- /dev/null
++++ b/exllamav3/architecture/raon1_nano_mtp.py
+@@ -0,0 +1,215 @@
++from __future__ import annotations
++from typing_extensions import override
++import weakref
++import torch
++
++from ..model.model import Model
++from ..modules import (
++    RMSNorm,
++    Embedding,
++    TransformerBlock,
++    MLAttention,
++    GatedMLP,
++    Linear,
++    ExpandStreams,
++)
++from ..modules.arch_specific.qwen3_5_mtp import Qwen3_5MTPInputLayer
++from ..modules.arch_specific.raon1_nano import RaonMHC, MeanReduceStreams
++from ..modules.attn import prepare_for_attn
++
++from typing import TYPE_CHECKING
++if TYPE_CHECKING:
++    from .raon1_nano import Raon1NanoConfig
++
++
++class Raon1NanoMTPModel(Model):
++    """
++    Native Multi-Token Prediction (MTP) module for Raon-1-nano (model.layers.24.*):
++      - Input combine: eh_proj(cat(enorm(next_token_emb), hnorm(target_hidden)))
++      - Fresh 4-stream Raon-mHC expansion (no per-layer embedding)
++      - One NoPE gated MLA + SwiGLU decoder block with RaonMHC sites
++      - Mean stream reduction + shared_head.norm -> shared target lm_head
++    """
++
++    def __init__(
++        self,
++        config: Raon1NanoConfig,
++        key_prefix: str = "model",
++        **kwargs,
++    ):
++        super().__init__(config, **kwargs)
++
++        mtp_layer = config.num_hidden_layers
++        key = f"{key_prefix}.layers.{mtp_layer}"
++
++        self.input_layer = Qwen3_5MTPInputLayer(
++            config = config,
++            key = f"{key}.input",
++            key_pre_fc_norm_hidden = f"{key}.hnorm",
++            key_pre_fc_norm_embedding = f"{key}.enorm",
++            key_fc = f"{key}.eh_proj",
++            hidden_size = config.hidden_size,
++            rms_norm_eps = config.rms_norm_eps,
++            native_draft_len = 1,
++            out_dtype = torch.float,
++            qbits_key = "mtp_bits",
++            constant_bias = 0.0,
++        )
++
++        self.modules = [
++            self.input_layer,
++            ExpandStreams(
++                config = config,
++                key = f"{key}.hc_expand",
++                hc_mult = config.raon_mhc_streams,
++            ),
++        ]
++        self.first_block_idx = len(self.modules)
++
++        attn = MLAttention(
++            config = config,
++            key = f"{key}.self_attn",
++            layer_idx = 0,
++            hidden_size = config.hidden_size,
++            num_q_heads = config.num_q_heads,
++            kv_lora_rank = config.kv_lora_rank,
++            qk_nope_head_dim = config.qk_nope_head_dim,
++            qk_rope_head_dim = config.qk_rope_head_dim,
++            v_head_dim = config.v_head_dim,
++            rope_settings = None,
++            q_lora_rank = config.q_lora_rank,
++            sm_scale = config.sm_scale,
++            rms_norm_eps = config.mla_latent_norm_eps,
++            key_out_gate = "g_proj" if config.mla_use_output_gate else None,
++            qmap = "block.attn",
++            out_dtype = torch.float,
++            select_hq_bits = 1,
++            qbits_key = "mtp_bits",
++        )
++
++        mlp = GatedMLP(
++            config = config,
++            key = f"{key}.mlp",
++            hidden_size = config.hidden_size,
++            intermediate_size = config.intermediate_size,
++            key_up = "up_proj",
++            key_gate = "gate_proj",
++            key_down = "down_proj",
++            activation_fn = "silu",
++            qmap = "block.mlp",
++            interm_dtype = torch.half,
++            out_dtype = torch.float,
++            qbits_key = "mtp_bits",
++        )
++
++        self.modules.append(
++            TransformerBlock(
++                config = config,
++                key = key,
++                layer_idx = 0,
++                attn_hc = RaonMHC(
++                    config = config,
++                    key = f"{key}.self_attn_raon_mhc",
++                    num_streams = config.raon_mhc_streams,
++                    hidden_size = config.hidden_size,
++                    selector_eps = config.raon_mhc_selector_eps,
++                    post_factor = config.raon_mhc_post_factor,
++                ),
++                attn_norm = RMSNorm(
++                    config = config,
++                    key = f"{key}.input_layernorm",
++                    rms_norm_eps = config.rms_norm_eps,
++                ),
++                attn = attn,
++                mlp_hc = RaonMHC(
++                    config = config,
++                    key = f"{key}.mlp_raon_mhc",
++                    num_streams = config.raon_mhc_streams,
++                    hidden_size = config.hidden_size,
++                    selector_eps = config.raon_mhc_selector_eps,
++                    post_factor = config.raon_mhc_post_factor,
++                ),
++                mlp_norm = RMSNorm(
++                    config = config,
++                    key = f"{key}.post_attention_layernorm",
++                    rms_norm_eps = config.rms_norm_eps,
++                ),
++                mlp = mlp,
++            )
++        )
++
++        self.last_kv_module_idx = len(self.modules) - 1
++
++        self.final_norm = RMSNorm(
++            config = config,
++            key = f"{key}.shared_head.norm",
++            rms_norm_eps = config.rms_norm_eps,
++            out_dtype = torch.half,
++        )
++        self.modules += [
++            MeanReduceStreams(
++                config = config,
++                key = f"{key}.hc_reduce",
++                out_dtype = torch.float,
++            ),
++            self.final_norm,
++        ]
++
++        self.caps.update({
++            "supports_tp": False,
++            "attach_target": True,
++            "mtp_draft": True,
++            "default_draft_size": 1,
++            "autosplit_load_fwd": False,
++        })
++
++        self.target_embed = None
++        self.target_lm_head = None
++        self.attached_model = None
++
++    @override
++    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
++        return prepare_for_attn(input_ids, params)
++
++    @override
++    def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:
++        raise NotImplementedError("MTP draft model does not have its own chat template")
++
++    def attach_to(self, target):
++        """
++        Bind to target Raon1NanoModel: borrow embed_tokens and lm_head, and export the target's
++        post-final-norm hidden state (model.norm output), matching Raon1NanoMTP.forward.
++        """
++        self.input_layer.attached_model = weakref.ref(target)
++        self.attached_model = weakref.ref(target)
++
++        target_embed = None
++        for m in target.modules:
++            if isinstance(m, Embedding):
++                target_embed = m
++                break
++        assert target_embed is not None, "Could not locate target's Embedding module"
++        self.target_embed = weakref.ref(target_embed)
++
++        assert isinstance(target.modules[-1], Linear), "Expected Linear lm_head as last target module"
++        self.target_lm_head = weakref.ref(target.modules[-1])
++
++        target_norm = target.modules[target.logit_layer_idx - 1]
++        assert isinstance(target_norm, RMSNorm), \
++            "Expected target final RMSNorm immediately before lm_head"
++        self.draft_verifier_params = {
++            "export_state_norm_keys": {target_norm.key},
++        }
++
++    def default_load_shape_dtype(self, chunk_size):
++        return (1, 1), torch.long
++
++    def default_load_params(self, max_chunk_size):
++        return {}
++
++    def sample_from_state(
++        self,
++        state: torch.Tensor,
++        params: dict,
++    ) -> torch.Tensor:
++        return self.attached_model().lm_head_argmax(state, params)
+diff --git a/exllamav3/conversion/compile.py b/exllamav3/conversion/compile.py
+index b63f576..d3eed85 100644
+--- a/exllamav3/conversion/compile.py
++++ b/exllamav3/conversion/compile.py
+@@ -238,6 +238,12 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
+     if mtp_model:
+         qcfg["mtp_bits"] = args["mtp_bits"]
+ 
++    if args.get("embed_bits", 16) < 16:
++        qcfg["embed_bits"] = args["embed_bits"]
++
++    if args.get("ple_embed_bits", 16) < 16:
++        qcfg["ple_embed_bits"] = args["ple_embed_bits"]
++
+     update_config(config_dict)
+     config_dict["quantization_config"] = qcfg
+     with open(os.path.join(out_dir, "config.json"), "w") as f:
+diff --git a/exllamav3/conversion/convert_model.py b/exllamav3/conversion/convert_model.py
+index bfe549c..f403acd 100644
+--- a/exllamav3/conversion/convert_model.py
++++ b/exllamav3/conversion/convert_model.py
+@@ -86,6 +86,7 @@ parser.add_argument("-vb", "--vision_bits", type = int, default = None, help = "
+ parser.add_argument("-hq", "--hq", type = int, nargs = "?", const = 1, default = 0, help = "Increase bitrate of select layers for supported models (MoE mostly): each promoted module's floor rises by its select_hq_bits above the base rate; -hq 2 doubles the promotion (-hq N: N times)")
+ parser.add_argument("-ngb", "--ngram_bits", type = int, default = None, help = "Bits per weight for hashed n-gram embedding tables, 1-8, default: --bits rounded")
+ parser.add_argument("-eb", "--embed_bits", type = int, default = None, help = "Bits per weight, token embedding table: 1-8, or 16 to store unquantized, default: 16")
++parser.add_argument("-peb", "--ple_embed_bits", type = int, default = None, help = "Bits per weight, per-layer embedding table (Raon-1-nano): 1-8, or 16 to store unquantized, default: --bits rounded")
+ parser.add_argument("-ngf", "--ngram_file", type = str, default = None, help = "Pre-quantized n-gram table file (from util/convert_ngram.py) to use instead of quantizing the table")
+ parser.add_argument("-r", "--resume", action = "store_true", help = "Resume interrupted job from working directory")
+ parser.add_argument("-cd", "--cal_data", type = str, default = None, help = "Calibration data file (safetensors with packed token rows, e.g. from sc_trace.py) used instead of the bundled corpus mix")
+@@ -328,6 +329,7 @@ def prepare(args) -> (dict, dict, bool, str):
+         ("ngram_bits", False, 0),  # 0 = auto: --bits rounded
+         ("ngram_file", False, ""),
+         ("embed_bits", False, 16),
++        ("ple_embed_bits", False, 0),  # 0 = auto: --bits rounded
+         ("cal_data", False, ""),
+         ("cal_rows", False, 250),
+         ("cal_cols", False, 2048),
+@@ -359,6 +361,10 @@ def prepare(args) -> (dict, dict, bool, str):
+         return None, None, False, f"--hq must be a positive promotion multiplier, got {in_args['hq']}"
+     if in_args["embed_bits"] != 16 and not 1 <= in_args["embed_bits"] <= 8:
+         return None, None, False, f"--embed_bits must be an integer 1-8, or 16, got {in_args['embed_bits']}"
++    if in_args["ple_embed_bits"] == 0:
++        in_args["ple_embed_bits"] = max(1, min(8, round(in_args["bits"]))) if in_args.get("bits") is not None else 16
++    if in_args["ple_embed_bits"] != 16 and not 1 <= in_args["ple_embed_bits"] <= 8:
++        return None, None, False, f"--ple_embed_bits must be an integer 1-8, or 16, got {in_args['ple_embed_bits']}"
+     if recipe_tensors is not None and not half_ok and any(v in HALF_RATES for v in recipe_tensors.values()):
+         return None, None, False, f"Recipe uses half-integer bitrates, which need the mul1 codebook"
+ 
+@@ -1594,8 +1600,22 @@ def main(args, job_state):
+         if idx == model.first_block_idx:
+             timed_blocks = 0
+ 
+-        # If resuming, skip along to checkpoint index
++        # If resuming, skip along to checkpoint index (reloading retained modules such as
++        # embed_tokens / per_layer_inputs from qtensors so downstream blocks can query them).
+         if step < job_state["next_module_idx"]:
++            if module.caps.get("retain_during_quant") and module.device is None:
++                qt_path = os.path.join(args["work_dir"], f"qtensors/{module.key}.safetensors")
++                if os.path.isfile(qt_path):
++                    with safe_open(qt_path, framework = "pt", device = "cpu") as f:
++                        qt = {k: f.get_tensor(k) for k in f.keys()}
++                    config.stc.set_new_tensors(qt)
++                    module.load(
++                        torch.device("cpu") if module.caps.get("prefer_cpu") else device,
++                        source = qt,
++                        keep_source_weights = True,
++                    )
++                    config.stc.set_new_tensors(None)
++                    del qt
+             continue
+ 
+         if args["max_module"] is not None and idx > args["max_module"]:
+@@ -1803,11 +1823,16 @@ def main(args, job_state):
+                     tensors, rfn = quantize_embedding(m.key, m.embedding.weight.data, args["embed_bits"], device)
+                     print(f" -- Quantized: {m.key}  bpw: {args['embed_bits']}  rfn: {rfn:.6f}")
+                     q_tensors.update(tensors)
++                elif isinstance(m, Embedding) and getattr(m, "is_ple_table", False) and m.allow_table and args["ple_embed_bits"] < 16:
++                    tensors, rfn = quantize_embedding(m.key, m.embedding.weight.data, args["ple_embed_bits"], device)
++                    print(f" -- Quantized PLE table: {m.key}  bpw: {args['ple_embed_bits']}  rfn: {rfn:.6f}")
++                    q_tensors.update(tensors)
+                 else:
+                     q_tensors.update(m.get_tensors())
+ 
+-            # Unload module
+-            if not module.caps.get("retain_during_quant"):
++            # Unload unquantized module before reloading quantized tensors (retain_during_quant
++            # applies after the quantized reload below, at the end of the step)
++            if not capture_step or not module.caps.get("retain_during_quant"):
+                 module.unload()
+             capture_H = None
+             config.stc.close()
+diff --git a/exllamav3/modules/arch_specific/raon1_nano.py b/exllamav3/modules/arch_specific/raon1_nano.py
+new file mode 100644
+index 0000000..e60529f
+--- /dev/null
++++ b/exllamav3/modules/arch_specific/raon1_nano.py
+@@ -0,0 +1,524 @@
++from __future__ import annotations
++from typing_extensions import override
++import math
++import os
++import torch
++import torch.nn.functional as F
++
++from ..module import Module
++from ..linear import Linear
++from ..rmsnorm import RMSNorm
++from ..embedding import Embedding
++from ..transformer import TransformerBlock
++from ..hyperconnections import hc_flush
++from ...ext import exllamav3_ext as ext
++from ...model.config import Config
++from ...util.tensor import to2
++
++"""
++Raon-1-nano architecture-specific modules:
++
++- RaonMHC: 4-stream manifold-constrained hyper-connection using the closed-form Helmert
++  doubly-stochastic chart:
++      E = Q Z Q^T,  rho = max(0, max(-E / B)),  Phi = B + E / (1 + rho),
++      H_res = (1 - gamma) I + gamma Phi,  B = (I + 11^T / n) / 2,  gamma = sigmoid(eta).
++  Implements TransformerBlock's mix_norm() / apply_() protocol.
++
++- MeanReduceStreams: collapses [B, T, n, C] fp32 streams via stream.float().mean(dim=2).
++
++- RaonPerLayerInputs: model-level PLE v2:
++      p = (RMSNorm(W_mp @ e) + sqrt(d) * T[token]) / sqrt(2)   -> [B, T, num_layers, d]
++  Backed by Embedding(allow_table=True), so trellis-quantized tables (24 exact 256-dim
++  groups) run through RowTable + ext.ngram_dequant in host RAM (~0 MiB VRAM).
++  Also provides compute_layer() for zero-extra-RAM calibration during conversion.
++
++- RaonPerLayerInputGate: layer-level PLE v2 added to every stream post-MLP:
++      h = stream.float().mean(dim=2)
++      delta = output_norm(projection(gelu_tanh(gate(h)) * layer_input))
++      stream = stream + delta.unsqueeze(2)
++
++- Raon1NanoBlock: TransformerBlock subclass applying RaonPerLayerInputGate after the MLP
++  RaonMHC site.
++"""
++
++
++def helmert_basis(n: int) -> torch.Tensor:
++    """Orthonormal Q in R^{n x (n-1)} with Q^T Q = I and Q^T 1 = 0."""
++    q = torch.zeros(n, n - 1, dtype = torch.float32)
++    for k in range(1, n):
++        q[:k, k - 1] = 1.0
++        q[k, k - 1] = -float(k)
++        q[:, k - 1] /= math.sqrt(k * (k + 1.0))
++    return q
++
++
++def _build_mhc_constants(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    eye = torch.eye(n, dtype = torch.float32, device = device)
++    return (
++        helmert_basis(n).to(device),
++        eye,
++        0.5 * (eye + torch.full_like(eye, 1.0 / n)),
++    )
++
++
++class RaonMHC(Module):
++    """
++    One Raon-mHC site (attention or MLP). Owns the 10 unquantized selector tensors under `key`:
++        phi_pre [n, n*C], phi_post [n, n*C], alpha_pre (), alpha_post (), b_pre [n], b_post [n],
++        res.phi_z [(n-1)^2, n*C], res.alpha_z (), res.b_z [(n-1)^2], res.eta () [strictly fp32].
++    """
++
++    def __init__(
++        self,
++        config: Config | None,
++        key: str,
++        num_streams: int,
++        hidden_size: int,
++        selector_eps: float = 1e-5,
++        post_factor: float = 2.0,
++    ):
++        super().__init__(config = config, key = key, qmap = None)
++        self.num_streams = num_streams
++        self.hidden_size = hidden_size
++        self.selector_eps = selector_eps
++        self.post_factor = post_factor
++
++        self.phi_pre = None
++        self.phi_post = None
++        self.alpha_pre = None
++        self.alpha_post = None
++        self.b_pre = None
++        self.b_post = None
++        self.res_phi_z = None
++        self.res_alpha_z = None
++        self.res_b_z = None
++        self.res_eta = None
++
++        self._weight_cat = None
++        self._consts = None
++
++    @override
++    def optimizer_targets(self):
++        return []
++
++    @override
++    def load(self, device: torch.device, **kwargs):
++        super().load(device, **kwargs)
++        stc = self.config.stc
++        k = self.key
++        get = lambda name: stc.get_tensor(f"{k}.{name}", device, no_defer = True, allow_bf16 = True, arena = False)
++        self.phi_pre = get("phi_pre").contiguous()
++        self.phi_post = get("phi_post").contiguous()
++        self.alpha_pre = get("alpha_pre").contiguous()
++        self.alpha_post = get("alpha_post").contiguous()
++        self.b_pre = get("b_pre").contiguous()
++        self.b_post = get("b_post").contiguous()
++        self.res_phi_z = get("res.phi_z").contiguous()
++        self.res_alpha_z = get("res.alpha_z").contiguous()
++        self.res_b_z = get("res.b_z").contiguous()
++        # res.eta is stored in fp32 and must never be downcast
++        self.res_eta = get("res.eta").float().contiguous()
++
++        # Concatenated selector weight [2*n + (n-1)^2, n*C], kept in source dtype (bf16/fp32)
++        self._weight_cat = torch.cat(
++            [self.phi_pre, self.phi_post, self.res_phi_z], dim = 0
++        ).contiguous()
++        self._consts = _build_mhc_constants(self.num_streams, torch.device(device))
++
++    @override
++    def unload(self):
++        super().unload()
++        self.phi_pre = self.phi_post = self.alpha_pre = self.alpha_post = None
++        self.b_pre = self.b_post = None
++        self.res_phi_z = self.res_alpha_z = self.res_b_z = self.res_eta = None
++        self._weight_cat = None
++        self._consts = None
++
++    @override
++    def get_tensors(self):
++        k = self.key
++        return {
++            f"{k}.phi_pre": self.phi_pre.contiguous(),
++            f"{k}.phi_post": self.phi_post.contiguous(),
++            f"{k}.alpha_pre": self.alpha_pre.contiguous(),
++            f"{k}.alpha_post": self.alpha_post.contiguous(),
++            f"{k}.b_pre": self.b_pre.contiguous(),
++            f"{k}.b_post": self.b_post.contiguous(),
++            f"{k}.res.phi_z": self.res_phi_z.contiguous(),
++            f"{k}.res.alpha_z": self.res_alpha_z.contiguous(),
++            f"{k}.res.b_z": self.res_b_z.contiguous(),
++            f"{k}.res.eta": self.res_eta.float().contiguous(),
++        }
++
++    @override
++    def weights_numel(self):
++        n = self.num_streams
++        m = (n - 1) ** 2
++        nc = n * self.hidden_size
++        return (2 * n + m) * nc + (2 * n + m) + 4
++
++    @override
++    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
++        raise RuntimeError("RaonMHC is not a standalone module; use mix_norm() / apply_()")
++
++    def route(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Compute fp32 (h_pre [R, n], h_post [R, n], h_res [R, n, n]) for streams [B, T, n, C]."""
++        n = self.num_streams
++        rows = streams.shape[0] * streams.shape[1]
++        flat_f32 = streams.float().reshape(rows, n * streams.shape[-1])
++        # RMS scale applied AFTER the model-dtype selector GEMM, matching training reference
++        inv = torch.rsqrt(flat_f32.pow(2).mean(dim = -1, keepdim = True) + self.selector_eps)
++        w = self._weight_cat
++        z = F.linear(flat_f32.to(w.dtype), w).float() * inv
++
++        t_pre = self.alpha_pre.float() * z[:, :n] + self.b_pre.float()
++        t_post = self.alpha_post.float() * z[:, n : 2 * n] + self.b_post.float()
++        t_z = self.res_alpha_z.float() * z[:, 2 * n :] + self.res_b_z.float()
++
++        h_pre = torch.sigmoid(t_pre)
++        h_post = self.post_factor * torch.sigmoid(t_post)
++
++        nm = n - 1
++        helmert, eye, chart_b = self._consts
++        if helmert.device != z.device:
++            helmert, eye, chart_b = self._consts = _build_mhc_constants(n, z.device)
++        e = torch.einsum("im,bmk,jk->bij", helmert, t_z.reshape(rows, nm, nm), helmert)
++        rho = (-e / chart_b).amax(dim = (-2, -1)).clamp_min(0.0)
++        phi = chart_b + e / (1.0 + rho)[:, None, None]
++        gamma = torch.sigmoid(self.res_eta.float())
++        h_res = (1.0 - gamma) * eye + gamma * phi
++        return h_pre, h_post, h_res
++
++    def mix_norm(self, streams: torch.Tensor, params: dict, norm):
++        """TransformerBlock hyperconnection protocol: return (post, comb, collapsed, normed)."""
++        hc_flush(params)
++        b, s, n, d = streams.shape
++        h_pre, h_post, h_res = self.route(streams)
++        sf = streams.float().reshape(b * s, n, d)
++        collapsed = torch.einsum("bn,bnc->bc", h_pre, sf).reshape(b, s, d)
++        return h_post.view(b, s, n), h_res.view(b, s, n, n), collapsed, False
++
++    def apply_(
++        self,
++        x: torch.Tensor,
++        y: torch.Tensor,
++        post: torch.Tensor,
++        comb: torch.Tensor,
++        params: dict,
++    ) -> torch.Tensor:
++        """
++        Residual update: x <- h_res @ x + h_post (x) y.
++        Note: ext.hc_apply computes comb^T @ x + post (x) y, so we pass h_res.transpose(-1, -2).
++        Never mutates `x` in place during quantization capture/advance passes.
++        """
++        hc_flush(params)
++        b, s, H, D = x.shape
++        converting = "quant_preserve" in params or "capture" in params
++        if (
++            x.is_cuda and H == 4 and x.dtype == torch.float and x.is_contiguous() and D % 4 == 0
++            and y.dtype in (torch.float, torch.half) and y.is_contiguous()
++            and post.dtype == torch.float and post.is_contiguous()
++            and comb.dtype == torch.float
++        ):
++            if converting:
++                x = x.clone()
++            R = b * s
++            comb_t = comb.transpose(-1, -2).contiguous()
++            ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb_t.view(R, H, H), None, None)
++            return x
++        mixed = torch.einsum("bsij,bsjc->bsic", comb.float(), x.float())
++        return (mixed + post.float().unsqueeze(-1) * y.float().unsqueeze(2)).to(x.dtype)
++
++
++class MeanReduceStreams(Module):
++    """Collapse [B, T, n, C] residual streams to [B, T, C] via fp32 mean across streams."""
++
++    def __init__(self, config: Config | None, key: str, out_dtype: torch.dtype | None = torch.float):
++        super().__init__(config = config, key = key, qmap = None)
++        self.out_dtype = out_dtype
++
++    @override
++    def optimizer_targets(self):
++        return []
++
++    @override
++    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
++        hc_flush(params)
++        y = x.float().mean(dim = 2)
++        return to2(y, out_dtype, self.out_dtype)
++
++
++class RaonPerLayerInputs(Module):
++    """
++    Model-level Per-Layer Embedding (PLE v2):
++        per_layer = (projection_norm(embedding_projection(inputs_embeds)) + sqrt(d) * table[input_ids]) / sqrt(2)
++
++    Lives right after Embedding in Raon1NanoModel.modules: passes `inputs_embeds` straight
++    through to ExpandStreams while publishing `params["raon_per_layer"]` for all 24 layers.
++    During layer-by-layer quantization, stays loaded (retain_during_quant=True) and serves
++    `compute_layer(layer_idx, input_ids, params)` on demand so `quant_preserve` uses 0 extra RAM.
++    """
++
++    def __init__(
++        self,
++        config: Config | None,
++        key: str,
++        vocab_size: int,
++        hidden_size: int,
++        num_layers: int,
++        ple_dim: int,
++        rms_norm_eps: float,
++        embed_source: Embedding | None = None,
++        qmap: str | None = "block.ple",
++        select_hq_bits: int = 2,
++    ):
++        super().__init__(config = config, key = key, qmap = None)
++        self.vocab_size = vocab_size
++        self.hidden_size = hidden_size
++        self.num_layers = num_layers
++        self.ple_dim = ple_dim
++        self.rms_norm_eps = rms_norm_eps
++        self.embed_source = embed_source
++        self._table_scale = math.sqrt(ple_dim)
++        self._inv_sqrt2 = 1.0 / math.sqrt(2.0)
++
++        self.table = Embedding(
++            config = config,
++            key = f"{key}.table",
++            vocab_size = vocab_size,
++            hidden_size = num_layers * ple_dim,
++            out_dtype = torch.half,
++            allow_table = True,
++        )
++        # Marker consumed by convert_model.py to apply --ple_embed_bits independently of --embed_bits
++        self.table.is_ple_table = True
++        self.register_submodule(self.table)
++
++        self.embedding_projection = Linear(
++            config = config,
++            key = f"{key}.embedding_projection",
++            in_features = hidden_size,
++            out_features = num_layers * ple_dim,
++            qmap = qmap,
++            out_dtype = torch.half,
++            select_hq_bits = select_hq_bits,
++        )
++        self.register_submodule(self.embedding_projection)
++
++        self.projection_norm = RMSNorm(
++            config = config,
++            key = f"{key}.projection_norm",
++            rms_norm_eps = rms_norm_eps,
++            out_dtype = torch.half,
++        )
++        self.register_submodule(self.projection_norm)
++
++        self.caps.update({
++            "retain_during_quant": True,
++        })
++
++    @override
++    def optimizer_targets(self):
++        return [self.embedding_projection.optimizer_targets()]
++
++    @override
++    def load(self, device: torch.device, **kwargs):
++        self.device = device
++        # Keep unquantized BF16 PLE table (3.05 GiB) in host RAM by default unless EXL3_RAON_PLE_GPU=1;
++        # quantized trellis tables always load through RowTable (host RAM) + GPU decode signs (~12 KiB).
++        ple_gpu = os.environ.get("EXL3_RAON_PLE_GPU", "0") == "1"
++        has_trellis = self.config is not None and self.config.stc.has_tensor(self.table.key + ".trellis")
++        table_device = device if (has_trellis or ple_gpu) else torch.device("cpu")
++        self.table.load(table_device, **kwargs)
++        self.embedding_projection.load(device, **kwargs)
++        self.projection_norm.load(device, **kwargs)
++
++    @override
++    def unload(self):
++        self.table.unload()
++        self.embedding_projection.unload()
++        self.projection_norm.unload()
++        self.device = None
++
++    @override
++    def get_tensors(self):
++        # All tensors belong to submodules (table, embedding_projection, projection_norm).
++        return {}
++
++    def _norm_ple(self, x: torch.Tensor, params: dict) -> torch.Tensor:
++        if x.is_cuda:
++            return self.projection_norm.forward(x, params, out_dtype = torch.float)
++        # CPU path for unit / parity tests
++        xf = x.float()
++        var = xf.pow(2).mean(dim = -1, keepdim = True) + self.rms_norm_eps
++        return xf * torch.rsqrt(var) * self.projection_norm.weight.float()
++
++    def _compute_all(self, input_ids: torch.Tensor, inputs_embeds: torch.Tensor, params: dict) -> torch.Tensor:
++        bsz, seqlen, _ = inputs_embeds.shape
++        x_in = inputs_embeds.half() if inputs_embeds.dtype != torch.half and inputs_embeds.is_cuda else inputs_embeds
++        if x_in.is_cuda:
++            proj = self.embedding_projection.forward(x_in, params)
++        else:
++            w = self.embedding_projection.inner.get_weight_tensor()
++            proj = torch.matmul(x_in.to(w.dtype), w)
++        proj = self._norm_ple(proj.view(bsz, seqlen, self.num_layers, self.ple_dim), params)
++
++        tbl_ids = input_ids.to(self.table.device) if (
++            self.table.device is not None and not isinstance(self.table.embedding, object.__class__)
++            and hasattr(self.table.embedding, "weight")
++        ) else input_ids
++        rows = self.table.forward(tbl_ids, {}, out_dtype = torch.float)
++        rows = rows.to(proj.device).view(bsz, seqlen, self.num_layers, self.ple_dim) * self._table_scale
++        return ((proj + rows) * self._inv_sqrt2).to(torch.half)
++
++    def compute_layer(self, layer_idx: int, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
++        """
++        Compute layer `layer_idx`'s [B, T, ple_dim] PLE tensor on demand from `input_ids`
++        (used during layer-by-layer quantization so we never buffer [250, 2048, 24, 256] in RAM).
++        """
++        assert self.embed_source is not None, "RaonPerLayerInputs.compute_layer requires embed_source"
++        emb = self.embed_source.forward(input_ids, {}, out_dtype = torch.half)
++        emb = emb.to(self.device)
++        all_ple = self._compute_all(input_ids, emb, params)
++        return all_ple[:, :, layer_idx].contiguous()
++
++    @override
++    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
++        input_ids = params.get("input_ids")
++        assert input_ids is not None, "RaonPerLayerInputs requires params['input_ids']"
++        # During quantization capture/advance of this module, still execute embedding_projection
++        # so its Hessian is captured, without persisting the huge 24-layer PLE tensor across steps.
++        per_layer = self._compute_all(input_ids, x, params)
++        if "capture" not in params and "quant_preserve" not in params:
++            params["raon_per_layer"] = per_layer
++        return to2(x, out_dtype, x.dtype)
++
++
++class RaonPerLayerInputGate(Module):
++    """
++    Layer-level PLE v2 gate applied after the MLP RaonMHC site:
++        hidden = stream.float().mean(dim=2)
++        gated = gelu_tanh(gate(hidden)) * layer_input
++        delta = output_norm(projection(gated))
++        stream = stream + delta.unsqueeze(2)
++    """
++
++    def __init__(
++        self,
++        config: Config | None,
++        key: str,
++        hidden_size: int,
++        ple_dim: int,
++        rms_norm_eps: float,
++        qmap: str | None = "block.ple",
++        select_hq_bits: int = 2,
++    ):
++        super().__init__(config = config, key = key, qmap = None)
++        self.hidden_size = hidden_size
++        self.ple_dim = ple_dim
++        self.rms_norm_eps = rms_norm_eps
++
++        self.gate = Linear(
++            config = config,
++            key = f"{key}.gate",
++            in_features = hidden_size,
++            out_features = ple_dim,
++            qmap = qmap,
++            out_dtype = torch.float,
++            select_hq_bits = select_hq_bits,
++        )
++        self.projection = Linear(
++            config = config,
++            key = f"{key}.projection",
++            in_features = ple_dim,
++            out_features = hidden_size,
++            qmap = qmap,
++            out_dtype = torch.half,
++            select_hq_bits = select_hq_bits,
++        )
++        self.output_norm = RMSNorm(
++            config = config,
++            key = f"{key}.output_norm",
++            rms_norm_eps = rms_norm_eps,
++            out_dtype = torch.float,
++        )
++        self.register_submodule(self.gate)
++        self.register_submodule(self.projection)
++        self.register_submodule(self.output_norm)
++
++    @override
++    def optimizer_targets(self):
++        return [self.gate.optimizer_targets(), self.projection.optimizer_targets()]
++
++    @override
++    def forward(
++        self,
++        stream: torch.Tensor,
++        params: dict,
++        layer_input: torch.Tensor | None = None,
++        out_dtype: torch.dtype | None = None,
++    ) -> torch.Tensor:
++        assert layer_input is not None, "RaonPerLayerInputGate requires layer_input"
++        hc_flush(params)
++        hidden = stream.float().mean(dim = 2)
++        if stream.is_cuda:
++            g = self.gate.forward(hidden.half(), params).float()
++            gated = (F.gelu(g, approximate = "tanh") * layer_input.float()).half()
++            proj = self.projection.forward(gated, params)
++            delta = self.output_norm.forward(proj, params, out_dtype = torch.float)
++        else:
++            gw = self.gate.inner.get_weight_tensor()
++            g = torch.matmul(hidden.to(gw.dtype), gw).float()
++            gated = F.gelu(g, approximate = "tanh") * layer_input.float()
++            pw = self.projection.inner.get_weight_tensor()
++            proj = torch.matmul(gated.to(pw.dtype), pw).float()
++            var = proj.pow(2).mean(dim = -1, keepdim = True) + self.rms_norm_eps
++            delta = proj * torch.rsqrt(var) * self.output_norm.weight.float()
++        out = stream.float() + delta.unsqueeze(2)
++        return to2(out, out_dtype, stream.dtype)
++
++
++class Raon1NanoBlock(TransformerBlock):
++    """
++    Raon-1-nano decoder block: TransformerBlock (with RaonMHC sites for attn and MLP) followed
++    by RaonPerLayerInputGate consuming layer `layer_idx`'s PLE vector.
++    """
++
++    def __init__(
++        self,
++        *args,
++        per_layer_input_gate: RaonPerLayerInputGate | None = None,
++        ple_source: RaonPerLayerInputs | None = None,
++        **kwargs,
++    ):
++        super().__init__(*args, **kwargs)
++        self.per_layer_input_gate = per_layer_input_gate
++        self.ple_source = ple_source
++        if self.per_layer_input_gate is not None:
++            self.register_submodule(self.per_layer_input_gate)
++
++    @override
++    def optimizer_targets(self):
++        targets = super().optimizer_targets()
++        if self.per_layer_input_gate is not None:
++            targets.append(self.per_layer_input_gate.optimizer_targets())
++        return targets
++
++    @override
++    def forward(
++        self,
++        x: torch.Tensor,
++        params: dict,
++        out_dtype: torch.dtype | None = None,
++    ) -> torch.Tensor:
++        x = super().forward(x, params, out_dtype = None)
++        if self.per_layer_input_gate is not None and not params.get("prefill"):
++            ple_all = params.get("raon_per_layer")
++            if ple_all is not None:
++                layer_ple = ple_all[:, :, self.layer_idx].to(x.device)
++            else:
++                assert self.ple_source is not None and "input_ids" in params, \
++                    "Raon1NanoBlock requires params['raon_per_layer'] or ple_source + input_ids"
++                layer_ple = self.ple_source.compute_layer(self.layer_idx, params["input_ids"], params).to(x.device)
++            x = self.per_layer_input_gate.forward(x, params, layer_input = layer_ple)
++        return to2(x, out_dtype, self.out_dtype)
+diff --git a/exllamav3/modules/gated_delta_net.py b/exllamav3/modules/gated_delta_net.py
+index 3ca7218..8c302a9 100644
+--- a/exllamav3/modules/gated_delta_net.py
++++ b/exllamav3/modules/gated_delta_net.py
+@@ -559,6 +559,8 @@ class GatedDeltaNet(Module):
+         key_g_b: str | None = None,
+         key_f: str | None = None,
+         key_g: str | None = None,
++        key_rda_w: str | None = None,
++        f_rank: int | None = None,
+         gate_lower_bound: float | None = None,
+         key_norm: str | None = None,
+         key_o: str | None = None,
+@@ -570,12 +572,14 @@ class GatedDeltaNet(Module):
+         z_proj: Linear | None = None,
+         b_proj: Linear | None = None,
+         a_proj: Linear | None = None,
++        rda_w_proj: Linear | None = None,
+         norm: GatedRMSNorm | None = None,
+         o_proj: Linear | None = None,
+         f_a_proj: Linear | None = None,
+         f_b_proj: Linear | None = None,
+         g_a_proj: Linear | None = None,
+         g_b_proj: Linear | None = None,
++        g_proj: Linear | None = None,
+         qmap: str | None = None,
+         out_dtype: torch.dtype | None = None,
+         select_hq_bits: int = 0,
+@@ -606,26 +610,35 @@ class GatedDeltaNet(Module):
+         # KDA mode (GLM5.3/Kimi linear attention): per-k-channel decay from a low-rank forget
+         # gate (f_a/f_b + per-channel dt_bias + per-head A_log, "safe gate" when
+         # gate_lower_bound is set), a low-rank sigmoid output gate (g_a/g_b) in place of z,
+-        # and in-kernel q/k l2norm. Shares the conv, projections, cache and rewind machinery
++        # and in-kernel q/k l2norm. Shares the conv, projections, cache and rewind machinery.
+         # Direct form (Ling 3.x, no_kda_lora): full-rank forget- and output-gate projections
+-        # (key_f/key_g), quantized like the other projections
+-        self.kda = key_f_a is not None or key_f is not None
+-        self.kda_direct = key_f is not None
++        # (key_f/key_g), quantized like the other projections.
++        # Hybrid RDA form (Raon-1-nano): low-rank forget gate (f_a/f_b) + full-rank output gate
++        # (key_g) + independent write/erase gate delta (key_rda_w).
++        self.kda_direct_f = key_f is not None
++        self.kda_direct_g = key_g is not None or g_proj is not None
++        self.kda_direct = self.kda_direct_f or self.kda_direct_g
++        self.kda = key_f_a is not None or key_f is not None or f_a_proj is not None
++        self.f_rank = f_rank if f_rank is not None else k_head_dim
+         self.gate_lower_bound = gate_lower_bound
+         self.key_f_a = key_f_a
+         self.key_f_b = key_f_b
+         self.key_g_a = key_g_a
+         self.key_g_b = key_g_b
++        self.key_g = key_g
++        self.key_rda_w = key_rda_w
+ 
+         if self.num_k_heads == 0:
+             return
+ 
+-        if self.kda_direct:
+-            assert key_g and not (key_f_a or key_f_b or key_g_a or key_g_b), \
+-                "Direct KDA gates take key_f and key_g alone"
++        if self.kda_direct_f:
++            assert self.kda_direct_g and not (key_f_a or key_f_b or key_g_a or key_g_b), \
++                "Direct KDA forget gate requires key_g and excludes low-rank f/g keys"
+         elif self.kda:
+-            assert key_f_b and key_g_a and key_g_b, \
+-                "KDA mode requires key_f_a, key_f_b, key_g_a and key_g_b"
++            assert (key_f_b or f_b_proj is not None), \
++                "KDA mode requires key_f_a and key_f_b (or prebuilt f_a_proj/f_b_proj)"
++            assert self.kda_direct_g or (key_g_a and key_g_b) or (g_a_proj is not None and g_b_proj is not None), \
++                "KDA mode requires either key_g or key_g_a/key_g_b"
+             assert (key_b or b_proj is not None) and not key_a, \
+                 "KDA mode takes key_b for beta; decay comes from the f projections"
+             assert num_k_heads == num_v_heads and k_head_dim == v_head_dim, \
+@@ -718,33 +731,51 @@ class GatedDeltaNet(Module):
+             self.a_proj = None
+             self.ba_proj = None
+ 
+-        # KDA low-rank forget-gate and output-gate projections. Kept in fp16 (qmap = None):
+-        # the reference fp8 checkpoints exclude them from quantization, which is a strong
+-        # sensitivity signal
++        # Raon Delta Attention independent write-gate delta (rda_w_proj): kept unquantized (tiny,
++        # H x hidden), realized as a post-conv fp32 scale on v: exp(logsigmoid(b+w) - logsigmoid(b)).
++        if rda_w_proj is not None:
++            self.rda_w_proj = rda_w_proj
++            self.register_submodule(self.rda_w_proj)
++        elif key_rda_w is not None:
++            self.rda_w_proj = Linear(config, f"{key}.{key_rda_w}", hidden_size, self.num_v_heads, qmap = None, out_dtype = torch.float, pad_to = 1)
++            self.register_submodule(self.rda_w_proj)
++        else:
++            self.rda_w_proj = None
++
++        # KDA forget-gate and output-gate projections. Low-rank pairs stay fp16 (qmap = None);
++        # full-rank projections (key_f / key_g) quantize alongside the other layer projections.
+         self.f_proj = self.g_proj = None
+-        if self.kda_direct:
++        self.f_a_proj = self.f_b_proj = self.g_a_proj = self.g_b_proj = None
++        if self.kda_direct_f:
+             self.f_proj = Linear(config, f"{key}.{key_f}", hidden_size, self.k_dim, qmap = qmap, out_dtype = torch.float, select_hq_bits = select_hq_bits)
+-            self.g_proj = Linear(config, f"{key}.{key_g}", hidden_size, self.v_dim, qmap = qmap, out_dtype = torch.float, select_hq_bits = select_hq_bits)
+             self.register_submodule(self.f_proj)
+-            self.register_submodule(self.g_proj)
+-            self.f_a_proj = self.f_b_proj = self.g_a_proj = self.g_b_proj = None
+         elif self.kda and f_a_proj is not None:
+-            # Prebuilt (TP import)
+             self.f_a_proj = f_a_proj
+             self.f_b_proj = f_b_proj
++            self.register_submodule(self.f_a_proj)
++            self.register_submodule(self.f_b_proj)
++        elif self.kda:
++            self.f_a_proj = Linear(config, f"{key}.{key_f_a}", hidden_size, self.f_rank, qmap = None, out_dtype = torch.float, pad_to = 1)
++            self.f_b_proj = Linear(config, f"{key}.{key_f_b}", self.f_rank, self.k_dim, qmap = None, out_dtype = torch.float, pad_to = 1)
++            self.register_submodule(self.f_a_proj)
++            self.register_submodule(self.f_b_proj)
++
++        if self.kda_direct_g:
++            if g_proj is not None:
++                self.g_proj = g_proj
++            else:
++                self.g_proj = Linear(config, f"{key}.{key_g}", hidden_size, self.v_dim, qmap = qmap + ".input" if qmap else None, out_dtype = torch.float, select_hq_bits = select_hq_bits)
++            self.register_submodule(self.g_proj)
++        elif self.kda and g_a_proj is not None:
+             self.g_a_proj = g_a_proj
+             self.g_b_proj = g_b_proj
+-            for m in (self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj):
+-                self.register_submodule(m)
++            self.register_submodule(self.g_a_proj)
++            self.register_submodule(self.g_b_proj)
+         elif self.kda:
+-            self.f_a_proj = Linear(config, f"{key}.{key_f_a}", hidden_size, self.k_head_dim, qmap = None, out_dtype = torch.float, pad_to = 1)
+-            self.f_b_proj = Linear(config, f"{key}.{key_f_b}", self.k_head_dim, self.k_dim, qmap = None, out_dtype = torch.float, pad_to = 1)
+             self.g_a_proj = Linear(config, f"{key}.{key_g_a}", hidden_size, self.v_head_dim, qmap = None, out_dtype = torch.float, pad_to = 1)
+             self.g_b_proj = Linear(config, f"{key}.{key_g_b}", self.v_head_dim, self.v_dim, qmap = None, out_dtype = torch.float, pad_to = 1)
+-            for m in (self.f_a_proj, self.f_b_proj, self.g_a_proj, self.g_b_proj):
+-                self.register_submodule(m)
+-        else:
+-            self.f_a_proj = self.f_b_proj = self.g_a_proj = self.g_b_proj = None
++            self.register_submodule(self.g_a_proj)
++            self.register_submodule(self.g_b_proj)
+ 
+         if o_proj:
+             self.o_proj = o_proj
+@@ -836,8 +867,9 @@ class GatedDeltaNet(Module):
+             targets.append(self.qkv_proj.optimizer_targets())
+         if self.z_proj is not None:
+             targets.append(self.z_proj.optimizer_targets())
+-        if self.kda_direct:
++        if self.f_proj is not None:
+             targets.append(self.f_proj.optimizer_targets())
++        if self.g_proj is not None:
+             targets.append(self.g_proj.optimizer_targets())
+         targets.append(self.o_proj.optimizer_targets())
+         return [targets]
+@@ -897,6 +929,8 @@ class GatedDeltaNet(Module):
+                 self.conv1d_k_weight,
+                 self.conv1d_v_weight,
+             ], dim = 0)
++            if self.conv1d_weight.dim() == 2:
++                self.conv1d_weight = self.conv1d_weight.unsqueeze(1)
+             self.conv1d_q_weight = None
+             self.conv1d_k_weight = None
+             self.conv1d_v_weight = None
+@@ -976,6 +1010,7 @@ class GatedDeltaNet(Module):
+ 
+         is_quantized_kda = (
+             _bc_gdn_enable and device != torch.device("cpu") and self.kda and
++            self.rda_w_proj is None and self.g_proj is None and self.f_proj is None and
+             self.qkv_proj is not None and self.qkv_proj.quant_type == "exl3" and
+             self.o_proj is not None and self.o_proj.quant_type == "exl3" and
+             all(p is not None and p.quant_type == "fp16" for p in
+@@ -1251,6 +1286,8 @@ class GatedDeltaNet(Module):
+                 self.conv1d_k_weight,
+                 self.conv1d_v_weight,
+             ], dim = 0)
++            if self.conv1d_weight.dim() == 2:
++                self.conv1d_weight = self.conv1d_weight.unsqueeze(1)
+             self.conv1d_q_weight = None
+             self.conv1d_k_weight = None
+             self.conv1d_v_weight = None
+@@ -1421,6 +1458,7 @@ class GatedDeltaNet(Module):
+         # while Qwen3-Next uses fused projections. The fused C++ helper expects the
+         # packed layout used by fused projections; applying it to split qkv tensors
+         # causes incorrect head ordering and broken generations.
++        rda_ratio = None
+         if self.qkvz_proj is not None and self.ba_proj is not None:
+             qkvz = self.qkvz_proj.forward(x, params)
+             ba = self.ba_proj.forward(x, params)
+@@ -1448,22 +1486,29 @@ class GatedDeltaNet(Module):
+                 mixed_qkv = qkv.transpose(1, 2).to(torch.bfloat16).contiguous()
+             del qkv
+ 
+-            # Low-rank sigmoid output gate stands in for z (applied by the gated norm)
++            # Sigmoid output gate stands in for z (applied by the gated norm)
+             # (z stays fp32: the gated norm takes a bf16 or fp32 gate, not fp16)
+-            if self.kda_direct:
++            if self.kda_direct_g:
+                 z = self.g_proj.forward(x, params).view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
+             else:
+                 z = self.g_b_proj.forward(self.g_a_proj.forward(x, params, out_dtype = torch.half), params) \
+                     .view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
+ 
+             # beta_scale multiplies after the sigmoid, as in the kernels and the reference (beta in [0, 2] for
+-            # negative eigenvalues)
+-            beta_k = (torch.sigmoid(self.b_proj.forward(x, params, out_dtype = _gate_dtype).float()) * self.beta_scale) \
+-                .to(torch.bfloat16)
+-
+-            # Per-k-channel log decay from the low-rank forget gate: "safe gate" form when a
+-            # lower bound is configured, else softplus (per the Kimi/GLM5.3 reference)
+-            if self.kda_direct:
++            # negative eigenvalues). When rda_w_proj is present (Raon Delta Attention), the independent write
++            # gate sigmoid(b + w) vs erase gate sigmoid(b) is realized as a post-conv fp32 value scale
++            # ratio = exp(logsigmoid(b + w) - logsigmoid(b)).
++            beta_raw = self.b_proj.forward(x, params, out_dtype = _gate_dtype).float()
++            beta_k = (torch.sigmoid(beta_raw) * self.beta_scale).to(torch.bfloat16)
++            if self.rda_w_proj is not None:
++                rda_delta = self.rda_w_proj.forward(x, params, out_dtype = _gate_dtype).float()
++                rda_ratio = torch.exp(F.logsigmoid(beta_raw + rda_delta) - F.logsigmoid(beta_raw))
++                del rda_delta
++            del beta_raw
++
++            # Per-k-channel log decay from the forget gate: "safe gate" form when a
++            # lower bound is configured, else softplus (per the Kimi/GLM5.3/Raon reference)
++            if self.kda_direct_f:
+                 f = self.f_proj.forward(x, params, out_dtype = _gate_dtype)
+             else:
+                 f = self.f_b_proj.forward(self.f_a_proj.forward(x, params, out_dtype = torch.half), params,
+@@ -1524,6 +1569,12 @@ class GatedDeltaNet(Module):
+             token_major = conv_token_major,
+             incremental = bool(spec_step),
+         )
++        # RDA independent write/erase gate: apply ratio to post-conv v BEFORE staging for
++        # speculative rewind so batched_scan_replay reproduces the exact RDA update.
++        if rda_ratio is not None:
++            v_slice = mixed_qkv[..., 2 * self.k_dim:].view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
++            v_slice.copy_((v_slice.float() * rda_ratio.unsqueeze(-1)).to(v_slice.dtype))
++            del rda_ratio
+         if save_history:
+             mixed_qkv = staged_conv.copy_(mixed_qkv)
+ 

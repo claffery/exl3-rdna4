@@ -71,16 +71,47 @@ def _get_ring(signature: tuple) -> _StagingRing:
         return ring
 
 
+def _try_decompress_on_target_device(state, dst_state):
+    """Transfer compressed int8/fp8 payload to GPU and decompress on-device (~4 ms vs ~450 ms CPU).
+
+    Returns a decompressed tensor on ``dst_state.device`` when both ``state`` is a
+    torch-backed ``CompressedGDNTensor`` and ``dst_state`` resides on a CUDA/HIP device,
+    otherwise returns ``None`` so callers fall back to CPU decompression.
+    """
+    if not isinstance(state, CompressedGDNTensor):
+        return None
+    dst_dev = getattr(dst_state, "device", None)
+    if getattr(dst_dev, "type", None) != "cuda":
+        return None
+    data = getattr(state, "data", None)
+    if not hasattr(data, "to"):
+        return None
+    scales = getattr(state, "scales", None)
+    gpu_packed = CompressedGDNTensor(
+        data=data.to(dst_dev, non_blocking=True),
+        scales=scales.to(dst_dev, non_blocking=True) if (scales is not None and hasattr(scales, "to")) else scales,
+        shape=state.shape,
+        dtype=state.dtype,
+        orig_itemsize=state.orig_itemsize,
+        mode=state.mode,
+        backend=state.backend,
+        axis=state.axis,
+    )
+    return decompress_recurrent_state(gpu_packed)
+
+
 def _upload_blocking(layers, stashed, slot, parity, stream) -> None:
     """Original blocking-call path preserving pooled host buffer lifetime."""
     row = 2 * slot + parity
     try:
         for key, layer in layers:
             state, conv = stashed[key]
+            dst_state = layer.recurrent_state[row:row + 1]
             if isinstance(state, CompressedGDNTensor):
-                state = decompress_recurrent_state(state)
+                gpu_recon = _try_decompress_on_target_device(state, dst_state)
+                state = gpu_recon if gpu_recon is not None else decompress_recurrent_state(state)
             width = layer.module.conv_kernel_size
-            layer.recurrent_state[row:row + 1].copy_(state, non_blocking=True)
+            dst_state.copy_(state, non_blocking=True)
             layer.conv_state[slot, :, :width].copy_(conv, non_blocking=True)
     finally:
         stream.synchronize()
@@ -91,20 +122,37 @@ def upload(layers, stashed, slot, parity, stream):
 
     When EXL3_GDN_ASYNC_FENCE=1 (default), copies stashed HostPool tensors into a
     2-slot pinned host staging ring, enqueues async H2D copies, and records a CUDA
-    event without synchronizing compute_stream. Falls back to blocking sync when
-    EXL3_GDN_ASYNC_FENCE=0 or on any shape/dtype/device mismatch.
+    event without synchronizing compute_stream. When ``stashed`` contains
+    torch-backed ``CompressedGDNTensor`` entries targeting CUDA/HIP, transfers the
+    2x-smaller compressed payload over PCIe and decompresses directly on GPU (~4 ms
+    vs ~450 ms on CPU). Falls back to blocking sync when EXL3_GDN_ASYNC_FENCE=0 or
+    on any shape/dtype/device mismatch.
     """
     if not _async_fence_enabled() or not layers:
         _upload_blocking(layers, stashed, slot, parity, stream)
         return
 
     row = 2 * slot + parity
-    sig_parts = []
-    pairs = []
+    # Fast path for compressed checkpoints targeting GPU: transfer compact int8/fp8
+    # payload over PCIe and decompress directly on-device rather than decompressing on CPU.
+    has_gpu_compressed = False
     for key, layer in layers:
         if key not in stashed:
             _upload_blocking(layers, stashed, slot, parity, stream)
             return
+        state, _ = stashed[key]
+        if isinstance(state, CompressedGDNTensor):
+            dst_state = layer.recurrent_state[row:row + 1]
+            if getattr(getattr(dst_state, "device", None), "type", None) == "cuda" and hasattr(state.data, "to"):
+                has_gpu_compressed = True
+                break
+    if has_gpu_compressed:
+        _upload_blocking(layers, stashed, slot, parity, stream)
+        return
+
+    sig_parts = []
+    pairs = []
+    for key, layer in layers:
         state, conv = stashed[key]
         if isinstance(state, CompressedGDNTensor):
             state = decompress_recurrent_state(state)

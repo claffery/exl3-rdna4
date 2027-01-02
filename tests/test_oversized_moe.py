@@ -324,6 +324,35 @@ class VisionVRAMAndIntegrationTests(unittest.TestCase):
         self.assertEqual(pq4.env_overrides()["EXL3_MOE_OFFLOAD"], "1")
         self.assertGreaterEqual(pq4.max_agent_slots, pq4.max_batch)
 
+    def test_inspect_safetensors_separates_ple_and_vision_weights(self) -> None:
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+        from exl3_rdna4.oversized_moe import inspect_safetensors_model_spec
+
+        mib = 1 << 20
+        hdr = {
+            "model.layers.0.mlp.experts.0.up.trellis": {"dtype": "I16", "shape": [1], "data_offsets": [0, 2 * mib]},
+            "model.layers.0.mlp.experts.1.up.trellis": {"dtype": "I16", "shape": [1], "data_offsets": [2 * mib, 4 * mib]},
+            "model.layers.1.mlp.experts.0.up.trellis": {"dtype": "I16", "shape": [1], "data_offsets": [4 * mib, 6 * mib]},
+            "model.layers.1.mlp.experts.1.up.trellis": {"dtype": "I16", "shape": [1], "data_offsets": [6 * mib, 8 * mib]},
+            "model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight": {"dtype": "U8", "shape": [1], "data_offsets": [8 * mib, 108 * mib]},
+            "model.visual.blocks.0.attn.weight": {"dtype": "F16", "shape": [1], "data_offsets": [108 * mib, 128 * mib]},
+            "model.layers.0.self_attn.q_proj.trellis": {"dtype": "I16", "shape": [1], "data_offsets": [128 * mib, 138 * mib]},
+        }
+        hdr_bytes = json.dumps(hdr).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "model-00001.safetensors"
+            sf.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes)
+            spec = inspect_safetensors_model_spec(td)
+        self.assertEqual(spec.total_layers, 2)
+        self.assertEqual(spec.num_experts, 2)
+        self.assertEqual(spec.expert_bytes_hot, 2 * mib)
+        self.assertAlmostEqual(spec.ple_ram_mib, 100.0, places=2)
+        self.assertAlmostEqual(spec.vision_encoder_mib, 20.0, places=2)
+        self.assertAlmostEqual(spec.non_expert_weight_mib, 10.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -299,6 +299,54 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(found_flag, "server.py must register --gdn-ckpt-compress CLI argument")
         self.assertIn('"gdn_compress": get_compression_stats()', src)
 
+    def test_upload_decompresses_compressed_tensor_on_cuda_target(self):
+        from unittest.mock import patch
+        from exl3_rdna4.gdn_restore import _try_decompress_on_target_device
+
+        moves = []
+
+        class _FakeTensor:
+            def __init__(self, arr, dev_type="cpu"):
+                self.arr = arr
+                self.device = SimpleNamespace(type=dev_type)
+                self.shape = arr.shape
+                self.dtype = arr.dtype
+
+            def to(self, dev, non_blocking=False):
+                moves.append((dev.type, non_blocking))
+                return _FakeTensor(self.arr.copy(), dev_type=dev.type)
+
+            def detach(self):
+                return self
+
+            def numel(self):
+                return int(self.arr.size)
+
+            def element_size(self):
+                return int(self.arr.itemsize)
+
+        dst = SimpleNamespace(device=SimpleNamespace(type="cuda"))
+        raw = np.ones((1, 4, 8, 8), dtype=np.float32)
+        packed_np = compress_recurrent_state(raw, mode="int8_per_channel")
+        gpu_candidate = CompressedGDNTensor(
+            data=_FakeTensor(packed_np.data, "cpu"),
+            scales=_FakeTensor(packed_np.scales, "cpu"),
+            shape=packed_np.shape,
+            dtype=packed_np.dtype,
+            orig_itemsize=packed_np.orig_itemsize,
+            mode=packed_np.mode,
+            backend="numpy",
+            axis=packed_np.axis,
+        )
+        # Verify _try_decompress_on_target_device moves payload & scales to cuda with non_blocking=True
+        with patch("exl3_rdna4.gdn_restore.decompress_recurrent_state", return_value="GPU_RECON") as mock_dec:
+            res = _try_decompress_on_target_device(gpu_candidate, dst)
+        self.assertEqual(res, "GPU_RECON")
+        self.assertEqual(moves, [("cuda", True), ("cuda", True)])
+        moved_arg = mock_dec.call_args[0][0]
+        self.assertEqual(moved_arg.data.device.type, "cuda")
+        self.assertEqual(moved_arg.scales.device.type, "cuda")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,10 @@ expert tiers, and vision encoder VRAM budgeting.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import json
 import math
+from pathlib import Path
+import struct
 from typing import Any, Mapping, Sequence
 
 _MIB = float(1 << 20)
@@ -33,6 +36,7 @@ class MoEModelSpec:
     kv_bytes_per_token: float
     gdn_bytes_per_batch_slot: float = 0.0
     vision_encoder_mib: float = 0.0
+    ple_ram_mib: float = 0.0
     name: str = ""
 
     @property
@@ -624,3 +628,96 @@ class MixedPrecisionExpertTier:
             "hot_freq_coverage": round(hot_coverage, 4),
             "budget_utilization": round(utilization, 4),
         }
+
+
+def inspect_safetensors_model_spec(
+    model_dir: str | Path,
+    *,
+    top_k: int = 8,
+    kv_bytes_per_token: float = 4576.0,
+    gdn_bytes_per_batch_slot: float = 120.0 * _MIB,
+    ple_cpu_offloaded: bool = True,
+) -> MoEModelSpec:
+    """Inspect ``*.safetensors`` headers to derive an accurate ``MoEModelSpec``.
+
+    Separates routed MoE expert weights (``.experts.``), CPU-offloadable
+    Per-Layer Embedding / N-gram tables (``.ple.`` / ``ngram_embedding``),
+    vision encoder weights (``.visual.`` / ``vision_tower``), and GPU-resident
+    non-expert weights so PLE-bearing checkpoints (e.g. Qwen4 24GB EXL3) are not
+    misclassified as exceeding 16 GiB fixed VRAM.
+    """
+    root = Path(model_dir)
+    files = sorted(root.glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"No .safetensors files found in {root}")
+
+    expert_bytes = 0
+    ple_bytes = 0
+    vision_bytes = 0
+    non_expert_bytes = 0
+    layer_ids: set[int] = set()
+    layer_experts: dict[int, set[int]] = {}
+
+    for sf in files:
+        with sf.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                continue
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+        for key, meta in hdr.items():
+            if key == "__metadata__" or not isinstance(meta, dict):
+                continue
+            offs = meta.get("data_offsets")
+            if not offs or len(offs) != 2:
+                continue
+            sz = max(0, int(offs[1]) - int(offs[0]))
+            low = key.lower()
+            if ".ple." in low or "ngram_embedding" in low or "ple_embedding" in low:
+                ple_bytes += sz
+            elif ".visual." in low or "vision_tower" in low or "vision_model" in low:
+                vision_bytes += sz
+            elif ".experts." in low:
+                expert_bytes += sz
+                parts = key.split(".")
+                lid: int | None = None
+                eid: int | None = None
+                for i, tok in enumerate(parts):
+                    if tok == "layers" and i + 1 < len(parts) and parts[i + 1].isdigit():
+                        lid = int(parts[i + 1])
+                    elif tok == "experts" and i + 1 < len(parts) and parts[i + 1].isdigit():
+                        eid = int(parts[i + 1])
+                if lid is not None:
+                    layer_ids.add(lid)
+                    if eid is not None:
+                        layer_experts.setdefault(lid, set()).add(eid)
+            else:
+                non_expert_bytes += sz
+
+    if not ple_cpu_offloaded:
+        non_expert_bytes += ple_bytes
+
+    total_layers = max(1, len(layer_ids)) if layer_ids else 1
+    if layer_experts:
+        num_experts = max(len(s) for s in layer_experts.values())
+    else:
+        num_experts = 256 if expert_bytes > 0 else 1
+    per_expert = (
+        max(1, expert_bytes // max(1, total_layers * num_experts))
+        if expert_bytes > 0
+        else 1
+    )
+
+    return MoEModelSpec(
+        name=root.name,
+        total_layers=total_layers,
+        num_experts=num_experts,
+        top_k=int(top_k),
+        expert_bytes_hot=per_expert,
+        expert_bytes_cold=per_expert,
+        non_expert_weight_mib=round(non_expert_bytes / _MIB, 2),
+        kv_bytes_per_token=float(kv_bytes_per_token),
+        gdn_bytes_per_batch_slot=float(gdn_bytes_per_batch_slot),
+        vision_encoder_mib=round(vision_bytes / _MIB, 2),
+        ple_ram_mib=round(ple_bytes / _MIB, 2),
+    )

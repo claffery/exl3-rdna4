@@ -32,6 +32,7 @@ from .oversized_moe import (
     MoEModelSpec,
     OversizedPlan,
     estimate_vision_vram_mib,
+    inspect_safetensors_model_spec,
     plan_oversized_moe,
 )
 from .qsa_tuner import (
@@ -126,6 +127,7 @@ __all__ = [
     "MoEModelSpec",
     "OversizedPlan",
     "estimate_vision_vram_mib",
+    "inspect_safetensors_model_spec",
     "plan_oversized_moe",
     "ContinuousBatchEngine",
     "make_server",

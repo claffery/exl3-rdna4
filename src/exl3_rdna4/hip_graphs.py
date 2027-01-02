@@ -34,6 +34,7 @@ ENV_WARMUP = "EXL3_HIP_GRAPH_WARMUP"
 ENV_MAX_GRAPHS = "EXL3_HIP_GRAPH_MAX_GRAPHS"
 ENV_MOE_OFFLOAD = "EXL3_MOE_OFFLOAD"
 ENV_MOE_CPP_RESIDENCY = "EXL3_MOE_CPP_RESIDENCY"
+ENV_ALLOW_OFFLOAD = "EXL3_HIP_GRAPH_ALLOW_OFFLOAD"
 
 _TRUTHY = frozenset(("1", "true", "yes", "on"))
 
@@ -1685,21 +1686,7 @@ class ModelForwardHIPGraphHook:
             if eff_moe_offload is None
             else bool(eff_moe_offload)
         )
-        if eff_offload_on:
-            env_map = self.manager._env if self.manager._env is not None else os.environ
-            split_on = _env_truthy("EXL3_MOE_SPLIT_OVERLAP", default=True, env=env_map)
-            if split_on:
-                raw_cap = env_map.get("EXL3_HIP_GRAPH_OFFLOAD_MAX_BSZ", "1")
-                try:
-                    offload_max_bsz = int(str(raw_cap).strip())
-                except ValueError:
-                    offload_max_bsz = 1
-                if offload_max_bsz > 0 and bsz > offload_max_bsz:
-                    return GraphEligibility(
-                        False, f"moe_split_overlap_bsz_gt_{offload_max_bsz}"
-                    )
-
-        return check_decode_eligibility(
+        elig = check_decode_eligibility(
             num_rows=num_rows,
             max_bucket=self.manager.max_bucket,
             tp=bool(getattr(self.model, "loaded_tp", False)),
@@ -1718,6 +1705,32 @@ class ModelForwardHIPGraphHook:
             enabled=self.manager.enabled,
             env=self.manager._env,
         )
+        if not elig.eligible:
+            return elig
+
+        if eff_offload_on:
+            env_map = self.manager._env if self.manager._env is not None else os.environ
+            # On ROCm gfx1201, instantiating a private HIP graph pool alongside
+            # BC_MoEResidencyManager's hipHostRegisterMapped zero-copy slab consumes
+            # ~210 MiB VRAM and degrades KFD PCIe/compute scheduling across both
+            # decode and eager prefill. Keep HIP graphs enabled by default for
+            # resident models (EXL3_MOE_OFFLOAD=0, +73% 1s / +12% 4s) and require
+            # explicit opt-in via EXL3_HIP_GRAPH_ALLOW_OFFLOAD=1 under offload.
+            if not _env_truthy(ENV_ALLOW_OFFLOAD, default=False, env=env_map):
+                return GraphEligibility(False, "moe_offload_hip_graph_disabled_by_default")
+            split_on = _env_truthy("EXL3_MOE_SPLIT_OVERLAP", default=True, env=env_map)
+            if split_on:
+                raw_cap = env_map.get("EXL3_HIP_GRAPH_OFFLOAD_MAX_BSZ", "1")
+                try:
+                    offload_max_bsz = int(str(raw_cap).strip())
+                except ValueError:
+                    offload_max_bsz = 1
+                if offload_max_bsz > 0 and bsz > offload_max_bsz:
+                    return GraphEligibility(
+                        False, f"moe_split_overlap_bsz_gt_{offload_max_bsz}"
+                    )
+
+        return elig
 
     def _run_orig_eager(self, input_ids: Any, params: dict[str, Any] | None) -> Any:
         t0 = self.manager._clock()

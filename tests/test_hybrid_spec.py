@@ -857,6 +857,14 @@ class LiveHybridSpecHookTests(unittest.TestCase):
             self.assertEqual(gen.draft_max_rows, 8)
             self.assertEqual(gen.last_draft_window, 3)
             self.assertLessEqual(2 * (1 + gen.last_draft_window), 8)
+
+            # 2 concurrent jobs with mixed depths [4, 2]: uniform batch needs 2*(1+4)=10 > 8,
+            # so _compute_max_rows must pick high_cap=16 and keep draft_window=4 (no clipping to 3).
+            hook.controller._get_or_create(20).target_depth = 4
+            hook.controller._get_or_create(21).target_depth = 2
+            gen.iterate()
+            self.assertEqual(gen.draft_max_rows, 16)
+            self.assertEqual(gen.last_draft_window, 4)
             hook.detach()
 
     def test_zero_leak_cleanup_after_100_completed_jobs(self) -> None:

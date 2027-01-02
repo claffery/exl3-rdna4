@@ -1163,13 +1163,35 @@ class TestServerIntegration(unittest.TestCase):
             def stats(self):
                 return {"cpp_zero_sync": True, "pool_slots": 1536}
 
+        # Default under EXL3_MOE_OFFLOAD=1 cleanly declines capture to protect VRAM/KFD.
+        backend_def = _MockBackend()
+        mgr_def = HIPGraphDecodeManager(
+            enabled=True,
+            warmup_steps=0,
+            buckets=(1, 2, 4, 8, 12, 16),
+            backend=backend_def,
+            env={"EXL3_MOE_OFFLOAD": "1", "EXL3_MOE_CPP_RESIDENCY": "1", "EXL3_MOE_SPLIT_OVERLAP": "1"},
+        )
+        model_def = _FakeModel(qsa_threshold=None, cpu_embed=False)
+        hook_def = attach_hip_graphs_to_model(model_def, mgr_def, moe_residency=_FakeMoEResidency(), advance_fn=_fake_advance)
+        model_def.forward([[5]], _make_model_params(bsz=1, seqlen=10))
+        self.assertEqual(mgr_def.telemetry()["captures"], 0)
+        self.assertIn("moe_offload_hip_graph_disabled_by_default", mgr_def.telemetry()["fallback_reasons"])
+        hook_def.detach()
+
+        # Explicit EXL3_HIP_GRAPH_ALLOW_OFFLOAD=1 enables bsz=1 capture and caps bsz>1 under split overlap.
         backend = _MockBackend()
         mgr = HIPGraphDecodeManager(
             enabled=True,
             warmup_steps=0,
             buckets=(1, 2, 4, 8, 12, 16),
             backend=backend,
-            env={"EXL3_MOE_OFFLOAD": "1", "EXL3_MOE_CPP_RESIDENCY": "1", "EXL3_MOE_SPLIT_OVERLAP": "1"},
+            env={
+                "EXL3_MOE_OFFLOAD": "1",
+                "EXL3_MOE_CPP_RESIDENCY": "1",
+                "EXL3_MOE_SPLIT_OVERLAP": "1",
+                "EXL3_HIP_GRAPH_ALLOW_OFFLOAD": "1",
+            },
         )
         model = _FakeModel(qsa_threshold=None, cpu_embed=False)
         hook = attach_hip_graphs_to_model(model, mgr, moe_residency=_FakeMoEResidency(), advance_fn=_fake_advance)

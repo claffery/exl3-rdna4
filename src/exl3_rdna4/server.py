@@ -462,7 +462,11 @@ class ContinuousBatchEngine:
             or self._adaptive_per_stream_spec_enabled
         )
         self._per_stream_spec: PerStreamSpecController | None = (
-            PerStreamSpecController(base_depth=max(0, int(mtp)))
+            PerStreamSpecController(
+                base_depth=max(0, int(mtp)),
+                low_accept_threshold=0.18,
+                min_dwell_steps=5,
+            )
             if self._adaptive_per_stream_spec_enabled
             else None
         )

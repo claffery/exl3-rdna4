@@ -1027,7 +1027,11 @@ class LiveHybridSpecHook:
             return base
         low_cap = min(base, self.low_concurrency_cap)
         high_cap = min(base, self.high_concurrency_cap)
-        total_rows = sum(1 + d for d in depths)
+        # ExLlamaV3 runs a uniform draft window across the batch, so actual
+        # forward rows are bsz * (1 + max(depths)). Using max(depths) avoids
+        # prematurely clipping mixed-depth batches (e.g. [4, 2]) to low_cap.
+        max_d = max(depths, default=0)
+        total_rows = len(depths) * (1 + max_d)
         if total_rows <= low_cap:
             return low_cap
         return high_cap
@@ -1231,7 +1235,11 @@ class LiveHybridSpecHook:
                     strong_hits[i] = True
 
         # Subcase 2a: Pure Prompt-Lookup Fast Path — skip MTP completely!
-        if self.prompt_lookup and all(strong_hits):
+        # When separate draft_cache requires per-job serial backfill, only skip MTP
+        # at bsz == 1 (1 backfill < 4 MTP steps); at bsz >= 2, splicing into the
+        # batched MTP pass avoids serial per-job draft_model.prefill launches.
+        can_skip_mtp = not (self._needs_draft_cache_backfill() and bsz > 1)
+        if self.prompt_lookup and can_skip_mtp and all(strong_hits):
             row_limit = min(
                 window,
                 min(

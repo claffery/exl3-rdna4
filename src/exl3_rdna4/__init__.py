@@ -27,6 +27,13 @@ from .hybrid_spec import (
     PromptLookupDrafter,
 )
 from .moe_shadow import MoEShadowPredictor
+from .qsa_tuner import (
+    GFX1201Spec,
+    QSALaunchConfig,
+    QSATuneCache,
+    enable_gfx1201_qsa_tuning,
+    plan_gfx1201_qsa_config,
+)
 
 
 def moe_offload_enabled() -> bool:
@@ -98,6 +105,11 @@ __all__ = [
     "HybridDraftArbiter",
     "PerStreamSpecController",
     "PromptLookupDrafter",
+    "GFX1201Spec",
+    "QSALaunchConfig",
+    "QSATuneCache",
+    "plan_gfx1201_qsa_config",
+    "enable_gfx1201_qsa_tuning",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

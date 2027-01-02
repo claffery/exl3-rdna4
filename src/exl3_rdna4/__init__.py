@@ -46,6 +46,10 @@ from .qsa_tuner import (
     enable_gfx1201_qsa_tuning,
     plan_gfx1201_qsa_config,
 )
+from .swarm_restore import (
+    SwarmRestoreManager,
+    attach_swarm_restore_to_generator,
+)
 
 
 def moe_offload_enabled() -> bool:
@@ -126,6 +130,8 @@ __all__ = [
     "QSATuneCache",
     "plan_gfx1201_qsa_config",
     "enable_gfx1201_qsa_tuning",
+    "SwarmRestoreManager",
+    "attach_swarm_restore_to_generator",
     "MoEExpertResidencyManager",
     "ResidencyConfig",
     "moe_offload_enabled",

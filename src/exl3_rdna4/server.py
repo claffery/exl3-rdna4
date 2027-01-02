@@ -43,6 +43,7 @@ from .hybrid_spec import (
     hybrid_spec_enabled,
     prompt_lookup_enabled,
 )
+from .swarm_restore import SwarmRestoreManager, attach_swarm_restore_to_generator
 from .agent_slots import (
     AgentSlotTracker,
     AgentSlotsFullError,
@@ -231,6 +232,7 @@ class RequestHandle:
         self.submitted_at: float = time.monotonic()
         self.admitted_at: float | None = None
         self.estimated_uncached_tokens: int = prompt_tokens
+        self.cache_tier_hint: str = "cold"
         self.is_heavy_prefill: bool = False
         self.prefill_done: bool = False
         self._page_hashes: list[bytes] | None = None
@@ -507,6 +509,9 @@ class ContinuousBatchEngine:
                 controller=self._per_stream_spec,
                 arbiter=self._hybrid_arbiter,
             )
+        self._swarm_restore: SwarmRestoreManager | None = None
+        if hasattr(generator, "pagetable") or hasattr(generator, "recurrent_cache"):
+            self._swarm_restore = attach_swarm_restore_to_generator(generator)
         self._job_params, self._job_has_varkw = _inspect_sig(job_cls)
         self._job_accepts_decode_special = (
             "decode_special_tokens" in self._job_params or self._job_has_varkw
@@ -930,6 +935,7 @@ class ContinuousBatchEngine:
             max_q_size=max_batch,
             pipelined_prefill=False,
             recurrent_cache_size=state_mib * MIB,
+            recurrent_checkpoint_interval=checkpoint_interval,
             recurrent_checkpoint_interval_pp=checkpoint_interval,
             rolling_checkpoint=True,
             **tiers,
@@ -1337,13 +1343,21 @@ class ContinuousBatchEngine:
         )
         handle.agent_id = agent_id
         handle.agent_turn_number = max(1, self.agent_slots.get_agent_turns(agent_id)) if agent_id else 1
+        if self._swarm_restore is not None:
+            pre_hashes = self._swarm_restore.precompute_job_hashes(job)
+            if pre_hashes:
+                handle._page_hashes = pre_hashes
         prev_ctx = self.agent_slots.get_agent_context_tokens(agent_id)
         same_agent_cached = prev_ctx if (prev_ctx > 0 and prompt_tokens >= prev_ctx) else 0
-        prefix_cached = self._estimate_cached_prefix_tokens(job, handle=handle)
+        prefix_cached, prefix_tier = self._classify_cached_prefix(job, handle=handle)
         cached_est = max(same_agent_cached, prefix_cached)
         est_uncached = max(0, prompt_tokens - cached_est)
         handle.estimated_uncached_tokens = est_uncached
         handle.is_heavy_prefill = est_uncached >= self.heavy_prefill_tokens
+        if not handle.is_heavy_prefill:
+            handle.cache_tier_hint = prefix_tier if prefix_cached > 0 else ("vram_hot" if same_agent_cached > 0 else "cold")
+        else:
+            handle.cache_tier_hint = "cold"
         handle.submitted_at = time.monotonic()
         with self._cond:
             if self._closed:
@@ -1396,6 +1410,11 @@ class ContinuousBatchEngine:
         if self._hybrid_spec_hook is not None:
             try:
                 self._hybrid_spec_hook.detach()
+            except Exception:
+                pass
+        if self._swarm_restore is not None:
+            try:
+                self._swarm_restore.detach()
             except Exception:
                 pass
         if self.moe_shadow is not None:
@@ -1695,6 +1714,11 @@ class ContinuousBatchEngine:
             "scheduler": self.scheduler_telemetry(),
             "capacity": cap_snap,
             "hybrid_spec": hybrid_payload,
+            "swarm_restore": (
+                self._swarm_restore.telemetry()
+                if self._swarm_restore is not None
+                else {"attached": False}
+            ),
         }
 
     def metrics_prometheus(self) -> str:
@@ -1911,13 +1935,13 @@ class ContinuousBatchEngine:
             return
         self._spec_controller.update(active_jobs)
 
-    def _estimate_cached_prefix_tokens(
+    def _classify_cached_prefix(
         self,
         job,
         *,
         handle: RequestHandle | None = None,
-    ) -> int:
-        """Read-only estimate of contiguous cached prefix tokens for ``job``.
+    ) -> tuple[int, str]:
+        """Read-only probe of cached prefix tokens and cache tier (``vram_hot``, ``ram_warm``, ``cold``).
 
         Probes live ``pagetable`` (VRAM referenced/unreferenced pages + CPU
         RAM/disk tier) and ``recurrent_cache`` checkpoints without mutating
@@ -1928,7 +1952,7 @@ class ContinuousBatchEngine:
         try:
             pagetable = getattr(self.generator, "pagetable", None)
             if pagetable is None:
-                return 0
+                return 0, "cold"
 
             try:
                 from exllamav3.constants import PAGE_SIZE as _EXL_PAGE_SIZE
@@ -1944,7 +1968,7 @@ class ContinuousBatchEngine:
             else:
                 sequences = getattr(job, "sequences", None)
                 if not sequences or not isinstance(sequences, (list, tuple)):
-                    return 0
+                    return 0, "cold"
                 seq = sequences[0]
                 existing_hashes = getattr(seq, "page_hashes", None)
                 if isinstance(existing_hashes, (list, tuple)) and existing_hashes:
@@ -1952,7 +1976,7 @@ class ContinuousBatchEngine:
                 else:
                     seq_ids = getattr(seq, "sequence_ids", None)
                     if seq_ids is None or not hasattr(seq_ids, "torch_slice"):
-                        return 0
+                        return 0, "cold"
                     seq_len = len(seq_ids)
                     context_pages = (seq_len - 1) // page_size
                     if context_pages <= 0:
@@ -1963,11 +1987,7 @@ class ContinuousBatchEngine:
                         r_hash: bytes | None = None
                         for i in range(context_pages):
                             page_ids = seq_ids.torch_slice(i * page_size, (i + 1) * page_size)
-                            r_hash = (
-                                tensor_hash_checksum(page_ids)
-                                if r_hash is None
-                                else tensor_hash_checksum(page_ids, r_hash)
-                            )
+                            r_hash = tensor_hash_checksum(page_ids, r_hash)
                             computed.append(r_hash)
                         hashes = computed
                 max_cached = getattr(seq, "max_cached_pages", None)
@@ -1981,7 +2001,7 @@ class ContinuousBatchEngine:
                     handle._page_hashes = hashes
 
             if not hashes:
-                return 0
+                return 0, "cold"
 
             ref_pages = getattr(pagetable, "referenced_pages", None)
             unref_pages = getattr(pagetable, "unreferenced_pages", None)
@@ -1994,6 +2014,7 @@ class ContinuousBatchEngine:
             disk_has_page = getattr(disk_tier, "has_page", None) if disk_tier is not None else None
 
             kv_hit_pages = 0
+            ram_hit_pages = 0
             for h in hashes:
                 p = ref_pages.get(h)
                 if p is not None and getattr(p, "kv_position", page_size) == page_size:
@@ -2011,14 +2032,16 @@ class ContinuousBatchEngine:
                         in_cpu = False
                     if in_cpu:
                         kv_hit_pages += 1
+                        ram_hit_pages += 1
                         continue
                     if callable(disk_has_page) and disk_has_page(h):
                         kv_hit_pages += 1
+                        ram_hit_pages += 1
                         continue
                 break
 
             if kv_hit_pages <= 0:
-                return 0
+                return 0, "cold"
 
             recurrent_cache = getattr(self.generator, "recurrent_cache", None)
             if recurrent_cache is not None:
@@ -2037,9 +2060,21 @@ class ContinuousBatchEngine:
             else:
                 effective_cached_pages = kv_hit_pages
 
-            return effective_cached_pages * page_size
+            if effective_cached_pages <= 0:
+                return 0, "cold"
+            tier = "ram_warm" if ram_hit_pages > 0 else "vram_hot"
+            return effective_cached_pages * page_size, tier
         except Exception:
-            return 0
+            return 0, "cold"
+
+    def _estimate_cached_prefix_tokens(
+        self,
+        job,
+        *,
+        handle: RequestHandle | None = None,
+    ) -> int:
+        tokens, _ = self._classify_cached_prefix(job, handle=handle)
+        return tokens
 
     def _pop_next_admissible_locked(self, now: float) -> RequestHandle | None:
         """Select the next queued request to admit into a free GPU batch slot.
@@ -2066,13 +2101,14 @@ class ContinuousBatchEngine:
         heavy_idxs: list[int] = []
         for idx, h in enumerate(self._pending_submit):
             if h.is_heavy_prefill:
-                prefix_cached = self._estimate_cached_prefix_tokens(h.job, handle=h)
+                prefix_cached, prefix_tier = self._classify_cached_prefix(h.job, handle=h)
                 if prefix_cached > 0:
                     new_uncached = max(0, h.state.prompt_tokens - prefix_cached)
                     if new_uncached < h.estimated_uncached_tokens:
                         h.estimated_uncached_tokens = new_uncached
                     if new_uncached < self.heavy_prefill_tokens:
                         h.is_heavy_prefill = False
+                        h.cache_tier_hint = prefix_tier
                         self._shared_prefix_promotions_total += 1
             if h.is_heavy_prefill:
                 heavy_idxs.append(idx)
@@ -2097,9 +2133,13 @@ class ContinuousBatchEngine:
                 self._heavy_admissions_total += 1
 
         if chosen_idx is None and warm_idxs:
+            # Cache-affinity ordering: admit VRAM-hot agents first (preventing
+            # eviction of their resident pages while waiting), then RAM-warm agents
+            # (overlapping async H2D DMA across all 6 slots), with aging fairness.
             chosen_idx = min(
                 warm_idxs,
                 key=lambda idx: (
+                    0 if self._pending_submit[idx].cache_tier_hint == "vram_hot" else 1,
                     self._pending_submit[idx].estimated_uncached_tokens
                     - (now - self._pending_submit[idx].submitted_at) * 500.0,
                     self._pending_submit[idx].task_id,
@@ -2123,6 +2163,10 @@ class ContinuousBatchEngine:
             return None
 
         handle = self._pending_submit.pop(chosen_idx)
+        if self._swarm_restore is not None:
+            self._swarm_restore.record_admission_tier(
+                "cold" if handle.is_heavy_prefill else handle.cache_tier_hint
+            )
         handle.admitted_at = now
         wait_ms = max(0.0, (now - handle.submitted_at) * 1000.0)
         self._sched_wait_count += 1
@@ -2234,6 +2278,11 @@ class ContinuousBatchEngine:
                     handle.state.error = RuntimeError("EXL3 generation job failed") if err is None else err
                     with self._cond:
                         self._active_jobs.pop(id(job), None)
+                    if self._swarm_restore is not None and handle.agent_id is not None:
+                        try:
+                            self._swarm_restore.on_agent_turn_complete(handle.agent_id, job)
+                        except Exception:
+                            pass
                     try:
                         self.generator.cancel(job)
                     except Exception:
@@ -2372,6 +2421,11 @@ class ContinuousBatchEngine:
                             self._ram_restore_count += tier_inc
                             self._ssd_restore_count += disk_inc
                         self._active_jobs.pop(id(job), None)
+                    if self._swarm_restore is not None and handle.agent_id is not None:
+                        try:
+                            self._swarm_restore.on_agent_turn_complete(handle.agent_id, job)
+                        except Exception:
+                            pass
                     try:
                         rc = getattr(self.generator, "recurrent_cache", None)
                         rc_entry_bytes = 0.0

@@ -1,0 +1,617 @@
+diff --git a/exllamav3/modules/arch_specific/raon_mhc_triton.py b/exllamav3/modules/arch_specific/raon_mhc_triton.py
+new file mode 100644
+--- /dev/null
++++ b/exllamav3/modules/arch_specific/raon_mhc_triton.py
+@@ -0,0 +1,318 @@
++"""Fused Triton kernels for Raon-1-nano 4-stream Raon-mHC (closed-form Helmert chart).
++
++Replaces ~15 unfused PyTorch ops per RaonMHC site (48 sites/forward pass) with 2 fused
++Triton kernels + the existing compiled `ext.hc_apply` HIP/CUDA kernel:
++  1. `_raon_mhc_route_kernel`:
++       - Streams `[R, 4, D]` (fp32) + concatenated weight `[17, 4*D]` (bf16/fp16/fp32)
++       - Computes `inv = rsqrt(mean(flat^2) + eps)` and `z = (flat_w @ weight_cat^T) * inv`
++         in a single tiled pass over `K = 4*D = 6144` (matching `F.linear(flat.to(w.dtype), w)`!)
++       - Computes closed-form 4x4 Helmert chart (`E = Q Z Q^T`, `rho`, `Phi`, `H_res`)
++       - Writes `h_pre [R, 4]`, `h_post [R, 4]`, and `h_res_T [R, 4, 4]` ALREADY TRANSPOSED
++         so `ext.hc_apply` needs zero `transpose().contiguous()` launch!
++  2. `_raon_mhc_collapse_rmsnorm_kernel`:
++       - Reads `streams [R, 4, D]` (fp32) + `h_pre [R, 4]` (fp32) + `norm_w [D]` (fp16/bf16/fp32)
++       - Collapses `c[d] = sum_{n=0..3} h_pre[n] * streams[r, n, d]` and applies RMSNorm
++         in the same register tile, writing `normed [R, D]` directly in fp16 (`normed=True`)!
++
++Feature flag: `EXL3_RAON_MHC_FUSED=1` (opt-in; immediate fallback to validated PyTorch path).
++"""
++from __future__ import annotations
++
++import math
++import os
++import torch
++
++_HAS_TRITON = False
++try:
++    import triton
++    import triton.language as tl
++
++    _HAS_TRITON = True
++except Exception:
++    triton = None
++    tl = None
++
++
++def raon_mhc_fused_enabled() -> bool:
++    return _HAS_TRITON and os.environ.get("EXL3_RAON_MHC_FUSED", "0") == "1"
++
++
++if _HAS_TRITON:
++    # Precomputed exact orthonormal 4x3 Helmert basis constants (n = 4):
++    # Q[:, 0] = [ 1, -1,  0,  0] / sqrt(2)
++    # Q[:, 1] = [ 1,  1, -2,  0] / sqrt(6)
++    # Q[:, 2] = [ 1,  1,  1, -3] / sqrt(12)
++    _Q0 = 1.0 / math.sqrt(2.0)
++    _Q1 = 1.0 / math.sqrt(6.0)
++    _Q2 = 1.0 / math.sqrt(12.0)
++
++    @triton.jit
++    def _raon_mhc_route_kernel(
++        streams_ptr,     # [R, K] fp32 contiguous (K = 4 * D)
++        weight_ptr,      # [17, K] bf16/fp16/fp32 contiguous
++        params_ptr,      # [21] fp32 packed: [alpha_pre, alpha_post, alpha_z, eta, b_pre(4), b_post(4), b_z(9)]
++        h_pre_ptr,       # [R, 4] fp32
++        h_post_ptr,      # [R, 4] fp32
++        h_res_t_ptr,     # [R, 4, 4] fp32 (transposed H_res^T ready for ext.hc_apply)
++        K: tl.constexpr,
++        selector_eps: tl.constexpr,
++        post_factor: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++    ):
++        row = tl.program_id(0)
++        row_off = row * K
++
++        # Accumulate sum of squares and 17 dot products in fp32 registers across K = 4*D
++        sum_sq = tl.zeros([BLOCK_K], dtype=tl.float32)
++        acc = tl.zeros([32], dtype=tl.float32)  # pad 17 -> 32 for fast vectorized ops
++        m_idx = tl.arange(0, 32)
++        m_mask = m_idx < 17
++
++        for k0 in range(0, K, BLOCK_K):
++            k_off = k0 + tl.arange(0, BLOCK_K)
++            k_mask = k_off < K
++            x_f32 = tl.load(streams_ptr + row_off + k_off, mask=k_mask, other=0.0)
++            sum_sq += x_f32 * x_f32
++
++            # Load weight tile [32, BLOCK_K] (17 active rows)
++            w_ptrs = weight_ptr + m_idx[:, None] * K + k_off[None, :]
++            w_tile = tl.load(w_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
++            # Cast x to weight dtype for matmul parity with F.linear(flat.to(w.dtype), w)
++            x_cast = x_f32.to(w_tile.dtype).to(tl.float32)
++            w_f32 = w_tile.to(tl.float32)
++            acc += tl.sum(w_f32 * x_cast[None, :], axis=1)
++
++        inv = tl.rsqrt(tl.sum(sum_sq, axis=0) / K + selector_eps)
++        z = acc * inv
++
++        # Load packed scalar/bias parameters [21]
++        alpha_pre = tl.load(params_ptr + 0)
++        alpha_post = tl.load(params_ptr + 1)
++        alpha_z = tl.load(params_ptr + 2)
++        eta = tl.load(params_ptr + 3)
++
++        # Extract z[0..3] (pre), z[4..7] (post), z[8..16] (9 Helmert coords) via masked sums
++        z0 = tl.sum(tl.where(m_idx == 0, z, 0.0), axis=0)
++        z1 = tl.sum(tl.where(m_idx == 1, z, 0.0), axis=0)
++        z2 = tl.sum(tl.where(m_idx == 2, z, 0.0), axis=0)
++        z3 = tl.sum(tl.where(m_idx == 3, z, 0.0), axis=0)
++
++        z4 = tl.sum(tl.where(m_idx == 4, z, 0.0), axis=0)
++        z5 = tl.sum(tl.where(m_idx == 5, z, 0.0), axis=0)
++        z6 = tl.sum(tl.where(m_idx == 6, z, 0.0), axis=0)
++        z7 = tl.sum(tl.where(m_idx == 7, z, 0.0), axis=0)
++
++        # Compute & store h_pre [4] and h_post [4] using universal sigmoid 1 / (1 + exp(-x))
++        bp0 = tl.load(params_ptr + 4)
++        bp1 = tl.load(params_ptr + 5)
++        bp2 = tl.load(params_ptr + 6)
++        bp3 = tl.load(params_ptr + 7)
++        tl.store(h_pre_ptr + row * 4 + 0, 1.0 / (1.0 + tl.exp(-(alpha_pre * z0 + bp0))))
++        tl.store(h_pre_ptr + row * 4 + 1, 1.0 / (1.0 + tl.exp(-(alpha_pre * z1 + bp1))))
++        tl.store(h_pre_ptr + row * 4 + 2, 1.0 / (1.0 + tl.exp(-(alpha_pre * z2 + bp2))))
++        tl.store(h_pre_ptr + row * 4 + 3, 1.0 / (1.0 + tl.exp(-(alpha_pre * z3 + bp3))))
++
++        bo0 = tl.load(params_ptr + 8)
++        bo1 = tl.load(params_ptr + 9)
++        bo2 = tl.load(params_ptr + 10)
++        bo3 = tl.load(params_ptr + 11)
++        tl.store(h_post_ptr + row * 4 + 0, post_factor / (1.0 + tl.exp(-(alpha_post * z4 + bo0))))
++        tl.store(h_post_ptr + row * 4 + 1, post_factor / (1.0 + tl.exp(-(alpha_post * z5 + bo1))))
++        tl.store(h_post_ptr + row * 4 + 2, post_factor / (1.0 + tl.exp(-(alpha_post * z6 + bo2))))
++        tl.store(h_post_ptr + row * 4 + 3, post_factor / (1.0 + tl.exp(-(alpha_post * z7 + bo3))))
++
++        # 3x3 Z matrix elements: t_z[r, c] = alpha_z * z[8 + 3*r + c] + b_z[3*r + c]
++        t00 = alpha_z * tl.sum(tl.where(m_idx == 8, z, 0.0), axis=0) + tl.load(params_ptr + 12)
++        t01 = alpha_z * tl.sum(tl.where(m_idx == 9, z, 0.0), axis=0) + tl.load(params_ptr + 13)
++        t02 = alpha_z * tl.sum(tl.where(m_idx == 10, z, 0.0), axis=0) + tl.load(params_ptr + 14)
++        t10 = alpha_z * tl.sum(tl.where(m_idx == 11, z, 0.0), axis=0) + tl.load(params_ptr + 15)
++        t11 = alpha_z * tl.sum(tl.where(m_idx == 12, z, 0.0), axis=0) + tl.load(params_ptr + 16)
++        t12 = alpha_z * tl.sum(tl.where(m_idx == 13, z, 0.0), axis=0) + tl.load(params_ptr + 17)
++        t20 = alpha_z * tl.sum(tl.where(m_idx == 14, z, 0.0), axis=0) + tl.load(params_ptr + 18)
++        t21 = alpha_z * tl.sum(tl.where(m_idx == 15, z, 0.0), axis=0) + tl.load(params_ptr + 19)
++        t22 = alpha_z * tl.sum(tl.where(m_idx == 16, z, 0.0), axis=0) + tl.load(params_ptr + 20)
++
++        # Compute M = Q @ T (4x3) explicitly in registers using exact Helmert basis Q:
++        # Q = [[ q0,  q1,  q2],
++        #      [-q0,  q1,  q2],
++        #      [  0,-2q1,  q2],
++        #      [  0,   0,-3q2]]
++        q0: tl.constexpr = 0.7071067811865475   # 1/sqrt(2)
++        q1: tl.constexpr = 0.4082482904638631   # 1/sqrt(6)
++        q2: tl.constexpr = 0.2886751345948129   # 1/sqrt(12)
++
++        m00 = q0 * t00 + q1 * t10 + q2 * t20
++        m01 = q0 * t01 + q1 * t11 + q2 * t21
++        m02 = q0 * t02 + q1 * t12 + q2 * t22
++
++        m10 = -q0 * t00 + q1 * t10 + q2 * t20
++        m11 = -q0 * t01 + q1 * t11 + q2 * t21
++        m12 = -q0 * t02 + q1 * t12 + q2 * t22
++
++        m20 = -2.0 * q1 * t10 + q2 * t20
++        m21 = -2.0 * q1 * t11 + q2 * t21
++        m22 = -2.0 * q1 * t12 + q2 * t22
++
++        m30 = -3.0 * q2 * t20
++        m31 = -3.0 * q2 * t21
++        m32 = -3.0 * q2 * t22
++
++        # Compute E = M @ Q^T (4x4):
++        e00 = m00 * q0 + m01 * q1 + m02 * q2
++        e01 = -m00 * q0 + m01 * q1 + m02 * q2
++        e02 = -2.0 * m01 * q1 + m02 * q2
++        e03 = -3.0 * m02 * q2
++
++        e10 = m10 * q0 + m11 * q1 + m12 * q2
++        e11 = -m10 * q0 + m11 * q1 + m12 * q2
++        e12 = -2.0 * m11 * q1 + m12 * q2
++        e13 = -3.0 * m12 * q2
++
++        e20 = m20 * q0 + m21 * q1 + m22 * q2
++        e21 = -m20 * q0 + m21 * q1 + m22 * q2
++        e22 = -2.0 * m21 * q1 + m22 * q2
++        e23 = -3.0 * m22 * q2
++
++        e30 = m30 * q0 + m31 * q1 + m32 * q2
++        e31 = -m30 * q0 + m31 * q1 + m32 * q2
++        e32 = -2.0 * m31 * q1 + m32 * q2
++        e33 = -3.0 * m32 * q2
++
++        # Chart B = 0.5 * (I + 11^T / 4): diag = 0.625, off-diag = 0.125
++        bd: tl.constexpr = 0.625
++        bo: tl.constexpr = 0.125
++        rho = tl.maximum(0.0, -e00 / bd)
++        rho = tl.maximum(rho, -e01 / bo)
++        rho = tl.maximum(rho, -e02 / bo)
++        rho = tl.maximum(rho, -e03 / bo)
++        rho = tl.maximum(rho, -e10 / bo)
++        rho = tl.maximum(rho, -e11 / bd)
++        rho = tl.maximum(rho, -e12 / bo)
++        rho = tl.maximum(rho, -e13 / bo)
++        rho = tl.maximum(rho, -e20 / bo)
++        rho = tl.maximum(rho, -e21 / bo)
++        rho = tl.maximum(rho, -e22 / bd)
++        rho = tl.maximum(rho, -e23 / bo)
++        rho = tl.maximum(rho, -e30 / bo)
++        rho = tl.maximum(rho, -e31 / bo)
++        rho = tl.maximum(rho, -e32 / bo)
++        rho = tl.maximum(rho, -e33 / bd)
++
++        inv_rho = 1.0 / (1.0 + rho)
++        gamma = 1.0 / (1.0 + tl.exp(-eta))
++        one_m_g = 1.0 - gamma
++        gd = one_m_g + gamma * bd
++        go = gamma * bo
++        g_scale = gamma * inv_rho
++
++        # Store H_res^T directly: out[j, i] = H_res[i, j] so ext.hc_apply consumes it with 0 transpose!
++        base_out = h_res_t_ptr + row * 16
++        # Column 0 of H_res -> Row 0 of H_res^T
++        tl.store(base_out + 0, gd + g_scale * e00)
++        tl.store(base_out + 1, go + g_scale * e10)
++        tl.store(base_out + 2, go + g_scale * e20)
++        tl.store(base_out + 3, go + g_scale * e30)
++        # Column 1 of H_res -> Row 1 of H_res^T
++        tl.store(base_out + 4, go + g_scale * e01)
++        tl.store(base_out + 5, gd + g_scale * e11)
++        tl.store(base_out + 6, go + g_scale * e21)
++        tl.store(base_out + 7, go + g_scale * e31)
++        # Column 2 of H_res -> Row 2 of H_res^T
++        tl.store(base_out + 8, go + g_scale * e02)
++        tl.store(base_out + 9, go + g_scale * e12)
++        tl.store(base_out + 10, gd + g_scale * e22)
++        tl.store(base_out + 11, go + g_scale * e32)
++        # Column 3 of H_res -> Row 3 of H_res^T
++        tl.store(base_out + 12, go + g_scale * e03)
++        tl.store(base_out + 13, go + g_scale * e13)
++        tl.store(base_out + 14, go + g_scale * e23)
++        tl.store(base_out + 15, gd + g_scale * e33)
++
++    @triton.jit
++    def _raon_mhc_collapse_rmsnorm_kernel(
++        streams_ptr,   # [R, 4, D] fp32
++        h_pre_ptr,     # [R, 4] fp32
++        norm_w_ptr,    # [D] fp16/bf16/fp32
++        out_ptr,       # [R, D] fp16
++        D: tl.constexpr,
++        rms_eps: tl.constexpr,
++        BLOCK_D: tl.constexpr,
++    ):
++        row = tl.program_id(0)
++        d_idx = tl.arange(0, BLOCK_D)
++        d_mask = d_idx < D
++
++        hp0 = tl.load(h_pre_ptr + row * 4 + 0)
++        hp1 = tl.load(h_pre_ptr + row * 4 + 1)
++        hp2 = tl.load(h_pre_ptr + row * 4 + 2)
++        hp3 = tl.load(h_pre_ptr + row * 4 + 3)
++
++        row_base = row * 4 * D
++        s0 = tl.load(streams_ptr + row_base + 0 * D + d_idx, mask=d_mask, other=0.0)
++        s1 = tl.load(streams_ptr + row_base + 1 * D + d_idx, mask=d_mask, other=0.0)
++        s2 = tl.load(streams_ptr + row_base + 2 * D + d_idx, mask=d_mask, other=0.0)
++        s3 = tl.load(streams_ptr + row_base + 3 * D + d_idx, mask=d_mask, other=0.0)
++
++        coll = hp0 * s0 + hp1 * s1 + hp2 * s2 + hp3 * s3
++        inv_rms = tl.rsqrt(tl.sum(coll * coll, axis=0) / D + rms_eps)
++        w = tl.load(norm_w_ptr + d_idx, mask=d_mask, other=0.0).to(tl.float32)
++        y = (coll * inv_rms * w).to(tl.float16)
++        tl.store(out_ptr + row * D + d_idx, y, mask=d_mask)
++
++
++def fused_raon_mhc_mix_norm(
++    streams: torch.Tensor,
++    weight_cat: torch.Tensor,
++    packed_params: torch.Tensor,
++    norm_weight: torch.Tensor | None,
++    *,
++    selector_eps: float,
++    post_factor: float,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
++    """Run fused Triton RaonMHC route + collapse (+ folded RMSNorm when norm_weight given).
++
++    Returns `(h_post [B, T, 4], h_res_T [B, T, 4, 4], out [B, T, D], normed)`.
++    NOTE: `h_res_T` is ALREADY transposed (`H_res^T`) for direct consumption by `ext.hc_apply`.
++    """
++    b, s, n, d = streams.shape
++    rows = b * s
++    dev = streams.device
++
++    h_pre = torch.empty((rows, 4), dtype=torch.float32, device=dev)
++    h_post = torch.empty((rows, 4), dtype=torch.float32, device=dev)
++    h_res_t = torch.empty((rows, 4, 4), dtype=torch.float32, device=dev)
++
++    K = n * d
++    _raon_mhc_route_kernel[(rows,)](
++        streams.view(rows, K),
++        weight_cat,
++        packed_params,
++        h_pre,
++        h_post,
++        h_res_t,
++        K=K,
++        selector_eps=selector_eps,
++        post_factor=post_factor,
++        BLOCK_K=256,
++        num_warps=4,
++    )
++
++    if norm_weight is not None and d <= 2048:
++        out = torch.empty((rows, d), dtype=torch.float16, device=dev)
++        block_d = 1 << (d - 1).bit_length()
++        _raon_mhc_collapse_rmsnorm_kernel[(rows,)](
++            streams.view(rows, n, d),
++            h_pre,
++            norm_weight,
++            out,
++            D=d,
++            rms_eps=rms_eps,
++            BLOCK_D=block_d,
++            num_warps=4,
++        )
++        return h_post.view(b, s, n), h_res_t.view(b, s, n, n), out.view(b, s, d), True
++
++    # Fallback collapse without folded norm
++    collapsed = torch.einsum("bn,bnc->bc", h_pre, streams.view(rows, n, d)).view(b, s, d)
++    return h_post.view(b, s, n), h_res_t.view(b, s, n, n), collapsed, False
+diff --git a/exllamav3/modules/arch_specific/raon1_nano.py b/exllamav3/modules/arch_specific/raon1_nano.py
+--- a/exllamav3/modules/arch_specific/raon1_nano.py
++++ b/exllamav3/modules/arch_specific/raon1_nano.py
+@@ -14,6 +14,7 @@
+ from ...ext import exllamav3_ext as ext
+ from ...model.config import Config
+ from ...util.tensor import to2
++from .raon_mhc_triton import fused_raon_mhc_mix_norm, raon_mhc_fused_enabled
+ 
+ """
+ Raon-1-nano architecture-specific modules:
+@@ -96,6 +97,7 @@
+ 
+         self._weight_cat = None
+         self._consts = None
++        self._packed_params = None
+ 
+     @override
+     def optimizer_targets(self):
+@@ -124,6 +126,16 @@
+             [self.phi_pre, self.phi_post, self.res_phi_z], dim = 0
+         ).contiguous()
+         self._consts = _build_mhc_constants(self.num_streams, torch.device(device))
++        if self.num_streams == 4:
++            self._packed_params = torch.cat([
++                self.alpha_pre.float().reshape(1),
++                self.alpha_post.float().reshape(1),
++                self.res_alpha_z.float().reshape(1),
++                self.res_eta.float().reshape(1),
++                self.b_pre.float().reshape(4),
++                self.b_post.float().reshape(4),
++                self.res_b_z.float().reshape(9),
++            ], dim = 0).contiguous()
+ 
+     @override
+     def unload(self):
+@@ -133,6 +145,7 @@
+         self.res_phi_z = self.res_alpha_z = self.res_b_z = self.res_eta = None
+         self._weight_cat = None
+         self._consts = None
++        self._packed_params = None
+ 
+     @override
+     def get_tensors(self):
+@@ -193,6 +206,35 @@
+         """TransformerBlock hyperconnection protocol: return (post, comb, collapsed, normed)."""
+         hc_flush(params)
+         b, s, n, d = streams.shape
++        if (
++            raon_mhc_fused_enabled()
++            and streams.is_cuda
++            and n == 4
++            and streams.dtype == torch.float
++            and streams.is_contiguous()
++            and self._packed_params is not None
++            and "quant_preserve" not in params
++            and "capture" not in params
++        ):
++            norm_w = (
++                norm.weight
++                if (norm is not None and isinstance(norm, RMSNorm) and norm.weight is not None and not getattr(norm, "span_heads", False) and getattr(norm, "groups", 1) == 1)
++                else None
++            )
++            rms_eps = float(getattr(norm, "rms_norm_eps", 1e-6)) if norm is not None else 1e-6
++            post, comb_t, y, normed = fused_raon_mhc_mix_norm(
++                streams,
++                self._weight_cat,
++                self._packed_params,
++                norm_w,
++                selector_eps=self.selector_eps,
++                post_factor=self.post_factor,
++                rms_eps=rms_eps,
++            )
++            params["_raon_mhc_comb_transposed"] = True
++            return post, comb_t, y, normed
++
++        params["_raon_mhc_comb_transposed"] = False
+         h_pre, h_post, h_res = self.route(streams)
+         sf = streams.float().reshape(b * s, n, d)
+         collapsed = torch.einsum("bn,bnc->bc", h_pre, sf).reshape(b, s, d)
+@@ -208,10 +250,12 @@
+     ) -> torch.Tensor:
+         """
+         Residual update: x <- h_res @ x + h_post (x) y.
+-        Note: ext.hc_apply computes comb^T @ x + post (x) y, so we pass h_res.transpose(-1, -2).
++        Note: ext.hc_apply computes comb^T @ x + post (x) y, so we pass h_res.transpose(-1, -2)
++        unless the fused Triton path already emitted pre-transposed h_res^T.
+         Never mutates `x` in place during quantization capture/advance passes.
+         """
+         hc_flush(params)
++        already_transposed = bool(params.pop("_raon_mhc_comb_transposed", False))
+         b, s, H, D = x.shape
+         converting = "quant_preserve" in params or "capture" in params
+         if (
+@@ -223,10 +267,11 @@
+             if converting:
+                 x = x.clone()
+             R = b * s
+-            comb_t = comb.transpose(-1, -2).contiguous()
++            comb_t = comb if (already_transposed and comb.is_contiguous()) else comb.transpose(-1, -2).contiguous()
+             ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb_t.view(R, H, H), None, None)
+             return x
+-        mixed = torch.einsum("bsij,bsjc->bsic", comb.float(), x.float())
++        comb_mat = comb.transpose(-1, -2) if already_transposed else comb
++        mixed = torch.einsum("bsij,bsjc->bsic", comb_mat.float(), x.float())
+         return (mixed + post.float().unsqueeze(-1) * y.float().unsqueeze(2)).to(x.dtype)
+ 
+ 
+diff --git a/exllamav3/modules/gated_delta_net.py b/exllamav3/modules/gated_delta_net.py
+--- a/exllamav3/modules/gated_delta_net.py
++++ b/exllamav3/modules/gated_delta_net.py
+@@ -296,20 +296,19 @@
+         # fp32 (Cache(recurrent_dtype = torch.float); Mamba2 layers always). The scan kernels
+         # compute in fp32 either way and round once per pass on the store; the chunked prefill
+         # kernels take and return fp32
++        # Experimental single-buffer mode when max_history == 0 (EXL3_GDN_SINGLE_BUFFER=1):
++        # Non-speculative passes run in-place on `recurrent_slots_scan` without rollback/replay,
++        # so allocating only 1 row/slot (and 0-row spec staging) cuts RDA VRAM nearly in half
++        # (~19.2 MiB/slot -> ~9.8 MiB/slot). Automatically stays double-buffered when max_history > 0.
++        self.single_buffer = bool(max_history == 0 and os.environ.get("EXL3_GDN_SINGLE_BUFFER", "0") == "1")
++        state_rows = max_batch_size if self.single_buffer else (2 * max_batch_size)
+         assert state_dtype in (torch.float, torch.half), "recurrent state dtype must be float32 or float16"
+         self.recurrent_state = torch.empty(
+-            (2 * max_batch_size, 1, module.num_v_heads, module.k_head_dim, module.v_head_dim),
++            (state_rows, 1, module.num_v_heads, module.k_head_dim, module.v_head_dim),
+             dtype = state_dtype,
+             device = "meta"
+         )
+-        # Staged scan inputs, flat rows. A pass of (bsz, seqlen) stages row-major: the first
+-        # bsz * seqlen rows as its contiguous (bsz, seqlen, ...) conv output / beta / g, batch row
+-        # b's token t at row b * seqlen + t. A pass fed one token at a time (a recurrent draft
+-        # model drafting) stages token-major: step t writes rows [t * bsz, (t + 1) * bsz), so each
+-        # step's inputs are contiguous and row b's token t is at t * bsz + b. The replay walks a
+-        # row's tokens with the matching stride (spec_shape). g is per head (GDN, Mamba2) or per
+-        # k-channel (KDA)
+-        rows = max_batch_size * (max_history + 1)
++        rows = 0 if self.single_buffer else (max_batch_size * (max_history + 1))
+         self.g_width = module.num_v_heads * (module.k_head_dim if getattr(module, "kda", False) else 1)
+         self.spec_conv = torch.empty((rows, module.fdim_qkv), dtype = torch.bfloat16, device = "meta")
+         self.spec_beta = torch.empty((rows, module.num_v_heads), dtype = torch.bfloat16, device = "meta")
+@@ -369,7 +368,10 @@
+     def clear(self, idx: int):
+         if self.device is not None:
+             self.conv_state[idx].zero_()
+-            self.recurrent_state[2 * idx : 2 * idx + 2].zero_()
++            if self.single_buffer:
++                self.recurrent_state[idx].zero_()
++            else:
++                self.recurrent_state[2 * idx : 2 * idx + 2].zero_()
+ 
+ 
+     def get_state_tensors(self):
+@@ -473,7 +475,7 @@
+ 
+     def stash(self, slot, position: int = 0, parity: int = 0):
+         cdim = self.module.conv_kernel_size
+-        row = 2 * slot + parity
++        row = slot if self.single_buffer else (2 * slot + parity)
+         return (
+             host_copy(self.recurrent_state[row : row + 1]),
+             host_copy(self.conv_state[slot, :, :cdim])
+@@ -483,7 +485,7 @@
+     def unstash(self, slot, stashed, position: int = 0, parity: int = 0):
+         cdim = self.module.conv_kernel_size
+         s, c = stashed
+-        row = 2 * slot + parity
++        row = slot if self.single_buffer else (2 * slot + parity)
+         self.recurrent_state[row : row + 1].copy_(s)
+         self.conv_state[slot, :, :cdim].copy_(c)
+ 
+diff --git a/exllamav3/cache/recurrent_util.py b/exllamav3/cache/recurrent_util.py
+--- a/exllamav3/cache/recurrent_util.py
++++ b/exllamav3/cache/recurrent_util.py
+@@ -69,16 +69,28 @@
+         step = params.get("recurrent_spec_step") if history else None
+         slots = tuple(r.slot for r in rs)
+         params["recurrent_slots"] = _get_slot_tensor(slots)
+-        base = tuple(2 * r.slot + getattr(r, "parity", 0) for r in rs)
+-        if history:
+-            params["recurrent_slots_scan"] = _get_slot_tensor(tuple(2 * r.slot + 1 - getattr(r, "parity", 0) for r in rs))
+-            if step:
+-                params.pop("recurrent_slots_scan_in", None)
+-            else:
+-                params["recurrent_slots_scan_in"] = _get_slot_tensor(base)
+-        else:
+-            params["recurrent_slots_scan"] = _get_slot_tensor(base)
++        # Single-buffer GDNLayerState (when max_history==0 and EXL3_GDN_SINGLE_BUFFER=1):
++        # recurrent_state has 1 row per slot instead of 2*slot + parity.
++        cache_obj = params.get("cache")
++        single_buf = False
++        if cache_obj is not None and getattr(cache_obj, "recurrent_layers", None):
++            first_rl = next(iter(cache_obj.recurrent_layers.values()))
++            single_buf = bool(getattr(first_rl, "single_buffer", False))
++        if single_buf:
++            assert not history, "Speculative recurrent_history=True requires double-buffered cache (max_history >= 1)"
++            params["recurrent_slots_scan"] = _get_slot_tensor(slots)
+             params.pop("recurrent_slots_scan_in", None)
++        else:
++            base = tuple(2 * r.slot + getattr(r, "parity", 0) for r in rs)
++            if history:
++                params["recurrent_slots_scan"] = _get_slot_tensor(tuple(2 * r.slot + 1 - getattr(r, "parity", 0) for r in rs))
++                if step:
++                    params.pop("recurrent_slots_scan_in", None)
++                else:
++                    params["recurrent_slots_scan_in"] = _get_slot_tensor(base)
++            else:
++                params["recurrent_slots_scan"] = _get_slot_tensor(base)
++                params.pop("recurrent_slots_scan_in", None)
+ 
+ 
+ def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):
+diff --git a/exllamav3/modules/quant/exl3.py b/exllamav3/modules/quant/exl3.py
+--- a/exllamav3/modules/quant/exl3.py
++++ b/exllamav3/modules/quant/exl3.py
+@@ -8,11 +8,32 @@
+ import os
+ from ...util import profile_opt
+ 
+-AUTO_RECONSTRUCT_THRESHOLD = 144
++AUTO_RECONSTRUCT_THRESHOLD = int(os.environ.get("EXL3_AUTO_RECONSTRUCT_THRESHOLD", "144"))
+ MAX_RECONSTRUCT_SLICE_N = 32768
+ INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
+ RECONSTRUCT_SLICE_GRANULARITY_N = 128
+ 
++
++def get_auto_reconstruct_threshold() -> int:
++    raw = os.environ.get("EXL3_AUTO_RECONSTRUCT_THRESHOLD")
++    return int(raw) if raw is not None else AUTO_RECONSTRUCT_THRESHOLD
++
++
++def get_int8_prefill_mode() -> int:
++    raw = os.environ.get("EXL3_INT8_PREFILL")
++    if raw is None:
++        return int8_prefill_mode
++    norm = raw.strip().lower()
++    if norm in ("", "auto", "default"):
++        return int8_prefill_mode
++    if norm in ("0", "fp16", "off", "false", "disabled"):
++        return 0
++    if norm in ("1", "int8", "on", "true", "always"):
++        return 1
++    if norm == "2":
++        return 2
++    return int(norm)
++
+ no_fused_reconstruct = os.environ.get("EXL3_NO_FUSED_RECONSTRUCT", "0") != "0"
+ # INT8 Tensor-Core prefill path (CUDA-only, mul1 codebook):
+ #   0: disabled (FP16 reconstruct + hgemm_recon)
+@@ -145,7 +166,7 @@
+         reconstruct = params.get("reconstruct")
+         if not reconstruct:
+             rows = x.numel() // x.shape[-1]
+-            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
++            if rows <= get_auto_reconstruct_threshold() or self.config.infer_params.no_reconstruct:
+                 dtype = out_dtype or self.default_out_dtype
+                 return self.bc.run_alloc(x, self.out_features, dtype == torch.float)
+ 
+@@ -172,13 +193,16 @@
+ 
+ 
+     def _int8_prefill_eligible(self) -> bool:
+-        if int8_prefill_mode == 0 or not getattr(ext, "HAS_INT8_PREFILL", False):
++        mode = get_int8_prefill_mode()
++        if mode == 0 or not getattr(ext, "HAS_INT8_PREFILL", False):
++            return False
++        if os.environ.get("EXL3_INT8_EXCLUDE_HEAD", "0") == "1" and self.key == "lm_head":
+             return False
+         if not (self.mul1 and not self.mcg and self.K <= int8_prefill_max_k):
+             return False
+         if self.in_features % 128 != 0 or self.out_features % 128 != 0:
+             return False
+-        if int8_prefill_mode == 1:
++        if mode == 1:
+             if ROCM:
+                 arch = gfx_arch(self.trellis.device)
+                 if not arch.startswith(("gfx11", "gfx12")):
+@@ -196,7 +220,7 @@
+             if self.key in ovr and ovr[self.key].inner is not self:
+                 return False
+         if not params.get("reconstruct"):
+-            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
++            if rows <= get_auto_reconstruct_threshold() or self.config.infer_params.no_reconstruct:
+                 return False
+         return True
+ 
+@@ -221,7 +245,7 @@
+             slice_n = ((self.out_features + n_slices - 1) // n_slices + 127) // 128 * 128
+         max_n = min(self.out_features, slice_n)
+         wq_ = g_tensor_cache.get_scratch(self.trellis.device, max_n * self.in_features, torch.int8, "int8_wq", rows)
+-        use_fused_igemm = (int8_prefill_mode == 1)
++        use_fused_igemm = (get_int8_prefill_mode() == 1)
+         c_i32_ = None if use_fused_igemm else g_tensor_cache.get_scratch(xq.device, rows * max_n, torch.int32, "int8_c32", rows)
+ 
+         for n_start in range(0, self.out_features, slice_n):

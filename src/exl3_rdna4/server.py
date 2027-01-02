@@ -34,11 +34,12 @@ from .adaptive_capacity import (
     discover_hardware,
 )
 from .adaptive_spec import AdaptiveSpeculativeController
-from .hip_graphs import HIPGraphDecodeManager
+from .hip_graphs import HIPGraphDecodeManager, attach_hip_graphs_to_model
 from .hybrid_spec import (
     HybridDraftArbiter,
     PerStreamSpecController,
     adaptive_per_stream_depth_enabled,
+    attach_hybrid_spec_to_generator,
     hybrid_spec_enabled,
     prompt_lookup_enabled,
 )
@@ -477,6 +478,31 @@ class ContinuousBatchEngine:
             spec_disable_at_batch=self._spec_disable_at_batch,
             per_stream_controller=self._per_stream_spec,
         )
+        self._hip_graph_hook = None
+        gen_model = getattr(generator, "model", None)
+        if (
+            self.hip_graphs.enabled
+            and gen_model is not None
+            and hasattr(gen_model, "forward")
+        ):
+            self._hip_graph_hook = attach_hip_graphs_to_model(
+                gen_model,
+                self.hip_graphs,
+                cache=getattr(generator, "cache", None),
+                moe_residency=self.moe_residency,
+            )
+        self._hybrid_spec_hook = None
+        if self._hybrid_spec_enabled and hasattr(generator, "iterate"):
+            self._hybrid_spec_hook = attach_hybrid_spec_to_generator(
+                generator,
+                prompt_lookup=self._prompt_lookup_enabled,
+                adaptive_per_stream=self._adaptive_per_stream_spec_enabled,
+                moe_residency=self.moe_residency,
+                base_draft_max_rows=self._base_draft_max_rows or None,
+                base_depth=max(0, int(mtp)),
+                controller=self._per_stream_spec,
+                arbiter=self._hybrid_arbiter,
+            )
         self._job_params, self._job_has_varkw = _inspect_sig(job_cls)
         self._job_accepts_decode_special = (
             "decode_special_tokens" in self._job_params or self._job_has_varkw
@@ -933,6 +959,7 @@ class ContinuousBatchEngine:
             max_history=(max(4, mtp) if mtp else 0),
             vram_used_before_mib=hw_before_load.vram_used_mib,
             vram_used_after_mib=hw_after_load.vram_used_mib,
+            gdn_compress_mode=gdn_ckpt_compress,
         )
         engine = cls(
             generator=generator,
@@ -1357,6 +1384,16 @@ class ContinuousBatchEngine:
             if hasattr(self._moe_trace, "finish"):
                 self._moe_trace.finish()
             self._drain_moe_trace(0)
+        if self._hip_graph_hook is not None:
+            try:
+                self._hip_graph_hook.detach()
+            except Exception:
+                pass
+        if self._hybrid_spec_hook is not None:
+            try:
+                self._hybrid_spec_hook.detach()
+            except Exception:
+                pass
         if self.moe_shadow is not None:
             self.moe_shadow.stop()
 
@@ -1616,6 +1653,28 @@ class ContinuousBatchEngine:
         from .gdn_compress import get_compression_stats
         from .qsa_tuner import get_qsa_tuner_telemetry
         cap_snap = self.capacity_snapshot()
+        hybrid_payload: dict[str, Any] = {
+            "enabled": self._hybrid_spec_enabled,
+            "prompt_lookup_enabled": self._prompt_lookup_enabled,
+            "adaptive_per_stream_spec_enabled": self._adaptive_per_stream_spec_enabled,
+            "attached": bool(self._hybrid_spec_hook is not None and self._hybrid_spec_hook.attached),
+            "per_stream": (
+                self._per_stream_spec.telemetry()
+                if self._per_stream_spec is not None
+                else None
+            ),
+            "arbiter": (
+                self._hybrid_arbiter.telemetry()
+                if self._hybrid_arbiter is not None
+                else None
+            ),
+        }
+        if self._hybrid_spec_hook is not None:
+            hook_telem = self._hybrid_spec_hook.telemetry()
+            hybrid_payload.update(hook_telem)
+            hybrid_payload["enabled"] = self._hybrid_spec_enabled
+            hybrid_payload["prompt_lookup_enabled"] = self._prompt_lookup_enabled
+            hybrid_payload["adaptive_per_stream_spec_enabled"] = self._adaptive_per_stream_spec_enabled
         return {
             "cache": cache_payload,
             "context_restore": context_restore_payload,
@@ -1631,21 +1690,7 @@ class ContinuousBatchEngine:
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
             "capacity": cap_snap,
-            "hybrid_spec": {
-                "enabled": self._hybrid_spec_enabled,
-                "prompt_lookup_enabled": self._prompt_lookup_enabled,
-                "adaptive_per_stream_spec_enabled": self._adaptive_per_stream_spec_enabled,
-                "per_stream": (
-                    self._per_stream_spec.telemetry()
-                    if self._per_stream_spec is not None
-                    else None
-                ),
-                "arbiter": (
-                    self._hybrid_arbiter.telemetry()
-                    if self._hybrid_arbiter is not None
-                    else None
-                ),
-            },
+            "hybrid_spec": hybrid_payload,
         }
 
     def metrics_prometheus(self) -> str:
@@ -1854,6 +1899,12 @@ class ContinuousBatchEngine:
 
     def _update_adaptive_draft_rows(self, active_jobs: int) -> None:
         """Adapt draft_max_rows / speculative drafting by live batch concurrency."""
+        if (
+            self._hybrid_spec_hook is not None
+            and self._hybrid_spec_hook.attached
+            and not (self._spec_disable_at_batch > 0 and active_jobs >= self._spec_disable_at_batch)
+        ):
+            return
         self._spec_controller.update(active_jobs)
 
     def _estimate_cached_prefix_tokens(

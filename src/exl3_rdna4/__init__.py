@@ -19,12 +19,16 @@ from .gdn_restore import enable as enable_single_fence_gdn
 from .hip_graphs import (
     GraphEligibility,
     HIPGraphDecodeManager,
+    ModelForwardHIPGraphHook,
+    attach_hip_graphs_to_model,
     check_decode_eligibility,
 )
 from .hybrid_spec import (
     HybridDraftArbiter,
+    LiveHybridSpecHook,
     PerStreamSpecController,
     PromptLookupDrafter,
+    attach_hybrid_spec_to_generator,
 )
 from .moe_shadow import MoEShadowPredictor
 from .oversized_moe import (
@@ -109,10 +113,14 @@ __all__ = [
     "reset_compression_stats",
     "GraphEligibility",
     "HIPGraphDecodeManager",
+    "ModelForwardHIPGraphHook",
+    "attach_hip_graphs_to_model",
     "check_decode_eligibility",
     "HybridDraftArbiter",
+    "LiveHybridSpecHook",
     "PerStreamSpecController",
     "PromptLookupDrafter",
+    "attach_hybrid_spec_to_generator",
     "GFX1201Spec",
     "QSALaunchConfig",
     "QSATuneCache",

@@ -47,45 +47,56 @@ jobs:
         with:
           arch: x64
 
+      - name: Restore cached CUDA 12.8 redistributable toolchain
+        id: cache-cuda128
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+          key: win-cuda-12.8.61-redist-v1
+
       - name: Install minimal CUDA 12.8 redistributable archives
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          $tmpDir = Join-Path $env:RUNNER_TEMP "cuda128-redist"
-          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+          if ("${{ steps.cache-cuda128.outputs.cache-hit }}" -ne "true") {
+            $tmpDir = Join-Path $env:RUNNER_TEMP "cuda128-redist"
+            New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
 
-          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
-          $archives = @(
-            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip",
-            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip",
-            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.61-archive.zip",
-            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip",
-            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.55-archive.zip",
-            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.55-archive.zip",
-            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.8.55-archive.zip",
-            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.8.57-archive.zip",
-            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip",
-            "libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.7.53-archive.zip",
-            "libcusolver/windows-x86_64/libcusolver-windows-x86_64-11.7.2.55-archive.zip",
-            "libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.9.55-archive.zip",
-            "libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.41-archive.zip"
-          )
+            $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+            $archives = @(
+              "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.57-archive.zip",
+              "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.8.61-archive.zip",
+              "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.61-archive.zip",
+              "libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.3.14-archive.zip",
+              "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.8.55-archive.zip",
+              "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.8.55-archive.zip",
+              "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.8.55-archive.zip",
+              "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.8.57-archive.zip",
+              "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.8.55-archive.zip",
+              "libcusparse/windows-x86_64/libcusparse-windows-x86_64-12.5.7.53-archive.zip",
+              "libcusolver/windows-x86_64/libcusolver-windows-x86_64-11.7.2.55-archive.zip",
+              "libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.9.55-archive.zip",
+              "libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.41-archive.zip"
+            )
 
-          foreach ($rel in $archives) {
-            $name = Split-Path $rel -Leaf
-            $zipPath = Join-Path $tmpDir $name
-            $extractDir = Join-Path $tmpDir ($name -replace '\.zip$', '')
-            Write-Host "Downloading $name..."
-            Invoke-WebRequest -Uri "$baseUrl/$rel" -OutFile $zipPath -UseBasicParsing
-            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-            $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
-            if ($inner) {
-              Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $cudaRoot -Recurse -Force
-            } else {
-              Copy-Item -Path (Join-Path $extractDir "*") -Destination $cudaRoot -Recurse -Force
+            foreach ($rel in $archives) {
+              $name = Split-Path $rel -Leaf
+              $zipPath = Join-Path $tmpDir $name
+              $extractDir = Join-Path $tmpDir ($name -replace '\.zip$', '')
+              Write-Host "Downloading $name..."
+              Invoke-WebRequest -Uri "$baseUrl/$rel" -OutFile $zipPath -UseBasicParsing
+              Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+              $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+              if ($inner) {
+                Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $cudaRoot -Recurse -Force
+              } else {
+                Copy-Item -Path (Join-Path $extractDir "*") -Destination $cudaRoot -Recurse -Force
+              }
+              Remove-Item -Path $zipPath, $extractDir -Recurse -Force
             }
-            Remove-Item -Path $zipPath, $extractDir -Recurse -Force
+          } else {
+            Write-Host "Using cached CUDA 12.8 redistributable toolchain at $cudaRoot"
           }
 
           "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -110,6 +121,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           python scripts/apply_patches.py --dest third_party/exllamav3
 
+      - name: Restore incremental CUDA sm_89 object cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/exllamav3/build
+          key: win-obj-cu128-sm89-torch2.11.0-${{ hashFiles('patches/UPSTREAM_PIN', 'patches/*.patch') }}
+          restore-keys: |
+            win-obj-cu128-sm89-torch2.11.0-
+
       - name: Build patched exllamav3 CUDA sm_89 wheel
         shell: pwsh
         env:
@@ -119,6 +138,8 @@ jobs:
           EXLLAMA_EXT_COMPRESS: "require"
         run: |
           $ErrorActionPreference = "Stop"
+          python scripts/ci_build_cache.py prepare --src third_party/exllamav3 --toolchain cu128-sm89-torch2.11.0
+          if ($LASTEXITCODE -ne 0) { throw "ci_build_cache prepare failed ($LASTEXITCODE)" }
           $clangCl = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
           if ($clangCl) {
             $env:EXL3_MOE_CLANG_CL = $clangCl.Source
@@ -127,9 +148,12 @@ jobs:
           Push-Location third_party/exllamav3
           try {
             python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=+cu128.sm89.exl3rdna4"
+            if ($LASTEXITCODE -ne 0) { throw "CUDA sm_89 wheel build failed ($LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
+          python scripts/ci_build_cache.py save --src third_party/exllamav3 --toolchain cu128-sm89-torch2.11.0
+          if ($LASTEXITCODE -ne 0) { throw "ci_build_cache save failed ($LASTEXITCODE)" }
 
       - name: Verify built CUDA wheel contents and size
         shell: pwsh
@@ -224,6 +248,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           python scripts/apply_patches.py --dest third_party/exllamav3
 
+      - name: Restore incremental ROCm gfx1201 object cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/exllamav3/build
+          key: win-obj-rocm10-gfx1201-torch2.13.0-${{ hashFiles('patches/UPSTREAM_PIN', 'patches/*.patch') }}
+          restore-keys: |
+            win-obj-rocm10-gfx1201-torch2.13.0-
+
       - name: Build patched exllamav3 ROCm gfx1201 wheel
         shell: pwsh
         env:
@@ -233,12 +265,17 @@ jobs:
           MAX_JOBS: "2"
         run: |
           $ErrorActionPreference = "Stop"
+          python scripts/ci_build_cache.py prepare --src third_party/exllamav3 --toolchain rocm10-gfx1201-torch2.13.0
+          if ($LASTEXITCODE -ne 0) { throw "ci_build_cache prepare failed ($LASTEXITCODE)" }
           Push-Location third_party/exllamav3
           try {
             python -m build -n --wheel -C--build-option=egg_info "-C--build-option=--tag-build=+rocm10.0.gfx1201.exl3rdna4"
+            if ($LASTEXITCODE -ne 0) { throw "ROCm gfx1201 wheel build failed ($LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
+          python scripts/ci_build_cache.py save --src third_party/exllamav3 --toolchain rocm10-gfx1201-torch2.13.0
+          if ($LASTEXITCODE -ne 0) { throw "ci_build_cache save failed ($LASTEXITCODE)" }
 
       - name: Verify built ROCm wheel contents
         shell: pwsh

@@ -3455,5 +3455,144 @@ class AdaptiveCapacityHTTPTests(unittest.TestCase):
             engine.close()
 
 
+class AdaptiveSchedulerHTTPTests(unittest.TestCase):
+    def _request(self, port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            hdrs = dict(headers or {})
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+                hdrs["Content-Length"] = str(len(payload))
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8"), dict(resp.getheaders())
+        finally:
+            conn.close()
+
+    def test_disabled_by_default_and_telemetry_schema_present(self) -> None:
+        gen = FakeGenerator(lambda _job: (["ok"], {"new_tokens": 1, "time_prefill": 0.01, "time_generate": 0.01}))
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=8192,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 2048,
+        )
+        try:
+            tel = engine.exl3_telemetry()
+            self.assertIn("adaptive_scheduler", tel)
+            self.assertEqual(tel["adaptive_scheduler"]["schema_version"], "1.0")
+            self.assertFalse(tel["adaptive_scheduler"]["enabled"])
+            self.assertFalse(tel["scheduler"]["adaptive_scheduler_enabled"])
+        finally:
+            engine.close()
+
+    def test_enabled_http_metadata_chunk_policy_and_versioned_telemetry(self) -> None:
+        from types import SimpleNamespace
+
+        gen = FakeGenerator(
+            lambda _job: (
+                ["hello", " world"],
+                {"new_tokens": 2, "time_prefill": 0.05, "time_generate": 0.02},
+            )
+        )
+        gen.max_chunk_size = 2048
+        gen.scheduler = SimpleNamespace(shared_chunk_size=1024, prefill_cooldown=1)
+
+        engine = ContinuousBatchEngine(
+            generator=gen,
+            tokenizer=FakeTokenizer(),
+            ctx=16384,
+            max_batch_size=4,
+            stop_ids=[2],
+            mtp=0,
+            job_cls=FakeJob,
+            sampler_cls=FakeSampler,
+            argmax_sampler_cls=FakeArgmaxSampler,
+            free_vram_fn=lambda: 2048,
+            adaptive_scheduler=True,
+        )
+        server = make_server(0, engine)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+
+            # 1. Standard OpenAI client with zero scheduling metadata works automatically
+            st1, body1, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "standard openai client call"}],
+                    "stream": False,
+                },
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(json.loads(body1)["choices"][0]["message"]["content"], "hello world")
+
+            # 2. Request with optional scheduling metadata (body + headers)
+            st2, body2, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "urgent interactive coding query"}],
+                    "stream": False,
+                    "agent_id": "coder-1",
+                    "priority": "high",
+                    "expected_output_tokens": 64,
+                    "latency_sensitive": True,
+                    "preemptible": False,
+                    "blocking_dependencies": [],
+                },
+            )
+            self.assertEqual(st2, 200)
+            self.assertIn("hello world", json.loads(body2)["choices"][0]["message"]["content"])
+
+            # 3. Verify complete versioned telemetry schema on /v1/exl3/telemetry
+            st_t, body_t, _ = self._request(port, "GET", "/v1/exl3/telemetry")
+            self.assertEqual(st_t, 200)
+            tel = json.loads(body_t)
+            self.assertTrue(tel["scheduler"]["adaptive_scheduler_enabled"])
+            asched = tel["adaptive_scheduler"]
+            self.assertEqual(asched["schema_version"], "1.0")
+            self.assertTrue(asched["enabled"])
+            for required_key in (
+                "agents",
+                "active_requests",
+                "cost_estimator",
+                "queue_delays_ms",
+                "ttft_ms",
+                "decisions",
+                "chunked_prefill",
+                "cache_affinity",
+                "switching_costs",
+                "starvation_prevention",
+                "priority_distribution",
+                "capacity",
+            ):
+                self.assertIn(required_key, asched, f"missing adaptive_scheduler.{required_key}")
+            self.assertGreaterEqual(asched["decisions"]["total"], 2)
+            self.assertEqual(asched["cost_estimator"]["predicted_vs_actual"]["samples"], 2)
+            self.assertGreaterEqual(asched["chunked_prefill"]["decisions_total"], 2)
+            self.assertEqual(asched["priority_distribution"]["high"], 1)
+            self.assertEqual(asched["priority_distribution"]["normal"], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            engine.close()
+
+
 if __name__ == "__main__":
     unittest.main()

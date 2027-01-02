@@ -34,6 +34,16 @@ from .adaptive_capacity import (
     discover_hardware,
 )
 from .adaptive_spec import AdaptiveSpeculativeController
+from .adaptive_scheduler import (
+    AdaptiveWorkloadScheduler,
+    CooperativeChunkController,
+    RequestMetadata,
+    SchedulerConfig,
+    TELEMETRY_SCHEMA_VERSION as ADAPTIVE_SCHEDULER_SCHEMA_VERSION,
+    adaptive_scheduler_enabled,
+    parse_request_metadata,
+)
+from .workload_estimator import RequestCostInput
 from .hip_graphs import HIPGraphDecodeManager, attach_hip_graphs_to_model
 from .hybrid_spec import (
     HybridDraftArbiter,
@@ -236,6 +246,9 @@ class RequestHandle:
         self.is_heavy_prefill: bool = False
         self.prefill_done: bool = False
         self._page_hashes: list[bytes] | None = None
+        self.scheduling_metadata: RequestMetadata | None = None
+        self.max_tokens: int = 0
+        self.has_tools: bool = False
 
 
 def _read_proc_io_write_bytes() -> int:
@@ -396,6 +409,7 @@ class ContinuousBatchEngine:
         max_concurrent_prefills: int = 1,
         heavy_prefill_tokens: int = 4096,
         heavy_prefill_starve_s: float = 30.0,
+        adaptive_scheduler: bool | None = None,
         adaptive_capacity: bool = True,
         adaptive_max_agents: int = 12,
         gpu_batch_oversubscription: int = 4,
@@ -568,6 +582,30 @@ class ContinuousBatchEngine:
         self._sched_wait_count: int = 0
         self._sched_wait_ms_sum: float = 0.0
         self._sched_wait_ms_max: float = 0.0
+        self._adaptive_scheduler_enabled: bool = (
+            adaptive_scheduler_enabled()
+            if adaptive_scheduler is None
+            else bool(adaptive_scheduler)
+        )
+        base_chunk_sz = max(512, int(getattr(generator, "max_chunk_size", 2048) or 2048))
+        self._base_chunk_size: int = base_chunk_sz
+        self._adaptive_scheduler: AdaptiveWorkloadScheduler | None = (
+            AdaptiveWorkloadScheduler(
+                SchedulerConfig(
+                    max_batch_size=max_batch_size,
+                    max_concurrent_prefills=self.max_concurrent_prefills,
+                    heavy_prefill_tokens=self.heavy_prefill_tokens,
+                    starvation_threshold_s=self.heavy_prefill_starve_s,
+                ),
+                chunk_controller=CooperativeChunkController(
+                    min_chunk_size=512,
+                    max_chunk_size=min(4096, max(512, base_chunk_sz)),
+                    uncontended_max_chunk_size=min(4096, max(2048, base_chunk_sz)),
+                ),
+            )
+            if self._adaptive_scheduler_enabled
+            else None
+        )
         resolved_max_agent_slots = int(max_agent_slots) if (max_agent_slots is not None and int(max_agent_slots) > 0) else max(self.max_batch_size, DEFAULT_AGENT_SLOTS)
         tracker_kwargs: dict[str, Any] = {}
         if agent_clock is not None:
@@ -695,6 +733,7 @@ class ContinuousBatchEngine:
         enforce_agent_slots: bool = False,
         max_concurrent_prefills: int = 1,
         heavy_prefill_tokens: int = 4096,
+        adaptive_scheduler: bool | None = None,
         adaptive_capacity: bool = True,
         adaptive_max_agents: int = 12,
         gpu_batch_oversubscription: int = 4,
@@ -998,6 +1037,7 @@ class ContinuousBatchEngine:
             enforce_agent_slots=enforce_agent_slots,
             max_concurrent_prefills=max_concurrent_prefills,
             heavy_prefill_tokens=heavy_prefill_tokens,
+            adaptive_scheduler=adaptive_scheduler,
             adaptive_capacity=adaptive_capacity,
             adaptive_max_agents=adaptive_max_agents,
             gpu_batch_oversubscription=gpu_batch_oversubscription,
@@ -1073,6 +1113,7 @@ class ContinuousBatchEngine:
                 if h.is_heavy_prefill and not h.prefill_done
             )
             return {
+                "adaptive_scheduler_enabled": self._adaptive_scheduler is not None,
                 "max_concurrent_prefills": self.max_concurrent_prefills,
                 "heavy_prefill_tokens": self.heavy_prefill_tokens,
                 "queued_requests": len(self._pending_submit),
@@ -1281,6 +1322,8 @@ class ContinuousBatchEngine:
         return_probs: bool = False,
         return_top_tokens: int = 0,
         agent_id: str | None = None,
+        scheduling_metadata: RequestMetadata | None = None,
+        has_tools: bool = False,
     ) -> RequestHandle:
         prompt_tokens = self.count(prompt)
         if prompt_tokens + max_tokens + 1 > self.ctx:
@@ -1343,6 +1386,9 @@ class ContinuousBatchEngine:
         )
         handle.agent_id = agent_id
         handle.agent_turn_number = max(1, self.agent_slots.get_agent_turns(agent_id)) if agent_id else 1
+        handle.scheduling_metadata = scheduling_metadata
+        handle.max_tokens = max_tokens
+        handle.has_tools = bool(has_tools)
         if self._swarm_restore is not None:
             pre_hashes = self._swarm_restore.precompute_job_hashes(job)
             if pre_hashes:
@@ -1364,6 +1410,26 @@ class ContinuousBatchEngine:
                 raise RuntimeError("engine is closed")
             handle.task_id = self._next_task_id
             self._next_task_id += 1
+            if self._adaptive_scheduler is not None:
+                meta = scheduling_metadata or RequestMetadata(agent_id=agent_id)
+                self._adaptive_scheduler.register_request(
+                    RequestCostInput(
+                        request_id=handle.task_id,
+                        prompt_tokens=prompt_tokens,
+                        uncached_tokens=est_uncached,
+                        max_tokens=max_tokens,
+                        cache_tier=handle.cache_tier_hint,
+                        agent_id=agent_id or meta.agent_id,
+                        workload_type=meta.workload_type,
+                        expected_output_tokens=meta.expected_output_tokens,
+                        active_batch_size=max(1, len(self._active_jobs) + 1),
+                        memory_pressure=self._current_memory_pressure(),
+                        has_tools=bool(has_tools),
+                        latency_sensitive=meta.latency_sensitive,
+                    ),
+                    meta,
+                    now=handle.submitted_at,
+                )
             self._pending_submit.append(handle)
             self._cond.notify()
         return handle
@@ -1384,6 +1450,8 @@ class ContinuousBatchEngine:
             for h in pending:
                 h.cancelled = True
                 h.finished = True
+                if self._adaptive_scheduler is not None:
+                    self._adaptive_scheduler.cancel_request(h.task_id)
                 slot_id = h.slot_id
                 if slot_id is not None and self._slots[slot_id] is h:
                     self._slots[slot_id] = None
@@ -1712,6 +1780,16 @@ class ContinuousBatchEngine:
             "memory": read_memory_telemetry(),
             "agent_slots": self.agent_slots_summary(),
             "scheduler": self.scheduler_telemetry(),
+            "adaptive_scheduler": (
+                self._adaptive_scheduler.telemetry_snapshot(
+                    persistent_agents_override=self.agent_slots_summary().get("occupied")
+                )
+                if self._adaptive_scheduler is not None
+                else {
+                    "schema_version": ADAPTIVE_SCHEDULER_SCHEMA_VERSION,
+                    "enabled": False,
+                }
+            ),
             "capacity": cap_snap,
             "hybrid_spec": hybrid_payload,
             "swarm_restore": (
@@ -2076,6 +2154,37 @@ class ContinuousBatchEngine:
         tokens, _ = self._classify_cached_prefix(job, handle=handle)
         return tokens
 
+    def _current_memory_pressure(self) -> float:
+        """Map live AdaptiveCapacityManager pressure level into a [0.0, 1.0] scalar."""
+        try:
+            snap = self.capacity.last_snapshot
+            if snap is None:
+                return 0.0
+            level = str(getattr(snap, "pressure_level", "nominal") or "nominal").lower()
+            return {"nominal": 0.1, "elevated": 0.55, "high": 0.80, "critical": 0.95}.get(level, 0.1)
+        except Exception:
+            return 0.0
+
+    def _apply_cooperative_chunk_policy(self) -> None:
+        """Safely adjust generator chunk size/cooldown between Generator.iterate() calls."""
+        if self._adaptive_scheduler is None:
+            return
+        try:
+            decision = self._adaptive_scheduler.select_chunk_policy(
+                memory_pressure=self._current_memory_pressure(),
+                cache_pressure=0.0,
+            )
+            if hasattr(self.generator, "max_chunk_size"):
+                self.generator.max_chunk_size = int(decision.chunk_size)
+            sched_obj = getattr(self.generator, "scheduler", None)
+            if sched_obj is not None:
+                if hasattr(sched_obj, "shared_chunk_size"):
+                    sched_obj.shared_chunk_size = int(decision.shared_chunk_size)
+                if hasattr(sched_obj, "prefill_cooldown"):
+                    sched_obj.prefill_cooldown = int(decision.prefill_cooldown)
+        except Exception:
+            pass
+
     def _pop_next_admissible_locked(self, now: float) -> RequestHandle | None:
         """Select the next queued request to admit into a free GPU batch slot.
 
@@ -2086,6 +2195,65 @@ class ContinuousBatchEngine:
         """
         if not self._pending_submit or len(self._active_jobs) >= self.max_batch_size:
             return None
+
+        if self._adaptive_scheduler is not None:
+            for h in self._pending_submit:
+                if h.is_heavy_prefill:
+                    prefix_cached, prefix_tier = self._classify_cached_prefix(h.job, handle=h)
+                    if prefix_cached > 0:
+                        new_uncached = max(0, h.state.prompt_tokens - prefix_cached)
+                        if new_uncached < h.estimated_uncached_tokens:
+                            h.estimated_uncached_tokens = new_uncached
+                        if new_uncached < self.heavy_prefill_tokens:
+                            h.is_heavy_prefill = False
+                            h.cache_tier_hint = prefix_tier
+                            self._shared_prefix_promotions_total += 1
+                        self._adaptive_scheduler.update_prefix_cache_hint(
+                            h.task_id,
+                            cached_tokens=prefix_cached,
+                            cache_tier=prefix_tier,
+                            active_batch_size=max(1, len(self._active_jobs) + 1),
+                        )
+            decision = self._adaptive_scheduler.select_next(
+                now=now,
+                memory_pressure=self._current_memory_pressure(),
+                available_batch_slots=max(0, self.max_batch_size - len(self._active_jobs)),
+                allow_preemption=False,
+            )
+            if decision.action != "admit" or decision.request_id is None:
+                return None
+            chosen_idx = None
+            for idx, h in enumerate(self._pending_submit):
+                if h.task_id == decision.request_id:
+                    chosen_idx = idx
+                    break
+            if chosen_idx is None:
+                return None
+            handle = self._pending_submit.pop(chosen_idx)
+            if handle.is_heavy_prefill:
+                self._heavy_admissions_total += 1
+            else:
+                self._warm_admissions_total += 1
+                if any(other.is_heavy_prefill for other in self._pending_submit):
+                    self._warm_bypasses_total += 1
+            if self._swarm_restore is not None:
+                self._swarm_restore.record_admission_tier(
+                    "cold" if handle.is_heavy_prefill else handle.cache_tier_hint
+                )
+            handle.admitted_at = now
+            wait_ms = max(0.0, (now - handle.submitted_at) * 1000.0)
+            self._sched_wait_count += 1
+            self._sched_wait_ms_sum += wait_ms
+            if wait_ms > self._sched_wait_ms_max:
+                self._sched_wait_ms_max = wait_ms
+            for i, occupant in enumerate(self._slots):
+                if occupant is None:
+                    self._slots[i] = handle
+                    handle.slot_id = i
+                    break
+            if handle.agent_id is not None:
+                self.agent_slots.attach_slot(handle.agent_id, handle.slot_id)
+            return handle
 
         active_heavy = sum(
             1
@@ -2210,12 +2378,16 @@ class ContinuousBatchEngine:
                     self._pending_submit = kept
 
             for handle in cancelled_queued:
+                if self._adaptive_scheduler is not None:
+                    self._adaptive_scheduler.cancel_request(handle.task_id)
                 self._finish_handle(handle)
 
             for handle in cancels:
                 job_id = id(handle.job)
                 if self._swarm_restore is not None:
                     self._swarm_restore.on_job_aborted(handle.job)
+                if self._adaptive_scheduler is not None:
+                    self._adaptive_scheduler.cancel_request(handle.task_id)
                 if job_id in self._active_jobs:
                     try:
                         self.generator.cancel(handle.job)
@@ -2240,6 +2412,8 @@ class ContinuousBatchEngine:
 
             for handle in admits:
                 if handle.cancelled or self._closed:
+                    if self._adaptive_scheduler is not None:
+                        self._adaptive_scheduler.cancel_request(handle.task_id)
                     with self._cond:
                         self._active_jobs.pop(id(handle.job), None)
                     self._finish_handle(handle)
@@ -2251,6 +2425,8 @@ class ContinuousBatchEngine:
                 except Exception as exc:
                     if self._swarm_restore is not None:
                         self._swarm_restore.on_job_aborted(handle.job)
+                    if self._adaptive_scheduler is not None:
+                        self._adaptive_scheduler.cancel_request(handle.task_id)
                     handle.state.error = exc
                     with self._cond:
                         self._active_jobs.pop(id(handle.job), None)
@@ -2261,6 +2437,7 @@ class ContinuousBatchEngine:
 
             active_before = len(self._active_jobs)
             self._update_adaptive_draft_rows(active_before)
+            self._apply_cooperative_chunk_policy()
             try:
                 events = self.generator.iterate()
             except Exception as exc:
@@ -2268,6 +2445,8 @@ class ContinuousBatchEngine:
                     failed_handles = list(self._active_jobs.values())
                     self._active_jobs.clear()
                 for handle in failed_handles:
+                    if self._adaptive_scheduler is not None:
+                        self._adaptive_scheduler.cancel_request(handle.task_id)
                     handle.state.error = exc
                     self._finish_handle(handle)
                 continue
@@ -2286,6 +2465,8 @@ class ContinuousBatchEngine:
                         self._active_jobs.pop(id(job), None)
                     if self._swarm_restore is not None:
                         self._swarm_restore.on_job_aborted(job)
+                    if self._adaptive_scheduler is not None:
+                        self._adaptive_scheduler.cancel_request(handle.task_id)
                     try:
                         self.generator.cancel(job)
                     except Exception:
@@ -2315,6 +2496,14 @@ class ContinuousBatchEngine:
                         st.prompt_tokens_processed = st.prompt_tokens
                     with self._cond:
                         self._tokens_predicted_total += delta_tokens
+                if self._adaptive_scheduler is not None and not event.get("eos"):
+                    self._adaptive_scheduler.update_progress(
+                        handle.task_id,
+                        prompt_tokens_processed=st.prompt_tokens_processed,
+                        decoded_tokens=st.decoded_tokens,
+                        active_batch_size=active_before,
+                        memory_pressure=self._current_memory_pressure(),
+                    )
                 raw_text = event.get("text")
                 text = raw_text
                 if text:
@@ -2457,6 +2646,29 @@ class ContinuousBatchEngine:
                         )
                     except Exception:
                         pass
+                    if self._adaptive_scheduler is not None:
+                        try:
+                            spec_rate = None
+                            if (
+                                isinstance(accepted, int)
+                                and isinstance(rejected, int)
+                                and (accepted + rejected) > 0
+                            ):
+                                spec_rate = float(accepted) / float(accepted + rejected)
+                            self._adaptive_scheduler.complete_request(
+                                handle.task_id,
+                                actual_uncached_tokens=uncached_prompt,
+                                actual_cached_tokens=cached,
+                                actual_output_tokens=final_new_tokens,
+                                actual_prefill_s=t_prefill,
+                                actual_decode_s=t_generate,
+                                actual_kv_ram_restore_s=t_kv_ram_restore,
+                                actual_gdn_unstash_s=t_gdn_unstash,
+                                actual_total_s=t_cache_restore + t_prefill + t_generate,
+                                spec_accept_rate=spec_rate,
+                            )
+                        except Exception:
+                            pass
                     self._finish_handle(handle)
 
             # Guard against a job disappearing from the generator without an EOS event.
@@ -2465,6 +2677,8 @@ class ContinuousBatchEngine:
                     orphans = list(self._active_jobs.values())
                     self._active_jobs.clear()
                 for handle in orphans:
+                    if self._adaptive_scheduler is not None:
+                        self._adaptive_scheduler.cancel_request(handle.task_id)
                     if handle.state.finish_reason is None and handle.state.error is None:
                         handle.state.error = RuntimeError("EXL3 job ended without EOS")
                     self._finish_handle(handle)
@@ -3384,13 +3598,22 @@ def make_server(
             except AgentSlotsFullError as exc:
                 return self._respond_agent_slots_full(exc)
 
+            sched_meta = parse_request_metadata(raw_data, self.headers, agent_id=agent_id)
             if req_path == "/v1/completions":
                 self._handle_legacy_completions(
-                    eng, req, agent_id=agent_id, extra_headers=req_extra_headers or None
+                    eng,
+                    req,
+                    agent_id=agent_id,
+                    extra_headers=req_extra_headers or None,
+                    scheduling_metadata=sched_meta,
                 )
             else:
                 self._handle_chat_completions(
-                    eng, req, agent_id=agent_id, extra_headers=req_extra_headers or None
+                    eng,
+                    req,
+                    agent_id=agent_id,
+                    extra_headers=req_extra_headers or None,
+                    scheduling_metadata=sched_meta,
                 )
 
         def _handle_legacy_completions(
@@ -3399,6 +3622,7 @@ def make_server(
             req: dict,
             agent_id: str | None = None,
             extra_headers: dict[str, str] | None = None,
+            scheduling_metadata: RequestMetadata | None = None,
         ):
             started = False
             submitted = False
@@ -3425,6 +3649,7 @@ def make_server(
                             return_probs=(req["logprobs"] is not None),
                             return_top_tokens=(req["logprobs"] or 0),
                             agent_id=agent_id if i == 0 else None,
+                            scheduling_metadata=scheduling_metadata if i == 0 else None,
                         )
                     )
                     submitted = True
@@ -3575,6 +3800,7 @@ def make_server(
             req: dict,
             agent_id: str | None = None,
             extra_headers: dict[str, str] | None = None,
+            scheduling_metadata: RequestMetadata | None = None,
         ):
             started = False
             submitted = False
@@ -3618,6 +3844,8 @@ def make_server(
                             return_probs=req["logprobs"],
                             return_top_tokens=req["top_logprobs"],
                             agent_id=agent_id if i == 0 else None,
+                            scheduling_metadata=scheduling_metadata if i == 0 else None,
+                            has_tools=bool(render_tools),
                         )
                     )
                     if i == 0:
@@ -4021,6 +4249,12 @@ def main() -> int:
         help="Estimated uncached token threshold for classifying a request as a heavy cold prefill",
     )
     ap.add_argument(
+        "--adaptive-scheduler",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable opt-in Adaptive Workload-Aware Scheduler and cooperative chunked prefill (env: EXL3_ADAPTIVE_SCHEDULER=1)",
+    )
+    ap.add_argument(
         "--adaptive-max-agents",
         type=int,
         default=12,
@@ -4106,6 +4340,7 @@ def main() -> int:
             enforce_agent_slots=args.enforce_agent_slots,
             max_concurrent_prefills=args.max_concurrent_prefills,
             heavy_prefill_tokens=args.heavy_prefill_tokens,
+            adaptive_scheduler=args.adaptive_scheduler,
             adaptive_capacity=args.adaptive_capacity,
             adaptive_max_agents=args.adaptive_max_agents,
             gpu_batch_oversubscription=args.gpu_batch_oversubscription,

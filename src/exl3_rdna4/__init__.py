@@ -16,6 +16,11 @@ from .adaptive_spec import (
 )
 from .cache_persistence import DailyBudget, Persistence, WriteWindow, budgeted_disk_type
 from .gdn_restore import enable as enable_single_fence_gdn
+from .hip_graphs import (
+    GraphEligibility,
+    HIPGraphDecodeManager,
+    check_decode_eligibility,
+)
 from .hybrid_spec import (
     HybridDraftArbiter,
     PerStreamSpecController,
@@ -87,6 +92,9 @@ __all__ = [
     "measure_reconstruction_quality",
     "normalize_compress_mode",
     "reset_compression_stats",
+    "GraphEligibility",
+    "HIPGraphDecodeManager",
+    "check_decode_eligibility",
     "HybridDraftArbiter",
     "PerStreamSpecController",
     "PromptLookupDrafter",
